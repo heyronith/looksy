@@ -1,4 +1,7 @@
 /** Explicit tracking lifecycle states for the Settings diagnostics UI. */
+import type { FaceLandmarkerResult } from "@mediapipe/tasks-vision";
+
+/** Explicit tracking lifecycle states for the Settings diagnostics UI. */
 export type TrackingState =
   | "idle"
   | "loading"
@@ -62,6 +65,7 @@ export type TrackingSnapshot = {
   error: string | null;
   metrics: TrackingMetrics;
   features: FaceFeaturesV1 | null;
+  landmarkerResult: FaceLandmarkerResult | null;
   devices: CameraDeviceInfo[];
   selectedDeviceId: string | null;
   previewHidden: boolean;

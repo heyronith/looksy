@@ -55,10 +55,14 @@ export function SettingsWindow() {
     error: null,
     metrics: { ...EMPTY_METRICS },
     features: null,
+    landmarkerResult: null,
     devices: [],
     selectedDeviceId: null,
     previewHidden: false,
   });
+  const [trackingVideoEl, setTrackingVideoEl] = useState<HTMLVideoElement | null>(
+    null,
+  );
   const [calibrationModel, setCalibrationModel] = useState<CalibrationModelV1 | null>(
     null,
   );
@@ -151,10 +155,13 @@ export function SettingsWindow() {
       <TrackingPanel
         onStateChange={setTrackingState}
         onSnapshot={setTrackingSnap}
+        onVideoElement={setTrackingVideoEl}
       />
 
       <CalibrationPanel
         features={trackingSnap.features}
+        landmarkerResult={trackingSnap.landmarkerResult}
+        trackingVideoEl={trackingVideoEl}
         trackingState={trackingState}
         metrics={trackingSnap.metrics}
         keyboardHostEl={keyboardHostEl}

@@ -24,6 +24,7 @@ const initialSnapshot: TrackingSnapshot = {
   error: null,
   metrics: { ...EMPTY_METRICS },
   features: null,
+  landmarkerResult: null,
   devices: [],
   selectedDeviceId: null,
   previewHidden: false,
@@ -32,9 +33,14 @@ const initialSnapshot: TrackingSnapshot = {
 type Props = {
   onStateChange?: (state: TrackingState) => void;
   onSnapshot?: (snapshot: TrackingSnapshot) => void;
+  onVideoElement?: (video: HTMLVideoElement | null) => void;
 };
 
-export function TrackingPanel({ onStateChange, onSnapshot }: Props) {
+export function TrackingPanel({
+  onStateChange,
+  onSnapshot,
+  onVideoElement,
+}: Props) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const previewRef = useRef<HTMLDivElement>(null);
   const controllerRef = useRef<TrackingController | null>(null);
@@ -47,6 +53,11 @@ export function TrackingPanel({ onStateChange, onSnapshot }: Props) {
   const emitSnapshot = useEffectEvent((snapshot: TrackingSnapshot) => {
     onSnapshot?.(snapshot);
   });
+
+  useEffect(() => {
+    onVideoElement?.(videoRef.current);
+    return () => onVideoElement?.(null);
+  }, [onVideoElement]);
 
   useEffect(() => {
     const controller = new TrackingController({

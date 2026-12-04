@@ -78,12 +78,18 @@ export class FaceLandmarkerService {
     return this.landmarker !== null;
   }
 
-  detect(video: HTMLVideoElement, timestampMs: number): FaceFeaturesV1 | null {
+  detect(
+    video: HTMLVideoElement,
+    timestampMs: number,
+  ): {
+    features: FaceFeaturesV1 | null;
+    result: FaceLandmarkerResult | null;
+  } {
     if (!this.landmarker) {
       throw new Error("Face Landmarker is not initialized");
     }
     if (video.readyState < 2 || video.videoWidth === 0) {
-      return null;
+      return { features: null, result: null };
     }
 
     let result: FaceLandmarkerResult;
@@ -97,9 +103,7 @@ export class FaceLandmarkerService {
     }
 
     const face = result.faceLandmarks?.[0];
-    if (!face?.length) {
-      return null;
-    }
+    if (!face?.length) return { features: null, result };
 
     const all = toPoints(face);
     const blend = result.faceBlendshapes?.[0]?.categories;
@@ -120,7 +124,7 @@ export class FaceLandmarkerService {
       face_confidence: null,
     };
 
-    return validateFaceFeaturesV1(features);
+    return { features: validateFaceFeaturesV1(features), result };
   }
 
   async close(): Promise<void> {

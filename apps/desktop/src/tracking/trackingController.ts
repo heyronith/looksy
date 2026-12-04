@@ -1,5 +1,6 @@
 import { CameraService } from "./cameraService";
 import { FaceLandmarkerService } from "./faceLandmarkerService";
+import type { FaceLandmarkerResult } from "@mediapipe/tasks-vision";
 import {
   EMPTY_METRICS,
   type CameraDeviceInfo,
@@ -33,6 +34,7 @@ export class TrackingController {
   private error: string | null = null;
   private metrics: TrackingMetrics = { ...EMPTY_METRICS };
   private features: FaceFeaturesV1 | null = null;
+  private landmarkerResult: FaceLandmarkerResult | null = null;
   private devices: CameraDeviceInfo[] = [];
   private selectedDeviceId: string | null = null;
   private previewHidden = false;
@@ -54,6 +56,7 @@ export class TrackingController {
       error: this.error,
       metrics: { ...this.metrics },
       features: this.features,
+      landmarkerResult: this.landmarkerResult,
       devices: [...this.devices],
       selectedDeviceId: this.selectedDeviceId,
       previewHidden: this.previewHidden,
@@ -178,6 +181,7 @@ export class TrackingController {
     await this.camera.stop();
     this.video = null;
     this.features = null;
+    this.landmarkerResult = null;
     this.metrics = { ...EMPTY_METRICS };
     this.inferTimestamps = [];
     this.lastInferAt = 0;
@@ -214,7 +218,7 @@ export class TrackingController {
 
     const t0 = performance.now();
     try {
-      const features = this.landmarker.detect(video, now);
+      const { features, result } = this.landmarker.detect(video, now);
       if (!this.isCurrent(runId)) return;
       const latency = performance.now() - t0;
       this.metrics.latencyMs = Math.round(latency * 10) / 10;
@@ -225,12 +229,14 @@ export class TrackingController {
 
       if (features) {
         this.features = features;
+        this.landmarkerResult = result;
         this.metrics.faceDetected = true;
         this.metrics.faceConfidence = features.face_confidence;
         if (this.state !== "tracking") this.setState("tracking");
         else this.emit();
       } else {
         this.features = null;
+        this.landmarkerResult = result;
         this.metrics.faceDetected = false;
         this.metrics.faceConfidence = null;
         if (this.state !== "no_face") this.setState("no_face");
@@ -256,6 +262,7 @@ export class TrackingController {
     this.runId = 0;
     this.frames.stop();
     this.features = null;
+    this.landmarkerResult = null;
     this.metrics = { ...EMPTY_METRICS };
     this.inferTimestamps = [];
     this.lastInferAt = 0;

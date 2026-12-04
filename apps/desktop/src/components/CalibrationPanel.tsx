@@ -5,6 +5,7 @@ import { SignalAuditPanel } from "./SignalAuditPanel";
 import { StableGazePanel } from "./StableGazePanel";
 import { HeadPosePanel } from "./HeadPosePanel";
 import { FullScreenFeasibilityPanel } from "./FullScreenFeasibilityPanel";
+import { WebEyeTrackSpikePanel } from "./WebEyeTrackSpikePanel";
 import {
   CalibrationSession,
   type SessionSnapshot,
@@ -27,12 +28,21 @@ import {
 } from "../gaze/fullScreenFeasibilitySession";
 import type { PhysicalDisplayConfig } from "../gaze/fullScreenFeasibilityTypes";
 import {
+  buildAngularGeometryContext,
+  type FrozenDisplayGeometry,
+} from "../gaze/physicalDisplayGeometry";
+import {
   enterFeasibilityFullscreen,
   readWindowGeometry,
   restoreWindowGeometry,
 } from "../lib/windowGeometry";
 import { FullscreenTransitionController } from "../lib/fullscreenLifecycle";
 import { measureTargetAgainstFrozenPlane } from "../gaze/signalAudit";
+import type { FaceLandmarkerResult } from "@mediapipe/tasks-vision";
+import {
+  WebEyeTrackSpikeSession,
+  type WebEyeTrackSpikeSnapshot,
+} from "../gaze/webEyeTrackSpikeSession";
 import { estimateGaze } from "../gaze/gazeEstimator";
 import {
   assessDisplayPolicy,
@@ -60,6 +70,8 @@ import type { FaceFeaturesV1, TrackingMetrics, TrackingState } from "../tracking
 
 type Props = {
   features: FaceFeaturesV1 | null;
+  landmarkerResult: FaceLandmarkerResult | null;
+  trackingVideoEl: HTMLVideoElement | null;
   trackingState: TrackingState;
   metrics: TrackingMetrics;
   /** Wrapper that contains VisualKeyboard; the active `.keyboard-plane` is resolved inside. */
@@ -176,12 +188,32 @@ const emptyFullscreen: FullscreenSessionSnapshot = {
   poseFeedback: null,
 };
 
+const emptyWetSpike: WebEyeTrackSpikeSnapshot = {
+  mode: "webeyetrack_spike",
+  phase: "idle",
+  message: null,
+  progress: 0,
+  current: null,
+  targets: [],
+  awaitingDisplay: false,
+  rejectedForPoint: 0,
+  frozenPlane: null,
+  index: 0,
+  collected: 0,
+  needed: 0,
+  settleRemainingMs: 0,
+  breakRemainingMs: 0,
+  bundle: null,
+  tfjsBackend: null,
+};
+
 type RunMode =
   | "calibration"
   | "audit"
   | "stable"
   | "headpose"
-  | "fullscreen";
+  | "fullscreen"
+  | "wetspike";
 
 function isCollectingPhase(phase: string): boolean {
   return (
@@ -218,6 +250,8 @@ function observeBounds(
 
 export function CalibrationPanel({
   features,
+  landmarkerResult,
+  trackingVideoEl,
   trackingState,
   metrics,
   keyboardHostEl,
@@ -260,9 +294,12 @@ export function CalibrationPanel({
       minSampleSpacingMs: 80,
     }),
   );
+  const wetSpikeRef = useRef(new WebEyeTrackSpikeSession());
   const fullscreenTransitionRef = useRef<FullscreenTransitionController | null>(
     null,
   );
+  const wetCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const wetCtxRef = useRef<CanvasRenderingContext2D | null>(null);
   const [session, setSession] = useState<SessionSnapshot>(emptySession);
   const [auditSession, setAuditSession] =
     useState<AuditSessionSnapshot>(emptyAudit);
@@ -272,6 +309,8 @@ export function CalibrationPanel({
     useState<HeadPoseSessionSnapshot>(emptyHeadPose);
   const [fullscreenSession, setFullscreenSession] =
     useState<FullscreenSessionSnapshot>(emptyFullscreen);
+  const [wetSpikeSession, setWetSpikeSession] =
+    useState<WebEyeTrackSpikeSnapshot>(emptyWetSpike);
   const [fullscreenTransitionBusy, setFullscreenTransitionBusy] =
     useState(false);
   const [runMode, setRunMode] = useState<RunMode>("calibration");
@@ -443,6 +482,13 @@ export function CalibrationPanel({
         setFullscreenSession(fullscreenRef.current.dispose());
         void terminalFullscreenRestore();
       }
+    } else if (runMode === "wetspike") {
+      const phase = wetSpikeRef.current.getSnapshot().phase;
+      if (isFullscreenPresenting(phase) || phase === "break") {
+        fullscreenTransitionRef.current?.requestCancel();
+        setWetSpikeSession(wetSpikeRef.current.cancel());
+        void terminalFullscreenRestore();
+      }
     }
   }, [trackingState, runMode]);
 
@@ -451,12 +497,14 @@ export function CalibrationPanel({
     const stable = stableRef.current;
     const headPose = headPoseRef.current;
     const fullscreen = fullscreenRef.current;
+    const wetSpike = wetSpikeRef.current;
     const transition = fullscreenTransitionRef.current;
     return () => {
       audit.dispose();
       stable.dispose();
       headPose.dispose();
       fullscreen.dispose();
+      wetSpike.cancel();
       transition?.requestCancel();
       void (async () => {
         try {
@@ -477,6 +525,8 @@ export function CalibrationPanel({
           ? headPoseSession
           : runMode === "fullscreen"
             ? fullscreenSession
+            : runMode === "wetspike"
+              ? wetSpikeSession
             : session;
   const awaitingDisplay = activeUi.awaitingDisplay;
   const currentTargetId = activeUi.current?.id ?? null;
@@ -490,7 +540,8 @@ export function CalibrationPanel({
         runMode === "audit" ||
         runMode === "stable" ||
         runMode === "headpose" ||
-        runMode === "fullscreen"
+        runMode === "fullscreen" ||
+        runMode === "wetspike"
       ) {
         const collector =
           runMode === "audit"
@@ -499,7 +550,9 @@ export function CalibrationPanel({
               ? stableRef.current
               : runMode === "headpose"
                 ? headPoseRef.current
-                : fullscreenRef.current;
+                : runMode === "fullscreen"
+                  ? fullscreenRef.current
+                  : wetSpikeRef.current;
         const clock = collector.clock();
         const frozen = collector.getSnapshot().frozenPlane;
         const planeEl = planeRef.current;
@@ -534,7 +587,9 @@ export function CalibrationPanel({
           setStableSession(next as StableGazeSessionSnapshot);
         else if (runMode === "headpose")
           setHeadPoseSession(next as HeadPoseSessionSnapshot);
-        else setFullscreenSession(next as FullscreenSessionSnapshot);
+        else if (runMode === "fullscreen")
+          setFullscreenSession(next as FullscreenSessionSnapshot);
+        else setWetSpikeSession(next as WebEyeTrackSpikeSnapshot);
       } else {
         const clock = sessionRef.current.clock();
         sessionRef.current.notifyTargetDisplayed(clock());
@@ -556,6 +611,8 @@ export function CalibrationPanel({
         setHeadPoseSession(headPoseRef.current.getSnapshot());
       } else if (runMode === "fullscreen") {
         setFullscreenSession(fullscreenRef.current.getSnapshot());
+      } else if (runMode === "wetspike") {
+        setWetSpikeSession(wetSpikeRef.current.getSnapshot());
       } else {
         setSession(sessionRef.current.getSnapshot());
       }
@@ -589,6 +646,15 @@ export function CalibrationPanel({
     };
   }, [runMode, fullscreenSession.phase]);
 
+  useEffect(() => {
+    if (runMode !== "wetspike") return;
+    if (wetSpikeSession.phase !== "break") return;
+    const id = window.setInterval(() => {
+      setWetSpikeSession(wetSpikeRef.current.tick());
+    }, 100);
+    return () => window.clearInterval(id);
+  }, [runMode, wetSpikeSession.phase]);
+
   const ingestFrame = useEffectEvent((frame: FaceFeaturesV1 | null) => {
     if (runMode === "audit") {
       const phase = auditRef.current.getSnapshot().phase;
@@ -617,6 +683,45 @@ export function CalibrationPanel({
       const clock = fullscreenRef.current.clock();
       const next = fullscreenRef.current.ingestFeatures(frame, clock());
       applyFullscreenSnapshot(next);
+      return;
+    }
+    if (runMode === "wetspike") {
+      const phase = wetSpikeRef.current.getSnapshot().phase;
+      if (
+        phase !== "calibration" &&
+        phase !== "validation_pass1" &&
+        phase !== "validation_pass2"
+      ) {
+        return;
+      }
+      if (!trackingVideoEl || !landmarkerResult || !frame) return;
+      const w = trackingVideoEl.videoWidth;
+      const h = trackingVideoEl.videoHeight;
+      if (!(w > 1 && h > 1)) return;
+      if (!wetCanvasRef.current) {
+        wetCanvasRef.current = document.createElement("canvas");
+      }
+      const canvas = wetCanvasRef.current;
+      if (canvas.width !== w) canvas.width = w;
+      if (canvas.height !== h) canvas.height = h;
+      if (!wetCtxRef.current) {
+        wetCtxRef.current = canvas.getContext("2d", {
+          willReadFrequently: true,
+        });
+      }
+      const ctx = wetCtxRef.current;
+      if (!ctx) return;
+      ctx.drawImage(trackingVideoEl, 0, 0, w, h);
+      const imageData = ctx.getImageData(0, 0, w, h);
+      const now = performance.now();
+      void wetSpikeRef.current
+        .ingest({
+          frame: imageData,
+          features: frame,
+          result: landmarkerResult,
+          timestampMs: now,
+        })
+        .then((snap) => setWetSpikeSession(snap));
       return;
     }
     const phase = sessionRef.current.getSnapshot().phase;
@@ -657,6 +762,7 @@ export function CalibrationPanel({
     setStableSession(stableRef.current.getSnapshot());
     setHeadPoseSession(headPoseRef.current.getSnapshot());
     setFullscreenSession(fullscreenRef.current.getSnapshot());
+    setWetSpikeSession(wetSpikeRef.current.getSnapshot());
   }
 
   async function restoreFeasibilityWindow() {
@@ -698,6 +804,7 @@ export function CalibrationPanel({
     stableRef.current.cancel();
     headPoseRef.current.cancel();
     fullscreenRef.current.cancel();
+    wetSpikeRef.current.cancel();
     void restoreFeasibilityWindow();
     setRunMode("calibration");
     const fitConfig = selectedFitConfig();
@@ -720,6 +827,7 @@ export function CalibrationPanel({
     stableRef.current.cancel();
     headPoseRef.current.cancel();
     fullscreenRef.current.cancel();
+    wetSpikeRef.current.cancel();
     void restoreFeasibilityWindow();
     setRunMode("audit");
     auditRef.current.start();
@@ -741,6 +849,7 @@ export function CalibrationPanel({
     auditRef.current.cancel();
     headPoseRef.current.cancel();
     fullscreenRef.current.cancel();
+    wetSpikeRef.current.cancel();
     void restoreFeasibilityWindow();
     setRunMode("stable");
     stableRef.current.start();
@@ -762,6 +871,7 @@ export function CalibrationPanel({
     auditRef.current.cancel();
     stableRef.current.cancel();
     fullscreenRef.current.cancel();
+    wetSpikeRef.current.cancel();
     void restoreFeasibilityWindow();
     setRunMode("headpose");
     headPoseRef.current.start();
@@ -800,6 +910,7 @@ export function CalibrationPanel({
         stableRef.current.cancel();
         headPoseRef.current.cancel();
         fullscreenRef.current.cancel();
+        wetSpikeRef.current.cancel();
         await restoreFeasibilityWindow();
 
         fullscreenRef.current.setPhysicalDisplay(physicalDisplay);
@@ -860,6 +971,81 @@ export function CalibrationPanel({
     })();
   }
 
+  function onStartWetSpike() {
+    if (!trackingLive) {
+      setSaveNote("Start landmark tracking before WebEyeTrack spike.");
+      return;
+    }
+    const policy = assessDisplayPolicy();
+    if (!policy.supported) {
+      setSaveNote(policy.reason);
+      return;
+    }
+    if (!physicalDisplay.confirmed) {
+      setSaveNote(
+        "Confirm measured display width/height mm and viewing distance before WebEyeTrack spike.",
+      );
+      return;
+    }
+    if (!trackingVideoEl) {
+      setSaveNote("Live camera element unavailable for frame capture.");
+      return;
+    }
+    const transition = fullscreenTransitionRef.current!;
+    if (transition.isBusy() || fullscreenTransitionBusy) {
+      setSaveNote(
+        "Fullscreen transition still tearing down — wait a moment, then retry.",
+      );
+      return;
+    }
+    void (async () => {
+      setFullscreenTransitionBusy(true);
+      try {
+        sessionRef.current.cancel();
+        auditRef.current.cancel();
+        stableRef.current.cancel();
+        headPoseRef.current.cancel();
+        fullscreenRef.current.cancel();
+        wetSpikeRef.current.cancel();
+        await restoreFeasibilityWindow();
+        setRunMode("wetspike");
+        setSaveNote(null);
+        const outcome = await transition.runEntry();
+        if (outcome.status !== "committed") {
+          setWetSpikeSession(wetSpikeRef.current.cancel());
+          refreshSession();
+          return;
+        }
+        const frozen: FrozenDisplayGeometry = {
+          window: outcome.frozenWindow,
+          plane: outcome.frozenPlane,
+          camera: { widthPx: metrics.cameraWidth, heightPx: metrics.cameraHeight },
+          devicePixelRatio: outcome.devicePixelRatio,
+        };
+        const angularCtx = buildAngularGeometryContext({
+          physical: physicalDisplay,
+          frozen,
+        });
+        const snap = await wetSpikeRef.current.beginPreparing({
+          seed: Date.now() >>> 0,
+          maxPoints: 9,
+          frozenPlane: outcome.frozenPlane,
+          frozenWindow: outcome.frozenWindow,
+          frozenCamera: { widthPx: metrics.cameraWidth, heightPx: metrics.cameraHeight },
+          frozenDpr: outcome.devicePixelRatio,
+          physicalDisplay,
+          angularCtx,
+        });
+        setWetSpikeSession(snap);
+        refreshSession();
+      } catch (err) {
+        setSaveNote(err instanceof Error ? err.message : String(err));
+      } finally {
+        setFullscreenTransitionBusy(false);
+      }
+    })();
+  }
+
   function onCancel() {
     if (runMode === "audit") {
       auditRef.current.cancel();
@@ -870,6 +1056,11 @@ export function CalibrationPanel({
     } else if (runMode === "fullscreen") {
       fullscreenTransitionRef.current?.requestCancel();
       fullscreenRef.current.cancel();
+      wetSpikeRef.current.cancel();
+      void restoreFeasibilityWindow();
+    } else if (runMode === "wetspike") {
+      fullscreenTransitionRef.current?.requestCancel();
+      wetSpikeRef.current.cancel();
       void restoreFeasibilityWindow();
     } else {
       sessionRef.current.cancel();
@@ -886,6 +1077,8 @@ export function CalibrationPanel({
       headPoseRef.current.retryPoint();
     } else if (runMode === "fullscreen") {
       fullscreenRef.current.retryPoint();
+    } else if (runMode === "wetspike") {
+      // no-op for timeout skips in this protocol
     } else {
       sessionRef.current.retryPoint();
     }
@@ -913,13 +1106,17 @@ export function CalibrationPanel({
           ? isCollectingPhase(headPoseSession.phase)
           : runMode === "fullscreen"
             ? isFullscreenPresenting(fullscreenSession.phase)
+            : runMode === "wetspike"
+              ? isFullscreenPresenting(wetSpikeSession.phase) ||
+                wetSpikeSession.phase === "break"
             : isCollectingPhase(session.phase);
 
   const experimentNeedsRestart =
     (runMode === "audit" && auditSession.phase === "invalidated") ||
     (runMode === "stable" && stableSession.phase === "invalidated") ||
     (runMode === "headpose" && headPoseSession.phase === "invalidated") ||
-    (runMode === "fullscreen" && fullscreenSession.phase === "invalidated");
+    (runMode === "fullscreen" && fullscreenSession.phase === "invalidated") ||
+    (runMode === "wetspike" && wetSpikeSession.phase === "invalidated");
 
   const experimentUi =
     runMode === "audit"
@@ -930,6 +1127,8 @@ export function CalibrationPanel({
           ? headPoseSession
           : runMode === "fullscreen"
             ? fullscreenSession
+            : runMode === "wetspike"
+              ? wetSpikeSession
             : null;
 
   const planeTargets =
@@ -1070,7 +1269,7 @@ export function CalibrationPanel({
         }`}
         aria-label="Calibration fixation plane"
       >
-        {runMode === "fullscreen" && active ? (
+        {(runMode === "fullscreen" || runMode === "wetspike") && active ? (
           <>
             {planeCurrent ? (
               <>
@@ -1097,9 +1296,18 @@ export function CalibrationPanel({
                   {planeCurrent.headCue ? (
                     <p className="fullscreen-cue-pose">{planeCurrent.headCue}</p>
                   ) : null}
-                  {fullscreenSession.poseFeedback ? (
+                  {runMode === "fullscreen" && fullscreenSession.poseFeedback ? (
                     <p className="fullscreen-cue-feedback">
                       {fullscreenSession.poseFeedback.message}
+                    </p>
+                  ) : null}
+                  {runMode === "wetspike" ? (
+                    <p className="fullscreen-cue-feedback">
+                      {planePhase === "break"
+                        ? `Break ${(wetSpikeSession.breakRemainingMs / 1000).toFixed(1)}s`
+                        : planePhase === "calibration"
+                          ? "Calibration (5 accepted frames)"
+                          : "Validation (1s accepted frames)"}
                     </p>
                   ) : null}
                 </div>
@@ -1117,7 +1325,11 @@ export function CalibrationPanel({
                 type="button"
                 className="ghost-btn"
                 onClick={onRetry}
-                disabled={fullscreenSession.phase !== "point_failed"}
+                disabled={
+                  runMode === "fullscreen"
+                    ? fullscreenSession.phase !== "point_failed"
+                    : true
+                }
               >
                 Retry point
               </button>
@@ -1288,6 +1500,18 @@ export function CalibrationPanel({
               ? "Fullscreen teardown…"
               : "Start fullscreen feasibility"}
         </button>
+        <button
+          type="button"
+          className="ghost-btn"
+          onClick={onStartWetSpike}
+          disabled={active || !trackingLive || fullscreenTransitionBusy}
+        >
+          {active && runMode === "wetspike"
+            ? "WebEyeTrack spike…"
+            : fullscreenTransitionBusy
+              ? "Fullscreen teardown…"
+              : "Start WebEyeTrack spike"}
+        </button>
         <button type="button" className="ghost-btn" onClick={onCancel} disabled={!active}>
           Cancel
         </button>
@@ -1304,6 +1528,8 @@ export function CalibrationPanel({
                   ? headPoseSession.phase !== "point_failed"
                   : runMode === "fullscreen"
                     ? fullscreenSession.phase !== "point_failed"
+                    : runMode === "wetspike"
+                      ? true
                     : session.phase !== "point_failed"
           }
         >
@@ -1335,6 +1561,8 @@ export function CalibrationPanel({
           {planeMessage ??
             (runMode === "fullscreen"
               ? "Fullscreen feasibility invalidated — click Start fullscreen feasibility to restart."
+              : runMode === "wetspike"
+                ? "WebEyeTrack spike invalidated — click Start WebEyeTrack spike to restart."
               : runMode === "headpose"
                 ? "Head-pose invalidated — click Start head-pose to restart."
                 : runMode === "stable"
@@ -1403,6 +1631,10 @@ export function CalibrationPanel({
 
       {fullscreenSession.bundle ? (
         <FullScreenFeasibilityPanel bundle={fullscreenSession.bundle} />
+      ) : null}
+
+      {wetSpikeSession.bundle ? (
+        <WebEyeTrackSpikePanel bundle={wetSpikeSession.bundle} />
       ) : null}
 
       <div className="button-row">
