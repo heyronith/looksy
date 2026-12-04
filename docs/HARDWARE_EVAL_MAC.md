@@ -12,10 +12,12 @@ required before claiming real-webcam feasibility. **Do not invent numbers.**
 
 ## Calibration (settling-aware)
 
-1. Scroll so the calibration plane and Settings keyboard are both visible.
+1. Scroll so the calibration plane and Settings keyboard are both visible, then
+   **do not move/resize** the window or panel during the run.
 2. Start **9-point calibration**.
-3. For each target: wait for **Settle …s**, then hold fixation until
-   `Fixate · n/needed` completes. Do not rush during settle.
+3. For each target: wait for **Settle …s** (~0.6s), then hold fixation until
+   `Fixate · n/needed` completes. Do not rush during settle. If the plane moves,
+   the session should invalidate — restart after keeping layout still.
 4. Complete dashed **validation** targets the same way.
 5. Record the accuracy report **verbatim**:
    - Calibration plane size (CSS px)

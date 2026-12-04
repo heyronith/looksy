@@ -1,3 +1,4 @@
+import { monotonicNow } from "./clock";
 import { extractGazeFeatures, isUsableForCalibration } from "./extractFeatures";
 import { buildAccuracyReport } from "./evaluateCalibration";
 import { fitCalibrationModel, withValidationQuality } from "./fitCalibration";
@@ -36,6 +37,10 @@ export type SessionSnapshot = {
   model: CalibrationModelV1 | null;
   report: AccuracyReport | null;
   progress: number;
+  /** Plane frozen at session start; null when idle. */
+  frozenPlane: PlaneBounds | null;
+  /** True after fit if the live plane drifted from the frozen geometry. */
+  planeDriftWarning: boolean;
 };
 
 export type CalibrationSessionOptions = {
@@ -47,11 +52,16 @@ export type CalibrationSessionOptions = {
   /** Minimum gap between accepted observation timestamps (default 80ms). */
   minSampleSpacingMs?: number;
   /**
-   * Max L2 motion in (mean_iris_u, mean_iris_v) vs previous accepted sample.
+   * Max L2 motion across iris-geometry features vs previous accepted sample.
    * Larger jumps are treated as unstable fixation (default 0.1).
    */
   maxIrisMotion?: number;
-  /** Injectable wall clock (ms) for tests. */
+  /** Max CSS-pixel drift of the frozen calibration plane before invalidation. */
+  planeMoveTolerancePx?: number;
+  /**
+   * Injectable monotonic clock (ms). Must match the clock used for
+   * notifyTargetDisplayed / ingestFeatures (default: monotonicNow / performance.now).
+   */
   nowMs?: () => number;
 };
 
@@ -61,9 +71,24 @@ type AccuracyExtras = {
   inferenceLatencyMs?: number | null;
 };
 
+function planesDiffer(
+  a: PlaneBounds,
+  b: PlaneBounds,
+  tolerancePx: number,
+): boolean {
+  return (
+    Math.abs(a.left - b.left) > tolerancePx ||
+    Math.abs(a.top - b.top) > tolerancePx ||
+    Math.abs(a.width - b.width) > tolerancePx ||
+    Math.abs(a.height - b.height) > tolerancePx
+  );
+}
+
 /**
  * Guided multi-point calibration collector with settling, spacing, uniqueness,
- * and fixation-stability guards (applied to fit and validation targets alike).
+ * fixation-stability, and frozen-plane guards.
+ *
+ * All timing uses one monotonic clock domain (`nowMs` / `monotonicNow`).
  */
 export class CalibrationSession {
   private readonly samplesPerPoint: number;
@@ -71,6 +96,7 @@ export class CalibrationSession {
   private readonly settleMs: number;
   private readonly minSampleSpacingMs: number;
   private readonly maxIrisMotion: number;
+  private readonly planeMoveTolerancePx: number;
   private readonly nowMs: () => number;
 
   private targets: CalibrationTarget[];
@@ -83,12 +109,13 @@ export class CalibrationSession {
   private model: CalibrationModelV1 | null = null;
   private report: AccuracyReport | null = null;
   private plane: PlaneBounds = { left: 0, top: 0, width: 800, height: 450 };
+  private frozenPlane: PlaneBounds | null = null;
+  private planeDriftWarning = false;
   private accuracyExtras: AccuracyExtras = {};
 
-  /** Wall time when the current target became visible (null until notified). */
+  /** Monotonic time when the current target became visible (null until notified). */
   private pointShownAtMs: number | null = null;
   private lastAcceptedFeatureTs: number | null = null;
-  /** First six iris-geometry features for fixation stability. */
   private lastAcceptedIrisFeatures: number[] | null = null;
 
   constructor(options: CalibrationSessionOptions = {}) {
@@ -97,14 +124,52 @@ export class CalibrationSession {
     this.settleMs = options.settleMs ?? 600;
     this.minSampleSpacingMs = options.minSampleSpacingMs ?? 80;
     this.maxIrisMotion = options.maxIrisMotion ?? 0.1;
-    this.nowMs = options.nowMs ?? (() => Date.now());
+    this.planeMoveTolerancePx = options.planeMoveTolerancePx ?? 2;
+    this.nowMs = options.nowMs ?? monotonicNow;
     this.targets = defaultCalibrationPlan({
       includeExtras: options.includeExtras ?? false,
     });
   }
 
+  /** Current monotonic clock (same domain as settle/display). */
+  clock(): () => number {
+    return this.nowMs;
+  }
+
+  getSettleMs(): number {
+    return this.settleMs;
+  }
+
+  /**
+   * Update live plane bounds. During an active run, meaningful movement vs the
+   * frozen plane fails the session. After complete, sets a drift warning only.
+   */
   setPlane(plane: PlaneBounds): void {
     this.plane = plane;
+    if (
+      this.frozenPlane &&
+      (this.phase === "settling" ||
+        this.phase === "point_collecting" ||
+        this.phase === "fitting")
+    ) {
+      if (planesDiffer(this.frozenPlane, plane, this.planeMoveTolerancePx)) {
+        this.phase = "point_failed";
+        this.pointShownAtMs = null;
+        this.pointSamples = [];
+        this.message =
+          "Calibration plane moved or resized during collection — session invalidated. Keep the panel still and restart.";
+      }
+      return;
+    }
+    if (
+      this.frozenPlane &&
+      this.phase === "complete" &&
+      planesDiffer(this.frozenPlane, plane, this.planeMoveTolerancePx)
+    ) {
+      this.planeDriftWarning = true;
+      this.message =
+        "Calibration plane moved after fitting. The saved mapping may no longer match physical screen positions — recalibrate.";
+    }
   }
 
   setAccuracyExtras(extras: AccuracyExtras): void {
@@ -150,6 +215,8 @@ export class CalibrationSession {
       model: this.model,
       report: this.report,
       progress: this.targets.length ? donePoints / this.targets.length : 0,
+      frozenPlane: this.frozenPlane ? { ...this.frozenPlane } : null,
+      planeDriftWarning: this.planeDriftWarning,
     };
   }
 
@@ -164,12 +231,14 @@ export class CalibrationSession {
     this.message = null;
     this.model = null;
     this.report = null;
+    this.planeDriftWarning = false;
+    this.frozenPlane = { ...this.plane };
     this.beginPoint();
   }
 
   /**
    * Call when the current fixation target is actually painted on screen.
-   * Settling time is measured from this instant — not from the previous sample.
+   * Settling time is measured from this instant on the session monotonic clock.
    */
   notifyTargetDisplayed(atMs?: number): void {
     if (this.phase !== "settling" && this.phase !== "point_collecting") return;
@@ -185,10 +254,21 @@ export class CalibrationSession {
     this.pointShownAtMs = null;
     this.lastAcceptedFeatureTs = null;
     this.lastAcceptedIrisFeatures = null;
+    this.frozenPlane = null;
+    this.planeDriftWarning = false;
   }
 
   retryPoint(): void {
-    if (this.phase !== "point_failed" && this.phase !== "point_collecting" && this.phase !== "settling") {
+    if (
+      this.phase !== "point_failed" &&
+      this.phase !== "point_collecting" &&
+      this.phase !== "settling"
+    ) {
+      return;
+    }
+    // Plane-move failures require a full restart (frozen geometry may be wrong).
+    if (this.message?.includes("plane moved")) {
+      this.message = "Restart calibration after keeping the plane still.";
       return;
     }
     this.pointSamples = [];
@@ -200,12 +280,14 @@ export class CalibrationSession {
     this.phase = "settling";
   }
 
-  /** Ingest one tracking frame while a point is active. */
+  /**
+   * Ingest one tracking frame.
+   * `wallNowMs` must be from the same monotonic clock as notifyTargetDisplayed.
+   * Feature `timestamp_ms` is treated as the same domain when rejecting
+   * frames captured before settle end.
+   */
   ingestFeatures(features: FaceFeaturesV1 | null, wallNowMs?: number): SessionSnapshot {
-    if (
-      this.phase !== "point_collecting" &&
-      this.phase !== "settling"
-    ) {
+    if (this.phase !== "point_collecting" && this.phase !== "settling") {
       return this.getSnapshot();
     }
     const target = this.targets[this.index];
@@ -214,13 +296,12 @@ export class CalibrationSession {
     const now = wallNowMs ?? this.nowMs();
 
     if (this.pointShownAtMs == null) {
-      // Target not painted yet — do not accept or reject.
       this.phase = "settling";
       return this.getSnapshot();
     }
 
-    const sinceShown = now - this.pointShownAtMs;
-    if (sinceShown < this.settleMs) {
+    const settleEndsAt = this.pointShownAtMs + this.settleMs;
+    if (now < settleEndsAt) {
       this.phase = "settling";
       return this.getSnapshot();
     }
@@ -236,6 +317,15 @@ export class CalibrationSession {
     }
 
     const featureTs = extracted.timestamp_ms;
+    // Frame capture time predates settle end (shared monotonic domain).
+    if (featureTs < settleEndsAt) {
+      this.rejectedForPoint += 1;
+      if (this.rejectedForPoint >= this.maxRejects) {
+        this.failPoint(target, "pre_settle_frame");
+      }
+      return this.getSnapshot();
+    }
+
     if (
       this.lastAcceptedFeatureTs != null &&
       featureTs <= this.lastAcceptedFeatureTs
@@ -251,7 +341,6 @@ export class CalibrationSession {
       this.lastAcceptedFeatureTs != null &&
       featureTs - this.lastAcceptedFeatureTs < this.minSampleSpacingMs
     ) {
-      // Too soon — wait without counting as a hard reject.
       return this.getSnapshot();
     }
 
@@ -314,12 +403,13 @@ export class CalibrationSession {
       const validationSamples = this.allSamples.filter((s) =>
         s.targetId.startsWith("val-"),
       );
+      const planeForReport = this.frozenPlane ?? this.plane;
       let model = fitCalibrationModel(trainSamples);
       const report = buildAccuracyReport({
         model,
         trainSamples,
         validationSamples,
-        calibrationPlane: this.plane,
+        calibrationPlane: planeForReport,
         meanKeyWidthPx: this.accuracyExtras.meanKeyWidthPx ?? null,
         inferenceFps: this.accuracyExtras.inferenceFps,
         inferenceLatencyMs: this.accuracyExtras.inferenceLatencyMs,
@@ -331,8 +421,8 @@ export class CalibrationSession {
       this.pointShownAtMs = null;
       this.message =
         model.quality === "insufficient"
-          ? "Calibration finished but validation error is high — treat gaze as research-quality only."
-          : "Calibration complete. Validation metrics are shown below.";
+          ? "Calibration finished but validation error is high — treat gaze as research-quality only. Do not move the calibration plane without recalibrating."
+          : "Calibration complete. Moving or resizing the calibration plane can invalidate physical gaze alignment — recalibrate after layout changes.";
     } catch (err) {
       this.phase = "point_failed";
       this.message = err instanceof Error ? err.message : String(err);

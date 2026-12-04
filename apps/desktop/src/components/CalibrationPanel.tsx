@@ -45,6 +45,8 @@ const emptySession: SessionSnapshot = {
   model: null,
   report: null,
   progress: 0,
+  frozenPlane: null,
+  planeDriftWarning: false,
 };
 
 function observeBounds(
@@ -137,17 +139,18 @@ export function CalibrationPanel({
   const awaitingDisplay = session.awaitingDisplay;
   const currentTargetId = session.current?.id ?? null;
 
-  // Mark target displayed after paint; settling is timed from this call.
+  // Mark target displayed after paint; settling uses the session monotonic clock.
   useEffect(() => {
     if (!awaitingDisplay || !currentTargetId) return;
     const id = requestAnimationFrame(() => {
-      sessionRef.current.notifyTargetDisplayed(performance.now());
+      const clock = sessionRef.current.clock();
+      sessionRef.current.notifyTargetDisplayed(clock());
       setSession(sessionRef.current.getSnapshot());
     });
     return () => cancelAnimationFrame(id);
   }, [awaitingDisplay, currentTargetId]);
 
-  // Tick settle countdown while settling.
+  // Tick settle countdown while settling (same clock as notify/ingest).
   useEffect(() => {
     if (session.phase !== "settling") return;
     const id = window.setInterval(() => {
@@ -159,7 +162,8 @@ export function CalibrationPanel({
   const ingestFrame = useEffectEvent((frame: FaceFeaturesV1 | null) => {
     const phase = sessionRef.current.getSnapshot().phase;
     if (phase !== "point_collecting" && phase !== "settling") return;
-    const next = sessionRef.current.ingestFeatures(frame, performance.now());
+    const clock = sessionRef.current.clock();
+    const next = sessionRef.current.ingestFeatures(frame, clock());
     setSession(next);
     if (next.phase === "complete" && next.model) {
       setModel(next.model);
@@ -236,7 +240,9 @@ export function CalibrationPanel({
         Guided 9-point personalization with settling time, spaced samples, and
         fixation stability checks. Mapping is <strong>same-window Settings research
         only</strong> — floating-keyboard / desktop-global mapping is unsupported.
-        Heuristic quality ≠ calibrated confidence; uncertainty stays null.
+        Keep the calibration plane still during a run; moving it after fitting can
+        invalidate physical alignment. Heuristic quality ≠ calibrated confidence;
+        uncertainty stays null.
       </p>
 
       {displayNote ? (
@@ -333,13 +339,23 @@ export function CalibrationPanel({
 
       {session.message ? (
         <p
-          className={session.phase === "point_failed" ? "error-text" : "fine-print"}
+          className={
+            session.phase === "point_failed" || session.planeDriftWarning
+              ? "error-text"
+              : "fine-print"
+          }
           role="status"
         >
           {session.message}
           {session.phase === "point_collecting" && session.current
             ? ` · rejected this point: ${session.rejectedForPoint}`
             : null}
+        </p>
+      ) : null}
+      {session.planeDriftWarning && !session.message ? (
+        <p className="warn-text" role="status">
+          Calibration plane moved after fitting. Recalibrate before trusting gaze
+          alignment — refreshing CSS bounds does not preserve physical calibration.
         </p>
       ) : null}
 

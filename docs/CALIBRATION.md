@@ -12,14 +12,25 @@ claim production gaze typing from a cursor demo.
 
 ## Sampling protocol
 
+Timing uses a **single monotonic clock** (`performance.now` / `monotonicNow`).
+Never mix with `Date.now()`.
+
 For every fit and validation target:
 
 1. Target becomes visible → `notifyTargetDisplayed` (UI after paint).
-2. **Settling interval** (default 600 ms) — no samples accepted.
+2. **Settling interval** (default 600 ms) — no samples accepted; snapshots report
+   remaining settle time from the same clock.
 3. Collect **unique**, timestamp-ordered observations with **minimum spacing**.
-4. Reject blinks / missing face / missing iris / **stale frames** / **unstable**
-   iris motion between accepted samples.
+4. Reject blinks / missing face / missing iris / **stale frames** /
+   **pre-settle capture timestamps** / **unstable** iris motion.
 5. Retry resets settle; cancel clears the session without a model.
+
+## Calibration-plane freeze
+
+At session start the calibration-plane CSS bounds are **frozen**. Meaningful
+move/resize during collection **invalidates** the run. After fitting, a later
+plane drift only sets a warning — refreshing `getBoundingClientRect` does **not**
+preserve physical gaze calibration. Recalibrate after moving the panel.
 
 ## Observed vs inferred measurements
 
