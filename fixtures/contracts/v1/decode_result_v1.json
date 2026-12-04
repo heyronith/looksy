@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "candidates": [
+    { "text": "hello", "score": 3.2 },
+    { "text": "help", "score": 1.1 },
+    { "text": "yellow", "score": 0.4 }
+  ],
+  "confidence": 0.66,
+  "abstain": false,
+  "committed": false
+}

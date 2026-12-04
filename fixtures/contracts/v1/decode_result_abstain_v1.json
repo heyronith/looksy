@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "candidates": [],
+  "confidence": 0.12,
+  "abstain": true,
+  "abstain_reason": "low_confidence",
+  "committed": false
+}

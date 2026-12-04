@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "timestamp_ms": 1250,
+  "x": 0.42,
+  "y": 0.37,
+  "confidence": 0.81,
+  "uncertainty": {
+    "sigma_x": 0.04,
+    "sigma_y": 0.05
+  },
+  "fixation": {
+    "is_fixation": true,
+    "duration_ms": 180
+  }
+}
