@@ -39,17 +39,25 @@ Keep **synthetic** and **real-webcam** results in separate rows / reports.
 
 ## Run B — second Mac evaluation (same conditions)
 
-Purpose: compare baseline vs any **improved** calibration choice (e.g. affine or
-alternate λ suggested by Run A diagnostics) under **identical** lighting and
-seating. Do not change room lights, chair, or camera angle between runs.
+Purpose: compare baseline vs a **candidate** basis/λ chosen from Run A’s
+exploratory model-compare table under **identical** lighting and seating. Do not
+change room lights, chair, or camera angle between runs.
+
+**Important:** Run A model-compare scores are *exploratory model selection* on
+that split. They are **not** an independent generalization estimate. Evaluate the
+chosen candidate on a **fresh** Run B 4-target validation trial.
 
 1. Keep the same machine, display, distance (~50–70 cm), and lamp setup as Run A.
 2. Clear or overwrite the previous local model if needed so results are not mixed.
-3. Recalibrate with the candidate configuration suggested by diagnostics
-   (document which: affine / λ / other).
-4. Complete the same validation protocol; fill a **second** record table.
-5. Compare Run A vs Run B median / p90 / key-width / baseline — report only
+3. In the Settings calibration panel, set **Basis** and **Ridge λ** to the
+   candidate from Run A (default remains polynomial λ=0.08). Confirm the label
+   matches before starting.
+4. Recalibrate fully (new fit + new held-out validation). Document the selected
+   config (also shown in the accuracy report and diagnostics export).
+5. Fill a **second** record table from Run B’s fresh validation metrics only.
+6. Compare Run A vs Run B median / p90 / key-width / baseline — report only
    measured deltas. If nothing improved on real webcam, say so explicitly.
+   Do **not** quote the Run A model-compare score as the Run B result.
 
 ## Mapping sanity (same-window only)
 
@@ -68,7 +76,8 @@ seating. Do not change room lights, chair, or camera angle between runs.
 
 1. **Stop** tracking; confirm OS camera indicator clears.
 2. No video/landmark upload expected.
-3. Diagnostics export must remain statistics-only (no frames / landmarks).
+3. Diagnostics export must remain aggregate statistics only (no frames,
+   landmarks, or sample-level predicted coordinates).
 
 ## Record table — Run A (fill only with measured values)
 
@@ -83,21 +92,22 @@ seating. Do not change room lights, chair, or camera angle between runs.
 | Baseline center median | |
 | Inference FPS / latency | |
 | Best geometry hypothesis / Δ px | |
-| Best model-compare row | |
-| Smoothing raw → smoothed / latency | |
+| Fit config used (basis / λ) | |
+| Best exploratory model-compare row (selection only) | |
+| Smoothing raw → smoothed / theoretical lag | |
 | Head-move note | |
 | Quality label | |
 
-## Record table — Run B (same conditions; improved candidate)
+## Record table — Run B (same conditions; fresh validation of candidate)
 
 | Metric | Value |
 |--------|-------|
 | Date / machine | |
-| Candidate config (affine / λ / …) | |
+| Fit config used (basis / λ) | |
 | Validation n / rejected | |
 | Median (plane / px / keys) | |
 | p90 (plane / px / keys) | |
 | Baseline center median | |
 | Δ median vs Run A (px / keys) | |
 | Inference FPS / latency | |
-| Notes | |
+| Notes (do not reuse Run A selection score) | |

@@ -228,8 +228,11 @@ export type ModelCompareRow = {
 
 export type SmoothingProbe = {
   windowMs: number;
-  /** Extra latency introduced by the smoother (≈ window/2 for moving average). */
-  addedLatencyMs: number;
+  /**
+   * Theoretical effective lag of a uniform causal moving-average filter
+   * (≈ windowMs / 2). Not a measured processing delay.
+   */
+  theoreticalLagMs: number;
   rawMedianPx: number | null;
   smoothedMedianPx: number | null;
   note: string;
@@ -240,6 +243,11 @@ export type DiagnosticBundle = {
   created_at_ms: number;
   /** Explicitly marks that numbers may be synthetic or real — set by caller. */
   dataSource: "synthetic_fixture" | "session_held_out";
+  /** Configuration used for the primary fitted model in this session. */
+  fitConfig: {
+    basisKind: BasisKind;
+    ridgeLambda: number;
+  };
   perTarget: PerTargetErrorSummary[];
   geometryHypotheses: GeometryHypothesisResult[];
   modelCompare: ModelCompareRow[];

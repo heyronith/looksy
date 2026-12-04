@@ -4,6 +4,7 @@ import {
   buildDiagnosticExport,
   diagnosticExportJson,
 } from "../gaze/diagnosticExport";
+import { formatFitConfig } from "../gaze/fitConfig";
 import { formatModelCompare } from "../gaze/modelCompare";
 import { formatPerTargetSummaries } from "../gaze/perTargetDiagnostics";
 import type { AccuracyReport, DiagnosticBundle } from "../gaze/types";
@@ -30,7 +31,7 @@ export function DiagnosticsPanel({ diagnostics, accuracy }: Props) {
     a.click();
     URL.revokeObjectURL(url);
     setExportNote(
-      "Exported numerical diagnostics only (no video, no raw landmarks).",
+      "Exported aggregate statistics only (no video, landmarks, or sample predictions).",
     );
   }
 
@@ -45,8 +46,9 @@ export function DiagnosticsPanel({ diagnostics, accuracy }: Props) {
       </h3>
       <p className="panel-copy">
         Held-out residual analysis to explain large calibration error. Source:{" "}
-        <strong>{diagnostics.dataSource}</strong>. Synthetic fixture wins are not
-        real-webcam claims.
+        <strong>{diagnostics.dataSource}</strong>. Primary fit:{" "}
+        <strong>{formatFitConfig(diagnostics.fitConfig)}</strong>. Synthetic
+        fixture wins are not real-webcam claims.
       </p>
 
       <h4 className="diag-heading">Target vs prediction scatter</h4>
@@ -86,7 +88,12 @@ export function DiagnosticsPanel({ diagnostics, accuracy }: Props) {
         </p>
       )}
 
-      <h4 className="diag-heading">Model comparison (same held-out protocol)</h4>
+      <h4 className="diag-heading">Model comparison (exploratory on this split)</h4>
+      <p className="fine-print">
+        Use these scores to pick a Run B candidate only. Do not treat the Run A
+        selection score as an independent generalization result — re-validate on a
+        fresh trial with the selector above.
+      </p>
       <pre className="accuracy-report" aria-label="Model comparison table">
         {formatModelCompare(diagnostics.modelCompare)}
       </pre>
@@ -95,8 +102,8 @@ export function DiagnosticsPanel({ diagnostics, accuracy }: Props) {
         <>
           <h4 className="diag-heading">Temporal smoothing probe</h4>
           <p className="fine-print">
-            Window {diagnostics.smoothing.windowMs} ms · added latency ≈{" "}
-            {diagnostics.smoothing.addedLatencyMs.toFixed(0)} ms · raw median{" "}
+            Window {diagnostics.smoothing.windowMs} ms · theoretical filter lag ≈{" "}
+            {diagnostics.smoothing.theoreticalLagMs.toFixed(0)} ms · raw median{" "}
             {diagnostics.smoothing.rawMedianPx?.toFixed(1) ?? "—"} px → smoothed{" "}
             {diagnostics.smoothing.smoothedMedianPx?.toFixed(1) ?? "—"} px
           </p>
@@ -121,7 +128,8 @@ export function DiagnosticsPanel({ diagnostics, accuracy }: Props) {
         </p>
       ) : (
         <p className="fine-print">
-          Opt-in export is statistics only — never video or persistent landmarks.
+          Opt-in export is aggregate statistics only — no video, landmarks, or
+          sample-level predictions (scatter points stay in-memory for the UI).
         </p>
       )}
     </section>

@@ -17,3 +17,4 @@ export * from "./modelCompare";
 export * from "./temporalSmooth";
 export * from "./buildDiagnostics";
 export * from "./diagnosticExport";
+export * from "./fitConfig";

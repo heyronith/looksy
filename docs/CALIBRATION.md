@@ -65,21 +65,28 @@ Bounds refresh on resize **and** scroll.
 
 ## Task 03.5 — Accuracy diagnostics
 
+Before starting, choose **basis** and **ridge λ** in the Settings panel (default
+**polynomial λ=0.08**). That configuration is applied to the **actual** session
+fit and is labeled in the accuracy report, diagnostics bundle, and export.
+
 After a calibration completes, the Settings panel shows a **diagnostics** section
 built only from held-out validation residuals (no camera frames recorded):
 
 1. **Per-target summaries** — median error, signed H/V bias, prediction dispersion.
-2. **Scatter** — intended fixation points vs predicted points (SVG; numerical only).
+2. **Scatter** — intended fixation points vs predicted points (SVG; in-memory only).
 3. **Geometry / feature hypotheses** — probes for axis swap, mirroring, iris sign
    flips, and left/right eye swaps. A winning hypothesis is a diagnostic signal,
    not an automatic fix.
 4. **Model comparison** — affine vs polynomial ridge plus a small λ sweep on the
-   **same** train/validation split used for the session.
-5. **Temporal smoothing probe** — optional moving-average on fixation predictions
-   with documented added latency (≈ window/2). Fixation-only gains often **do not**
-   transfer to continuous swipe decoding (lag blurs path curvature).
-6. **Opt-in export** — JSON of numerical statistics only (no video, no raw
-   landmarks, no feature vectors by default).
+   **same** train/validation split. Treat as **exploratory selection**; evaluate a
+   candidate on a **fresh Run B** validation trial (do not reuse the Run A score).
+5. **Temporal smoothing probe** — per-target causal moving-average (history resets
+   at target boundaries). `theoreticalLagMs` ≈ window/2 is filter lag theory, not
+   measured processing delay. Fixation-only gains often **do not** transfer to
+   continuous swipe decoding.
+6. **Opt-in export** — aggregate statistics only (counts, medians, biases,
+   dispersion, model-compare, hypotheses). No video, landmarks, feature vectors, or
+   sample-level `predictions` arrays.
 
 `dataSource` on the diagnostic bundle is either `session_held_out` (real run) or
 `synthetic_fixture` (CI). Never treat synthetic fixture wins as real-webcam

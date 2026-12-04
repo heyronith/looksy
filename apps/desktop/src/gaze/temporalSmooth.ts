@@ -9,12 +9,16 @@ import type {
 } from "./types";
 
 /**
- * Causal moving-average smoother over predictions ordered by feature timestamp.
- * Added latency ≈ windowMs / 2 for a uniform window (documented, not claimed optimal).
+ * Causal moving-average smoother over predictions, grouped by validation target.
+ * History resets when `targetId` changes so one fixation cannot bleed into the next.
  *
- * Fixation-only gains from smoothing often do **not** transfer to continuous
- * eye-swipe trajectories: swipe decoding needs responsive motion, and lag
- * blurs path curvature that a decoder would rely on.
+ * `theoreticalLagMs` ≈ windowMs / 2 is the approximate effective lag of a uniform
+ * causal moving-average filter — **not** a measured wall-clock processing delay
+ * (the filter does not wait for future frames).
+ *
+ * Fixation-only gains often do **not** transfer to continuous eye-swipe
+ * trajectories: swipe decoding needs responsive motion, and lag blurs path
+ * curvature a decoder would rely on.
  */
 export function probeTemporalSmoothing(options: {
   model: CalibrationModelV1;
@@ -27,13 +31,23 @@ export function probeTemporalSmoothing(options: {
   const usable = options.validationSamples
     .filter((s) => s.features.validity === "valid" && s.features.vector)
     .slice()
-    .sort((a, b) => a.features.timestamp_ms - b.features.timestamp_ms);
+    .sort((a, b) => {
+      const byTarget = a.targetId.localeCompare(b.targetId);
+      if (byTarget !== 0) return byTarget;
+      return a.features.timestamp_ms - b.features.timestamp_ms;
+    });
 
   const rawErrs: number[] = [];
   const smoothErrs: number[] = [];
-  const history: Array<{ t: number; p: Point2 }> = [];
+  let history: Array<{ t: number; p: Point2 }> = [];
+  let activeTargetId: string | null = null;
 
   for (const s of usable) {
+    if (s.targetId !== activeTargetId) {
+      history = [];
+      activeTargetId = s.targetId;
+    }
+
     const pred = applyModel(options.model, s.features.vector!);
     const t = s.features.timestamp_ms;
     const dx = (pred.x - s.target.x) * plane.width;
@@ -52,10 +66,10 @@ export function probeTemporalSmoothing(options: {
 
   return {
     windowMs,
-    addedLatencyMs: windowMs / 2,
+    theoreticalLagMs: windowMs / 2,
     rawMedianPx: median(rawErrs),
     smoothedMedianPx: median(smoothErrs),
     note:
-      "Moving-average fixation smoother. Latency ≈ window/2. Improvements on held-out fixations may not help continuous swipe decoding, which needs low-lag motion.",
+      "Per-target causal moving-average (history resets at target boundaries). theoreticalLagMs ≈ window/2 is filter lag theory, not measured processing delay. Fixation gains may not help continuous swipe decoding.",
   };
 }

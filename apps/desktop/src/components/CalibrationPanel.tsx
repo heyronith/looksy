@@ -18,7 +18,13 @@ import {
   saveCalibrationLocally,
 } from "../gaze/storage";
 import { formatAccuracySummary } from "../gaze/evaluateCalibration";
-import type { CalibrationModelV1, PlaneBounds } from "../gaze/types";
+import {
+  DEFAULT_FIT_CONFIG,
+  FIT_LAMBDA_CHOICES,
+  formatFitConfig,
+  type CalibrationFitConfig,
+} from "../gaze/fitConfig";
+import type { BasisKind, CalibrationModelV1, PlaneBounds } from "../gaze/types";
 import type { KeyboardLayout } from "../lib/types";
 import type { FaceFeaturesV1, TrackingMetrics, TrackingState } from "../tracking/types";
 
@@ -46,6 +52,7 @@ const emptySession: SessionSnapshot = {
   model: null,
   report: null,
   diagnostics: null,
+  fitConfig: { ...DEFAULT_FIT_CONFIG },
   progress: 0,
   frozenPlane: null,
   planeDriftWarning: false,
@@ -91,6 +98,8 @@ export function CalibrationPanel({
     () => loadCalibrationLocally()?.model ?? null,
   );
   const [includeExtras, setIncludeExtras] = useState(false);
+  const [fitBasis, setFitBasis] = useState<BasisKind>(DEFAULT_FIT_CONFIG.basisKind);
+  const [fitLambda, setFitLambda] = useState<number>(DEFAULT_FIT_CONFIG.ridgeLambda);
   const [displayNote] = useState<string | null>(() => {
     const policy = assessDisplayPolicy();
     return policy.supported ? null : policy.reason;
@@ -192,6 +201,10 @@ export function CalibrationPanel({
     setSession(sessionRef.current.getSnapshot());
   }
 
+  function selectedFitConfig(): CalibrationFitConfig {
+    return { basisKind: fitBasis, ridgeLambda: fitLambda };
+  }
+
   function onStart() {
     if (!trackingLive) {
       setSaveNote("Start landmark tracking before calibration.");
@@ -202,7 +215,8 @@ export function CalibrationPanel({
       setSaveNote(policy.reason);
       return;
     }
-    sessionRef.current.start({ includeExtras });
+    const fitConfig = selectedFitConfig();
+    sessionRef.current.start({ includeExtras, fitConfig });
     setSaveNote(null);
     refreshSession();
   }
@@ -308,6 +322,43 @@ export function CalibrationPanel({
         />
       </div>
 
+      <div className="fit-config-row" role="group" aria-label="Calibration fit configuration">
+        <label className="fit-config-field">
+          <span className="fine-print">Basis</span>
+          <select
+            value={fitBasis}
+            disabled={active}
+            onChange={(e) =>
+              setFitBasis(e.target.value === "affine" ? "affine" : "polynomial")
+            }
+            aria-label="Ridge basis"
+          >
+            <option value="polynomial">Polynomial (default)</option>
+            <option value="affine">Affine</option>
+          </select>
+        </label>
+        <label className="fit-config-field">
+          <span className="fine-print">Ridge λ</span>
+          <select
+            value={String(fitLambda)}
+            disabled={active}
+            onChange={(e) => setFitLambda(Number(e.target.value))}
+            aria-label="Ridge lambda"
+          >
+            {FIT_LAMBDA_CHOICES.map((λ) => (
+              <option key={λ} value={λ}>
+                {λ === DEFAULT_FIT_CONFIG.ridgeLambda ? `${λ} (default)` : String(λ)}
+              </option>
+            ))}
+          </select>
+        </label>
+        <p className="fine-print fit-config-note">
+          Applied to the actual fit ({formatFitConfig(selectedFitConfig())}). Run A
+          model-compare scores are exploratory — evaluate a candidate on a fresh Run B
+          validation trial.
+        </p>
+      </div>
+
       <div className="button-row">
         <button
           type="button"
@@ -363,6 +414,8 @@ export function CalibrationPanel({
 
       {session.report ? (
         <pre className="accuracy-report" aria-label="Accuracy report">
+          Fit config: {formatFitConfig(session.fitConfig)}
+          {"\n"}
           {formatAccuracySummary(session.report)}
           {"\n"}
           Train median norm (fit data, not held-out):{" "}

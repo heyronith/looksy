@@ -194,6 +194,12 @@ describe("CalibrationSession plane freeze", () => {
     expect(fast.getSnapshot().diagnostics).not.toBeNull();
     expect(fast.getSnapshot().diagnostics?.dataSource).toBe("session_held_out");
     expect(fast.getSnapshot().diagnostics?.perTarget.length).toBeGreaterThan(0);
+    expect(fast.getSnapshot().fitConfig).toEqual({
+      basisKind: "polynomial",
+      ridgeLambda: 0.08,
+    });
+    expect(fast.getSnapshot().model?.basisKind).toBe("polynomial");
+    expect(fast.getSnapshot().model?.ridgeLambda).toBe(0.08);
     fast.setPlane({ left: 0, top: 50, width: 640, height: 360 });
     expect(fast.getSnapshot().planeDriftWarning).toBe(true);
     expect(fast.getSnapshot().message).toMatch(/moved after fitting/i);

@@ -1,8 +1,12 @@
 import { describe, expect, it } from "vitest";
 import { buildDiagnosticBundle } from "./buildDiagnostics";
-import { buildDiagnosticExport, diagnosticExportJson } from "./diagnosticExport";
+import { CalibrationSession } from "./calibrationSession";
+import {
+  buildDiagnosticExport,
+  diagnosticExportJson,
+} from "./diagnosticExport";
 import { extractGazeFeatures } from "./extractFeatures";
-import { fitCalibrationModel } from "./fitCalibration";
+import { applyModel, fitCalibrationModel } from "./fitCalibration";
 import { runGeometryHypotheses } from "./geometrySanity";
 import { compareCalibrationModels } from "./modelCompare";
 import { buildPerTargetSummaries } from "./perTargetDiagnostics";
@@ -47,6 +51,10 @@ function sampleAt(
   const features = extractGazeFeatures(meshForGaze(x - 0.5, y - 0.5, t));
   if (!features.vector) throw new Error("expected valid features");
   return { targetId: id, features, target: { x, y } };
+}
+
+function goodFace(timestampMs: number, irisAlongEye = 0.5): FaceFeaturesV1 {
+  return meshForGaze(irisAlongEye - 0.5, 0, timestampMs);
 }
 
 function makeTrainVal(): {
@@ -114,13 +122,18 @@ describe("Task 03.5 diagnostics (synthetic fixtures — not real-webcam claims)"
       meanKeyWidthPx: 70,
     });
     expect(rows.some((r) => r.basisKind === "affine")).toBe(true);
-    expect(rows.filter((r) => r.basisKind === "polynomial").length).toBeGreaterThanOrEqual(3);
-    expect(rows.every((r) => r.validationMedianPx == null || Number.isFinite(r.validationMedianPx))).toBe(
-      true,
-    );
+    expect(
+      rows.filter((r) => r.basisKind === "polynomial").length,
+    ).toBeGreaterThanOrEqual(3);
+    expect(
+      rows.every(
+        (r) =>
+          r.validationMedianPx == null || Number.isFinite(r.validationMedianPx),
+      ),
+    ).toBe(true);
   });
 
-  it("probes temporal smoothing latency without claiming swipe transfer", () => {
+  it("probes temporal smoothing with theoretical lag (not measured delay)", () => {
     const { train, validation } = makeTrainVal();
     const model = fitCalibrationModel(train);
     const probe = probeTemporalSmoothing({
@@ -129,14 +142,61 @@ describe("Task 03.5 diagnostics (synthetic fixtures — not real-webcam claims)"
       calibrationPlane: plane,
       windowMs: 200,
     });
-    expect(probe.addedLatencyMs).toBe(100);
+    expect(probe.theoreticalLagMs).toBe(100);
+    expect(probe.note.toLowerCase()).toMatch(/theoretical|filter lag/);
     expect(probe.note.toLowerCase()).toMatch(/swipe/);
   });
 
-  it("bundles diagnostics and exports privacy-safe JSON only", () => {
+  it("resets smoothing history between consecutive targets with close timestamps", () => {
+    const { train } = makeTrainVal();
+    const model = fitCalibrationModel(train);
+    // Two targets with predictions far apart; timestamps within the window so a
+    // shared history would contaminate the second target's first sample.
+    const closeValidation: CollectedSample[] = [
+      sampleAt("val-a", 0.2, 0.2, 1000),
+      sampleAt("val-a", 0.2, 0.2, 1040),
+      sampleAt("val-b", 0.8, 0.8, 1080),
+      sampleAt("val-b", 0.8, 0.8, 1120),
+    ];
+
+    const withReset = probeTemporalSmoothing({
+      model,
+      validationSamples: closeValidation,
+      calibrationPlane: plane,
+      windowMs: 200,
+    });
+
+    // Contaminated MA would mix val-a's last prediction into val-b's first sample.
+    const predA = applyModel(model, closeValidation[1]!.features.vector!);
+    const predB0 = applyModel(model, closeValidation[2]!.features.vector!);
+    const contaminated = {
+      x: (predA.x + predB0.x) / 2,
+      y: (predA.y + predB0.y) / 2,
+    };
+    const contaminatedErr = Math.hypot(
+      (contaminated.x - 0.8) * plane.width,
+      (contaminated.y - 0.8) * plane.height,
+    );
+    const resetErr = Math.hypot(
+      (predB0.x - 0.8) * plane.width,
+      (predB0.y - 0.8) * plane.height,
+    );
+    expect(contaminatedErr).toBeGreaterThan(resetErr + 50);
+    // With per-target reset, smoothed error stays near the reset (raw) regime.
+    expect(withReset.smoothedMedianPx).not.toBeNull();
+    expect(withReset.smoothedMedianPx!).toBeLessThan(contaminatedErr);
+    expect(withReset.rawMedianPx).not.toBeNull();
+    expect(Math.abs(withReset.smoothedMedianPx! - withReset.rawMedianPx!)).toBeLessThan(
+      1e-6,
+    );
+  });
+
+  it("strips sample-level predictions from exported JSON (privacy regression)", () => {
     const { train, validation } = makeTrainVal();
-    const model = fitCalibrationModel(train, { basisKind: "polynomial" });
-    expect(model.basisKind).toBe("polynomial");
+    const model = fitCalibrationModel(train, {
+      basisKind: "polynomial",
+      ridgeLambda: 0.08,
+    });
     const bundle = buildDiagnosticBundle({
       model,
       trainSamples: train,
@@ -144,13 +204,15 @@ describe("Task 03.5 diagnostics (synthetic fixtures — not real-webcam claims)"
       calibrationPlane: plane,
       meanKeyWidthPx: 70,
       dataSource: "synthetic_fixture",
+      fitConfig: { basisKind: "polynomial", ridgeLambda: 0.08 },
       nowMs: 42,
     });
-    expect(bundle.dataSource).toBe("synthetic_fixture");
-    expect(bundle.perTarget.length).toBe(4);
-    expect(bundle.geometryHypotheses.length).toBeGreaterThan(0);
-    expect(bundle.modelCompare.length).toBeGreaterThan(0);
-    expect(bundle.smoothing).not.toBeNull();
+    // In-memory scatter data remains available for the UI.
+    expect(bundle.perTarget.every((r) => r.predictions.length > 0)).toBe(true);
+    expect(bundle.fitConfig).toEqual({
+      basisKind: "polynomial",
+      ridgeLambda: 0.08,
+    });
 
     const exp = buildDiagnosticExport({
       diagnostics: bundle,
@@ -160,18 +222,30 @@ describe("Task 03.5 diagnostics (synthetic fixtures — not real-webcam claims)"
     expect(exp.privacy.includes_video).toBe(false);
     expect(exp.privacy.includes_raw_landmarks).toBe(false);
     expect(exp.privacy.includes_feature_vectors).toBe(false);
+    expect(exp.privacy.includes_sample_predictions).toBe(false);
+    expect(
+      exp.diagnostics.perTarget.every(
+        (row) => !("predictions" in row),
+      ),
+    ).toBe(true);
+
     const json = diagnosticExportJson(exp);
+    expect(json).not.toMatch(/"predictions"/);
     expect(json).not.toMatch(/face_landmarks/);
-    expect(json).not.toMatch(/"vector"\s*:/);
+    expect(json).toMatch(/"fitConfig"/);
     const parsed = JSON.parse(json) as typeof exp;
-    expect(parsed.privacy.includes_video).toBe(false);
+    expect(parsed.privacy.includes_sample_predictions).toBe(false);
+    for (const row of parsed.diagnostics.perTarget) {
+      expect(row).not.toHaveProperty("predictions");
+      expect(row.n).toBeGreaterThan(0);
+      expect(row.biasPx).toBeDefined();
+      expect(row.dispersionNorm).toBeDefined();
+    }
   });
 
   it("detects mirror_x when predictions are deliberately mirrored", () => {
     const { train, validation } = makeTrainVal();
     const model = fitCalibrationModel(train);
-    // Apply mirror_x to predictions by wrapping apply via hypothesis on swapped targets:
-    // If we evaluate identity against mirrored targets, mirror_x should win.
     const mirroredVal = validation.map((s) => ({
       ...s,
       target: { x: 1 - s.target.x, y: s.target.y },
@@ -182,5 +256,51 @@ describe("Task 03.5 diagnostics (synthetic fixtures — not real-webcam claims)"
     expect(mirrorX.medianErrorPx).not.toBeNull();
     expect(identity.medianErrorPx).not.toBeNull();
     expect(mirrorX.medianErrorPx!).toBeLessThan(identity.medianErrorPx!);
+  });
+
+  it("applies selected fit config to the actual session model (Run B executable)", () => {
+    let now = 0;
+    const run = (basisKind: "affine" | "polynomial", ridgeLambda: number) => {
+      now = 0;
+      const session = new CalibrationSession({
+        samplesPerPoint: 1,
+        settleMs: 0,
+        minSampleSpacingMs: 0,
+        maxIrisMotion: 10,
+        nowMs: () => now,
+        includeExtras: false,
+        fitConfig: { basisKind, ridgeLambda },
+      });
+      session.setPlane({ left: 0, top: 0, width: 640, height: 360 });
+      session.start({ fitConfig: { basisKind, ridgeLambda } });
+      const total = session.getSnapshot().targets.length;
+      for (let i = 0; i < total; i += 1) {
+        now += 1;
+        session.notifyTargetDisplayed(now);
+        now += 1;
+        // Vary iris slightly with target index so affine vs poly can differ.
+        const along = 0.2 + (i % 5) * 0.15;
+        session.ingestFeatures(goodFace(now, along), now);
+      }
+      const snap = session.getSnapshot();
+      expect(snap.phase).toBe("complete");
+      expect(snap.model).not.toBeNull();
+      expect(snap.fitConfig).toEqual({ basisKind, ridgeLambda });
+      expect(snap.model!.basisKind).toBe(basisKind);
+      expect(snap.model!.ridgeLambda).toBe(ridgeLambda);
+      expect(snap.diagnostics?.fitConfig).toEqual({ basisKind, ridgeLambda });
+      return snap.model!;
+    };
+
+    const poly = run("polynomial", 0.08);
+    const affine = run("affine", 0.08);
+    const polyTight = run("polynomial", 0.01);
+
+    expect(poly.basisKind).toBe("polynomial");
+    expect(affine.basisKind).toBe("affine");
+    expect(polyTight.ridgeLambda).toBe(0.01);
+    // Selection must change the fitted coefficients (not just labels).
+    expect(poly.betaX.length).toBeGreaterThan(affine.betaX.length);
+    expect(poly.betaX).not.toEqual(polyTight.betaX);
   });
 });

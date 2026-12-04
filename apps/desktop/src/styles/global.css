@@ -698,6 +698,35 @@ select {
   font-size: 0.86rem;
 }
 
+.fit-config-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem 1.1rem;
+  align-items: flex-end;
+  margin: 0.75rem 0 0.35rem;
+}
+
+.fit-config-field {
+  display: grid;
+  gap: 0.25rem;
+  min-width: 9rem;
+}
+
+.fit-config-field select {
+  font: inherit;
+  color: var(--ink);
+  background: var(--input-bg);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 0.35rem 0.55rem;
+}
+
+.fit-config-note {
+  flex: 1 1 16rem;
+  margin: 0;
+  align-self: center;
+}
+
 .diagnostics-panel {
   margin-top: 1.1rem;
   padding-top: 0.35rem;
