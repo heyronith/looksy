@@ -84,9 +84,10 @@ built only from held-out validation residuals (no camera frames recorded):
    at target boundaries). `theoreticalLagMs` ≈ window/2 is filter lag theory, not
    measured processing delay. Fixation-only gains often **do not** transfer to
    continuous swipe decoding.
-6. **Opt-in export** — aggregate statistics only (counts, medians, biases,
-   dispersion, model-compare, hypotheses). No video, landmarks, feature vectors, or
-   sample-level `predictions` arrays.
+6. **Opt-in export** — native macOS Save dialog (Settings window only) writes
+   aggregate statistics (counts, medians, biases, dispersion, model-compare,
+   hypotheses). Success is shown only after the file is written. No video,
+   landmarks, feature vectors, or sample-level `predictions` arrays.
 
 `dataSource` on the diagnostic bundle is either `session_held_out` (real run) or
 `synthetic_fixture` (CI). Never treat synthetic fixture wins as real-webcam

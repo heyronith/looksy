@@ -1,12 +1,9 @@
 import { useState } from "react";
 import { ErrorScatter } from "./ErrorScatter";
-import {
-  buildDiagnosticExport,
-  diagnosticExportJson,
-} from "../gaze/diagnosticExport";
 import { formatFitConfig } from "../gaze/fitConfig";
 import { formatModelCompare } from "../gaze/modelCompare";
 import { formatPerTargetSummaries } from "../gaze/perTargetDiagnostics";
+import { exportDiagnosticsToNativeFile } from "../gaze/saveDiagnosticsFile";
 import type { AccuracyReport, DiagnosticBundle } from "../gaze/types";
 
 type Props = {
@@ -14,25 +11,39 @@ type Props = {
   accuracy: AccuracyReport | null;
 };
 
-export function DiagnosticsPanel({ diagnostics, accuracy }: Props) {
-  const [exportNote, setExportNote] = useState<string | null>(null);
+type ExportStatus =
+  | { kind: "idle" }
+  | { kind: "saving" }
+  | { kind: "ok"; message: string }
+  | { kind: "warn"; message: string }
+  | { kind: "error"; message: string };
 
-  function onExport() {
-    const payload = buildDiagnosticExport({
+export function DiagnosticsPanel({ diagnostics, accuracy }: Props) {
+  const [exportStatus, setExportStatus] = useState<ExportStatus>({
+    kind: "idle",
+  });
+
+  async function onExport() {
+    setExportStatus({ kind: "saving" });
+    const result = await exportDiagnosticsToNativeFile({
       diagnostics,
       accuracy,
     });
-    const text = diagnosticExportJson(payload);
-    const blob = new Blob([text], { type: "application/json" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `looksy-calibration-diagnostics-${payload.exported_at_ms}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
-    setExportNote(
-      "Exported aggregate statistics only (no video, landmarks, or sample predictions).",
-    );
+    if (result.status === "saved") {
+      setExportStatus({
+        kind: "ok",
+        message: `Saved aggregate diagnostics to ${result.path}`,
+      });
+      return;
+    }
+    if (result.status === "cancelled") {
+      setExportStatus({
+        kind: "warn",
+        message: "Export cancelled — no file was written.",
+      });
+      return;
+    }
+    setExportStatus({ kind: "error", message: result.message });
   }
 
   const bestAlt = diagnostics.geometryHypotheses
@@ -118,20 +129,39 @@ export function DiagnosticsPanel({ diagnostics, accuracy }: Props) {
       </ul>
 
       <div className="button-row">
-        <button type="button" className="ghost-btn" onClick={onExport}>
-          Export diagnostics JSON
+        <button
+          type="button"
+          className="ghost-btn"
+          onClick={() => void onExport()}
+          disabled={exportStatus.kind === "saving"}
+        >
+          {exportStatus.kind === "saving"
+            ? "Saving…"
+            : "Export diagnostics JSON"}
         </button>
       </div>
-      {exportNote ? (
+      {exportStatus.kind === "ok" ? (
         <p className="fine-print" role="status">
-          {exportNote}
+          {exportStatus.message}
         </p>
-      ) : (
+      ) : null}
+      {exportStatus.kind === "warn" ? (
+        <p className="warn-text" role="status">
+          {exportStatus.message}
+        </p>
+      ) : null}
+      {exportStatus.kind === "error" ? (
+        <p className="error-text" role="alert">
+          {exportStatus.message}
+        </p>
+      ) : null}
+      {exportStatus.kind === "idle" || exportStatus.kind === "saving" ? (
         <p className="fine-print">
-          Opt-in export is aggregate statistics only — no video, landmarks, or
-          sample-level predictions (scatter points stay in-memory for the UI).
+          Opens a native Save dialog. Aggregate statistics only — no video,
+          landmarks, or sample-level predictions. Success shows only after the
+          file is written.
         </p>
-      )}
+      ) : null}
     </section>
   );
 }

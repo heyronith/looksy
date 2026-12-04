@@ -1,16 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Capabilities for Looksy main and keyboard windows",
-  "windows": ["main", "keyboard"],
-  "permissions": [
-    "core:default",
-    "core:window:allow-show",
-    "core:window:allow-hide",
-    "core:window:allow-set-focus",
-    "core:window:allow-is-visible",
-    "core:window:allow-outer-position",
-    "core:window:allow-outer-size",
-    "core:window:allow-set-always-on-top"
-  ]
+  "description": "Legacy shared capability kept empty of privileged FS/dialog; see main.json and keyboard.json",
+  "windows": [],
+  "permissions": ["core:default"]
 }

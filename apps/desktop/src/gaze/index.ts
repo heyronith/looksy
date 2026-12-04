@@ -18,3 +18,4 @@ export * from "./temporalSmooth";
 export * from "./buildDiagnostics";
 export * from "./diagnosticExport";
 export * from "./fitConfig";
+export * from "./saveDiagnosticsFile";
