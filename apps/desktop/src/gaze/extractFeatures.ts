@@ -346,7 +346,7 @@ export function extractGazeFeatures(
   const rollNorm = pose ? Math.min(1, Math.max(0, (pose.roll + 45) / 90)) : 0.5;
   if (pose) {
     notes.push(
-      "Head pose yaw/pitch/roll are heuristic Euler angles from the facial matrix (inferred, experimental).",
+      "Head pose yaw/pitch/roll are YXZ Euler degrees from the MediaPipe facial matrix (Task 03.10; experimental proxy).",
     );
   } else {
     notes.push("Head pose unavailable — neutral defaults used (inferred).");

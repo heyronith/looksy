@@ -108,6 +108,24 @@ After Task 03.8 (better median, poor temporal stability), use **Start head-pose*
 `test-*`, `late-*`, `revisit-*`, and `val-*` never enter fitting or feature norm.
 No λ sweep and no adaptive correction from validation labels.
 
+## Task 03.10 — Head-pose geometry correction
+
+Corrected Euler extraction from MediaPipe’s column-major facial transformation
+matrix (`YXZ`: yaw=turn about Y, pitch=nod about X, roll=tilt about Z).
+
+**Impact on previous experiments**
+
+- Task 03.8 drift covariates that summarized `head_pose` yaw/pitch/roll used the
+  pre-03.10 cyclic mislabeling (pure turn reported as pitch, etc.). Treat those
+  head-pose covariate correlations as **invalid for axis-specific claims**.
+- Task 03.9 head-pose compensation trained/evaluated on the same mislabeled
+  channels. Aggregate exports remain historically useful for protocol/UV metrics,
+  but **axis-specific compensation conclusions must be re-run** after 03.10.
+- Saved calibrations with featureSchemaVersion below 3 are wiped on load (head-pose
+  terms feed `yaw_norm` / `pitch_norm` / `roll_norm` in the feature vector).
+
+Settings → Tracking shows a live **Orientation check** (nod / turn / tilt).
+
 ## Task 03.6 — Gaze feature correction
 
 - **Gaze-centric iris u/v:** both eyes use image-relative axes (+u right, +v down)
@@ -126,7 +144,8 @@ No λ sweep and no adaptive correction from validation labels.
   eligible candidate is exposed as `selectedCandidate` for the Run B selector.
 - **Feature subset:** iris / head / combined persist on the model and are applied
   consistently at fit and prediction time.
-- **Feature schema v2:** incompatible saved calibrations are invalidated on load.
+- **Feature schema v3:** incompatible saved calibrations are invalidated on load
+  (v2 and earlier cleared — head-pose Euler labelling changed in Task 03.10).
 - **Rejection accounting:** session-tracked rejects (not only invalid stored rows)
   appear in accuracy reports and `rejectedSampleCount`.
 

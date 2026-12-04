@@ -4,6 +4,7 @@ import {
   type FaceLandmarkerResult,
 } from "@mediapipe/tasks-vision";
 import { FACE_LANDMARKER_MODEL, MEDIAPIPE_WASM_BASE, assertLocalModelPresent } from "./assets";
+import { matrixToHeadPose } from "./headPoseGeometry";
 import type { FaceFeaturesV1, LandmarkPoint } from "./types";
 import { validateFaceFeaturesV1 } from "./validateFeatures";
 
@@ -41,25 +42,6 @@ function blendshapeScore(
   const hit = categories?.find((c) => c.categoryName === name);
   if (!hit || !Number.isFinite(hit.score)) return null;
   return Math.min(1, Math.max(0, hit.score));
-}
-
-/** Convert facial transformation matrix to rough yaw/pitch/roll (degrees). */
-function matrixToHeadPose(
-  matrix: { rows?: number; columns?: number; data: number[] } | undefined,
-): FaceFeaturesV1["head_pose"] {
-  if (!matrix?.data || matrix.data.length < 16) return null;
-  const m = matrix.data;
-  // Column-major 4x4 rotation (MediaPipe facial transformation).
-  const r00 = m[0]!;
-  const r10 = m[1]!;
-  const r20 = m[2]!;
-  const r21 = m[6]!;
-  const r22 = m[10]!;
-  const pitch = Math.atan2(-r20, Math.hypot(r00, r10)) * (180 / Math.PI);
-  const yaw = Math.atan2(r10, r00) * (180 / Math.PI);
-  const roll = Math.atan2(r21, r22) * (180 / Math.PI);
-  if (![yaw, pitch, roll].every(Number.isFinite)) return null;
-  return { yaw, pitch, roll };
 }
 
 export class FaceLandmarkerService {

@@ -32,7 +32,7 @@ function model(): CalibrationModelV1 {
   return {
     schema_version: 1,
     created_at_ms: 1,
-    featureSchemaVersion: 2,
+    featureSchemaVersion: 3,
     ridgeLambda: 0.1,
     basisKind: "affine",
     featureSubset: "combined",

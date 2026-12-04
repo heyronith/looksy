@@ -1,5 +1,6 @@
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { LandmarkOverlay } from "./LandmarkOverlay";
+import { orientationDiagnosticHints } from "../tracking/headPoseGeometry";
 import { TrackingController } from "../tracking/trackingController";
 import {
   EMPTY_METRICS,
@@ -230,14 +231,31 @@ export function TrackingPanel({ onStateChange, onSnapshot }: Props) {
               <dt>Head pose (experimental)</dt>
               <dd>
                 {snap.features?.head_pose
-                  ? `y ${snap.features.head_pose.yaw.toFixed(0)}° · p ${snap.features.head_pose.pitch.toFixed(0)}° · r ${snap.features.head_pose.roll.toFixed(0)}°`
+                  ? `yaw ${snap.features.head_pose.yaw.toFixed(0)}° · pitch ${snap.features.head_pose.pitch.toFixed(0)}° · roll ${snap.features.head_pose.roll.toFixed(0)}°`
                   : "—"}
               </dd>
             </div>
           </dl>
+          {(() => {
+            const orient = orientationDiagnosticHints(
+              snap.features?.head_pose ?? null,
+            );
+            return (
+              <div className="orientation-diagnostic" aria-live="polite">
+                <h4 className="diag-heading">Orientation check</h4>
+                <p className="panel-copy">{orient.summary}</p>
+                <ul className="diag-list">
+                  {orient.cues.map((c) => (
+                    <li key={c}>{c}</li>
+                  ))}
+                </ul>
+              </div>
+            );
+          })()}
           <p className="fine-print">
             Camera FPS counts delivered media frames (not UI rAF). Head-pose Euler
-            angles are heuristic/experimental — not calibrated.
+            angles use corrected YXZ labelling (Task 03.10) — experimental proxy,
+            not calibrated optical gaze.
           </p>
 
           {snap.error ? (

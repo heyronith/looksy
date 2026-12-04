@@ -1,6 +1,6 @@
 # Roadmap
 
-High-level phases. Task 03.9 (head-pose compensation) is under research-lead review.
+High-level phases. Task 03.10 (head-pose geometry correction) is the current feature branch.
 
 ## Task 01 — Foundation (merged)
 
@@ -57,13 +57,23 @@ High-level phases. Task 03.9 (head-pose compensation) is under research-lead rev
 - Untouched `val-*` evaluation; late/revisit never enter fit or norm
 - Aggregate-only export; offline; volatile raw cleared after analysis
 
-## Task 03.9 — Head-pose compensation
+## Task 03.9 — Head-pose compensation (merged)
 
 - Primary control/candidate: UV-only vs UV+yaw/pitch on identical pose-diverse train
 - Pose-diverse `train-*` blocks + independent `test-*` + late neutral + untouched `val-*`
 - Measure achieved yaw/pitch coverage; flag insufficient train span as uninterpretable
 - Matched neutral→pose shifts vs within-visit dispersion; fixation-level sensitivity
 - Preserve Task 03.7 protocol diagnostics; aggregate-only export
+- **Pre-03.10 caveat:** Euler yaw/pitch/roll channels were cyclically mislabeled — treat 03.9 head-pose aggregates as provisional until re-run after 03.10
+
+## Task 03.10 — Head-pose geometry correction (this work)
+
+- Correct MediaPipe facial-matrix Euler labelling (YXZ: yaw=turn, pitch=nod, roll=tilt)
+- Verify column-major matrix storage against `@mediapipe/tasks-vision@0.10.21`
+- Synthetic identity / pure-axis / combined / malformed matrix tests
+- Live orientation diagnostic (nod / turn / tilt) in Settings tracking
+- Feature schema v3 invalidates incompatible saved calibrations
+- Document impact on prior 03.8/03.9 head-pose-dependent results
 - **Do not** start Task 04 / neural training / paid GPU
 
 ## Task 04+ (not started)

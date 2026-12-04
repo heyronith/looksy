@@ -33,7 +33,10 @@ export type FaceFeaturesV1 = {
   /** 1 = open, 0 = closed when blendshapes available. */
   left_eye_openness: number | null;
   right_eye_openness: number | null;
-  /** Euler-ish approximation from facial transform when available (degrees). */
+  /**
+   * Camera-space Euler degrees from the facial transform (Task 03.10 YXZ):
+   * yaw=turn, pitch=nod, roll=tilt. Experimental proxy — not optical gaze.
+   */
   head_pose: { yaw: number; pitch: number; roll: number } | null;
   /** MediaPipe face detection score when provided. */
   face_confidence: number | null;
