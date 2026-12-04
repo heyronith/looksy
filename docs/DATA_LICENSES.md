@@ -4,14 +4,23 @@ Original Looksy source code is licensed under **Apache-2.0** (see `LICENSE`).
 
 Third-party datasets, pretrained weights, fonts, icons, and other assets remain under **their own license terms**. Do not assume Apache-2.0 covers them.
 
-## Current status (Task 01)
+## Current status
 
-| Asset | Status | License |
-|-------|--------|---------|
+| Asset | Status | License / terms |
+|-------|--------|-----------------|
 | Source code (this repo) | Present | Apache-2.0 |
 | Contract fixtures (`fixtures/contracts/v1`) | Synthetic, project-authored | Apache-2.0 |
+| `@mediapipe/tasks-vision` 0.10.21 (JS/WASM) | Bundled under `apps/desktop/public/mediapipe/wasm` | Apache-2.0 ([npm](https://www.npmjs.com/package/@mediapipe/tasks-vision)) |
+| MediaPipe Face Landmarker float16 model (`face_landmarker.task`) | Bundled | Apache-2.0 model card / MediaPipe model distribution ([source](https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task)) |
 | Gaze datasets | Not included | — |
-| Model checkpoints / ONNX weights | Not included | — |
+| GazeSwipeNet-G / ONNX weights | Not included | — |
+
+### MediaPipe redistribution notes
+
+- Looksy vendors the WASM glue/binaries from the npm package version pinned in `PACKAGE_VERSION`.
+- The `.task` model is downloaded at **asset setup / build time** (or committed after setup) and served locally at runtime.
+- SHA-256 digests are recorded in `apps/desktop/public/mediapipe/SHA256SUMS`.
+- Users of Looksy binaries receive these third-party components under their Apache-2.0 terms; retain notices when redistributing.
 
 ## Before adding data or weights
 
@@ -19,7 +28,7 @@ Third-party datasets, pretrained weights, fonts, icons, and other assets remain 
 2. Confirm redistribution is allowed for an open-source desktop app.
 3. Prefer datasets and weights that can be publicly released.
 4. Do not add automatic downloaders that pull restricted corpora in CI.
-5. Keep large binaries out of git when possible; document fetch steps instead.
+5. Keep large binaries documented with hashes; prefer reproducible setup scripts.
 
 ## Future GazeSwipeNet-G weights
 

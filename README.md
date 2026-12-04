@@ -4,7 +4,7 @@
 
 Type by moving your eyes across an on-screen keyboard using an ordinary webcam. All webcam processing and inference run locally after installation. There is no web app and no browser extension.
 
-> **Status:** early infrastructure. Task 01 ships a desktop shell, shared data contracts, research package stubs, and CI. Eye tracking, decoding, and systemwide typing are **not** implemented yet.
+> **Status:** Task 02 adds offline webcam capture and MediaPipe face/eye landmark diagnostics. Calibrated screen-gaze, AI decoding, and systemwide typing are **not** implemented yet.
 
 ## Features (planned)
 
@@ -40,9 +40,12 @@ looksy/
 ```bash
 cd apps/desktop
 npm install
-npm run build          # frontend production build
-npm run tauri dev      # launch desktop shell (dev)
+npm run mediapipe:setup   # ensure local WASM + Face Landmarker model
+npm run build             # frontend production build
+npm run tauri dev         # launch desktop shell (dev)
 ```
+
+Tracking uses the Settings window **Start tracking** control. Camera permission is requested only then; inference assets are bundled under `public/mediapipe/` (no CDN).
 
 ### Rust contracts
 

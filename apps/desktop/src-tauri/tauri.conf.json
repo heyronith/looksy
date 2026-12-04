@@ -4,45 +4,15 @@
   "version": "0.1.0",
   "identifier": "com.looksy.desktop",
   "build": {
-    "beforeDevCommand": "npm run dev",
+    "beforeDevCommand": "npm run mediapipe:setup && npm run dev",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "npm run build",
+    "beforeBuildCommand": "npm run mediapipe:setup && npm run build",
     "frontendDist": "../dist"
   },
   "app": {
-    "windows": [
-      {
-        "label": "main",
-        "title": "Looksy",
-        "url": "index.html",
-        "width": 960,
-        "height": 720,
-        "minWidth": 720,
-        "minHeight": 560,
-        "resizable": true,
-        "fullscreen": false,
-        "focus": true,
-        "visible": true
-      },
-      {
-        "label": "keyboard",
-        "title": "Looksy Keyboard",
-        "url": "index.html#/keyboard",
-        "width": 780,
-        "height": 300,
-        "minWidth": 480,
-        "minHeight": 220,
-        "resizable": true,
-        "alwaysOnTop": true,
-        "decorations": true,
-        "skipTaskbar": true,
-        "focus": false,
-        "visible": false,
-        "transparent": false
-      }
-    ],
+    "windows": [],
     "security": {
-      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src ipc: http://ipc.localhost"
+      "csp": "default-src 'self' blob: data: media:; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob: mediastream:; worker-src 'self' blob:; connect-src 'self' ipc: http://ipc.localhost; object-src 'none'; frame-src 'none'; base-uri 'self'"
     }
   },
   "bundle": {
@@ -54,6 +24,9 @@
       "icons/128x128@2x.png",
       "icons/icon.icns",
       "icons/icon.ico"
-    ]
+    ],
+    "macOS": {
+      "minimumSystemVersion": "11.0"
+    }
   }
 }

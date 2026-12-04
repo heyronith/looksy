@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { StatusIndicators } from "../components/StatusIndicators";
+import { TrackingPanel } from "../components/TrackingPanel";
 import { VisualKeyboard } from "../components/VisualKeyboard";
 import { loadCanonicalQwertyLayout } from "../lib/keyboardLayout";
 import {
@@ -10,13 +11,25 @@ import {
   showKeyboardWindow,
   toggleKeyboardWindow,
 } from "../lib/tauri";
-import type { AppInfo, KeyboardLayout, StatusSnapshot } from "../lib/types";
+import type { TrackingState } from "../tracking/types";
+import type { AppInfo, KeyboardLayout, StatusSnapshot, SubsystemState } from "../lib/types";
 
-const DEMO_STATUS: StatusSnapshot = {
-  camera: "unavailable",
-  calibration: "unavailable",
-  decoder: "unavailable",
-};
+function cameraStatusFromTracking(state: TrackingState): SubsystemState {
+  switch (state) {
+    case "tracking":
+    case "no_face":
+      return "ready";
+    case "loading":
+    case "ready":
+      return "idle";
+    case "permission_denied":
+    case "device_error":
+    case "model_error":
+      return "error";
+    default:
+      return "idle";
+  }
+}
 
 export function SettingsWindow() {
   const [info, setInfo] = useState<AppInfo | null>(null);
@@ -24,6 +37,13 @@ export function SettingsWindow() {
   const [preview, setPreview] = useState("");
   const [keyboardVisible, setKeyboardVisible] = useState(false);
   const [ipcError, setIpcError] = useState<string | null>(null);
+  const [trackingState, setTrackingState] = useState<TrackingState>("idle");
+
+  const status: StatusSnapshot = {
+    camera: cameraStatusFromTracking(trackingState),
+    calibration: "unavailable",
+    decoder: "unavailable",
+  };
 
   useEffect(() => {
     let cancelled = false;
@@ -93,14 +113,15 @@ export function SettingsWindow() {
       </header>
 
       <section className="hero-note" aria-live="polite">
-        <h1>Desktop foundation shell</h1>
+        <h1>Local face &amp; eye landmark tracking</h1>
         <p>
-          Eye tracking, AI decoding, and systemwide typing are{" "}
-          <strong>not implemented yet</strong>. This screen is for layout,
-          status, and window plumbing only. Manual key clicks update the preview
-          for UI testing.
+          Webcam capture and MediaPipe Face Landmarker run fully offline. This is{" "}
+          <strong>not</strong> calibrated screen-gaze estimation yet — Task 03 will
+          add calibration. AI swipe decoding and systemwide typing remain unimplemented.
         </p>
       </section>
+
+      <TrackingPanel onStateChange={setTrackingState} />
 
       <div className="content-grid">
         <section className="panel" aria-labelledby="preview-heading">
@@ -133,18 +154,18 @@ export function SettingsWindow() {
         <aside className="side-column">
           <section className="panel" aria-labelledby="status-heading">
             <h2 id="status-heading">Status</h2>
-            <StatusIndicators status={DEMO_STATUS} />
+            <StatusIndicators status={status} />
             <p className="fine-print">
-              Camera, calibration, and decoder remain unavailable until later
-              tasks. No webcam access is requested in Task 01.
+              Camera reflects landmark tracking. Calibration and AI decoder stay
+              unavailable until later tasks.
             </p>
           </section>
 
           <section className="panel" aria-labelledby="windows-heading">
             <h2 id="windows-heading">Floating keyboard window</h2>
             <p className="panel-copy">
-              Separate always-on-top window for the gaze keyboard shell. Caret
-              docking and text injection are deferred.
+              Demonstration shell only. Live landmark overlay in the floating
+              window is not required for Task 02.
             </p>
             <div className="button-row">
               <button type="button" className="primary-btn" onClick={onToggleKeyboard}>

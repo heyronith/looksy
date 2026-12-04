@@ -4,6 +4,9 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
+    "mediapipe:setup": "node scripts/setup-mediapipe.mjs",
+    "predev": "npm run mediapipe:setup",
+    "prebuild": "npm run mediapipe:setup",
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
@@ -13,6 +16,7 @@
     "tauri": "tauri"
   },
   "dependencies": {
+    "@mediapipe/tasks-vision": "0.10.21",
     "@tauri-apps/api": "^2",
     "react": "^19.1.0",
     "react-dom": "^19.1.0"

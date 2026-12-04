@@ -5,10 +5,13 @@ Looksy is designed to keep sensing and inference on the user’s machine.
 ## Guarantees we aim to uphold
 
 - **No camera or gaze telemetry uploads** in the desktop application.
-- **No mandatory cloud APIs** for typing or decoding.
-- **No background analytics** SDKs in the Task 01 codebase.
+- **No mandatory cloud APIs** for typing, tracking, or decoding.
+- **No background analytics** SDKs.
 - **No embedded credentials** in source control.
-- Webcam frames and derived gaze data are processed **locally** (when those features exist).
+- Webcam frames and landmarks are processed **locally** with bundled MediaPipe assets.
+- Camera access is **user-initiated** (Start tracking). Capture stops on Stop / dispose.
+- **No default persistence** of biometric landmarks or video.
+- Microphone access is **never** requested.
 
 ## Training vs production
 
