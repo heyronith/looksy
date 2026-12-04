@@ -7,22 +7,57 @@ import type {
 import type { PlaneBounds } from "./types";
 
 export type HeadPoseEstimatorId =
-  | "std_affine_control"
-  | "head_yaw_pitch_affine";
+  | "std_affine_pose_train"
+  | "head_yaw_pitch_affine"
+  | "std_affine_neutral_only";
 
 export type HeadPoseEstimatorRow = {
   id: HeadPoseEstimatorId;
   label: string;
   available: boolean;
+  /** Training set description. */
+  trainSet: "pose_diverse" | "neutral_only";
   heldOut: AxisErrorSummary;
-  /** Vertical signed bias on held-out val-* (px). */
   heldOutSignedBiasDyPx: number | null;
+  /** Held-out on independent head test blocks (not val-*). */
+  headTestHeldOut: AxisErrorSummary;
   baselineCenter: AxisErrorSummary;
   heldOutMedianKeys: number | null;
   heldOutP90Keys: number | null;
   sharedObservationCount: number;
   trainSampleCount: number | null;
   note: string;
+};
+
+export type PoseBlockStats = {
+  blockId: string;
+  role: "train" | "test" | "repeat" | "validation" | "other";
+  observationCount: number;
+  sharedUvPoseCount: number;
+  fixationCount: number;
+  meanYaw: number | null;
+  meanPitch: number | null;
+  stdYaw: number | null;
+  stdPitch: number | null;
+  /** Mean yaw − neutral_train mean yaw (experimental proxy delta). */
+  deltaYawVsNeutralTrain: number | null;
+  deltaPitchVsNeutralTrain: number | null;
+};
+
+export type TrainPoseCoverage = {
+  /** Experimental proxy: measured head yaw/pitch, not optical gaze. */
+  poseIsExperimentalProxy: true;
+  trainFixationCount: number;
+  yawMin: number | null;
+  yawMax: number | null;
+  pitchMin: number | null;
+  pitchMax: number | null;
+  yawSpan: number | null;
+  pitchSpan: number | null;
+  minSpanDegrees: number;
+  sufficient: boolean;
+  unavailableReason: string | null;
+  notes: string[];
 };
 
 export type HeadBlockAccuracyRow = {
@@ -37,6 +72,31 @@ export type HeadBlockAccuracyRow = {
   signedBiasDxPx: number | null;
 };
 
+/** Matched-location neutral→pose prediction shift on independent test blocks. */
+export type MatchedPoseShiftRow = {
+  estimatorId: HeadPoseEstimatorId;
+  available: boolean;
+  locationKey: string;
+  poseBlockId: string;
+  neutralTargetId: string;
+  poseTargetId: string;
+  predDeltaPx: { x: number; y: number } | null;
+  predDeltaMagPx: number | null;
+  withinVisitDispersionNeutralPx: number | null;
+  withinVisitDispersionPosePx: number | null;
+  /** True when |shift| exceeds max(within-visit) + margin. */
+  shiftExceedsWithinVisit: boolean | null;
+};
+
+export type MatchedPoseShiftSummary = {
+  estimatorId: HeadPoseEstimatorId;
+  available: boolean;
+  pairCount: number;
+  medianPredDeltaMagPx: number | null;
+  p90PredDeltaMagPx: number | null;
+  fractionShiftExceedsWithinVisit: number | null;
+};
+
 export type HeadRepeatabilityRow = {
   estimatorId: HeadPoseEstimatorId;
   available: boolean;
@@ -46,6 +106,8 @@ export type HeadRepeatabilityRow = {
   gapMs: number | null;
   predDeltaPx: { x: number; y: number } | null;
   predDeltaMagPx: number | null;
+  withinVisitDispersionTrainPx: number | null;
+  withinVisitDispersionRepeatPx: number | null;
   lateAbsErrorPx: number | null;
 };
 
@@ -61,18 +123,14 @@ export type HeadRepeatabilitySummary = {
 export type HeadPoseSensitivity = {
   estimatorId: HeadPoseEstimatorId;
   available: boolean;
-  /** Exploratory: signed dy vs mean pitch on head test frames (shared). */
+  /** Fixation-level exploratory: mean signed dy vs mean pitch on head TEST fixations. */
   signedDyVsPitchCorr: number | null;
-  signedDyVsPitchPairCount: number;
-  /** Exploratory: signed dx vs mean yaw on head test frames. */
+  signedDyVsPitchFixationCount: number;
   signedDxVsYawCorr: number | null;
-  signedDxVsYawPairCount: number;
-  /** Median error on all head-* test blocks. */
+  signedDxVsYawFixationCount: number;
   headTestMedianPx: number | null;
-  /** Median error on neutral_repeat (same locations, neutral pose). */
-  neutralRepeatMedianPx: number | null;
-  /** headTestMedian − neutralRepeatMedian (null if either missing). */
-  headMinusNeutralMedianPx: number | null;
+  lateNeutralMedianPx: number | null;
+  headMinusLateNeutralMedianPx: number | null;
   notes: string[];
 };
 
@@ -90,8 +148,12 @@ export type HeadPoseBundle = {
   settleMs: number;
   protocol: ProtocolAuditSummary;
   rejectionCoverage: RejectionCoverageCompare[];
+  poseBlockStats: PoseBlockStats[];
+  trainPoseCoverage: TrainPoseCoverage;
   estimators: HeadPoseEstimatorRow[];
   blockAccuracy: HeadBlockAccuracyRow[];
+  matchedPoseShifts: MatchedPoseShiftRow[];
+  matchedPoseShiftSummaries: MatchedPoseShiftSummary[];
   repeatability: HeadRepeatabilityRow[];
   repeatabilitySummaries: HeadRepeatabilitySummary[];
   headPoseSensitivity: HeadPoseSensitivity[];

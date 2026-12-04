@@ -19,6 +19,7 @@ export function HeadPosePanel({ bundle }: Props) {
   const [exportStatus, setExportStatus] = useState<ExportStatus>({
     kind: "idle",
   });
+  const cov = bundle.trainPoseCoverage;
 
   async function onExport() {
     setExportStatus({ kind: "saving" });
@@ -46,24 +47,43 @@ export function HeadPosePanel({ bundle }: Props) {
         Head-pose compensation (Task 03.9)
       </h3>
       <p className="panel-copy">
-        Control = standardized affine; candidate adds yaw+pitch. Seed{" "}
+        Primary: UV-only vs UV+yaw/pitch on identical pose-diverse train.
+        Neutral-only UV is diagnostic only. Seed{" "}
         <strong>{bundle.experimentSeed}</strong> · camera freeze:{" "}
         {bundle.cameraFreezeEnforced ? "yes" : "no"}. No λ sweep / no adaptive
         val correction.
       </p>
 
-      <h4 className="diag-heading">Held-out val-* comparison</h4>
+      <h4 className="diag-heading">Train pose coverage (experimental proxy)</h4>
+      <pre className="accuracy-report" aria-label="Train pose coverage">
+        {`sufficient ${cov.sufficient ? "Y" : "N"} · yawSpan ${fmt(cov.yawSpan)}° · pitchSpan ${fmt(cov.pitchSpan)}° · min ${cov.minSpanDegrees}° · fixations ${cov.trainFixationCount}${
+          cov.unavailableReason ? `\n${cov.unavailableReason}` : ""
+        }`}
+      </pre>
+
+      <h4 className="diag-heading">Held-out val-* / independent head-test</h4>
       <pre className="accuracy-report" aria-label="Head-pose estimators">
         {[
-          "id                       ok  med_px  p90  bias_y",
+          "id                       set   ok  val_med  head_med  bias_y",
           ...bundle.estimators.map(
             (e) =>
-              `${e.id.padEnd(24)} ${e.available ? "Y" : "N"}  ${fmt(e.heldOut.medianPx).padStart(6)}  ${fmt(e.heldOut.p90Px).padStart(4)}  ${fmt(e.heldOutSignedBiasDyPx).padStart(6)}`,
+              `${e.id.padEnd(24)} ${e.trainSet.padEnd(5)} ${e.available ? "Y" : "N"}  ${fmt(e.heldOut.medianPx).padStart(7)}  ${fmt(e.headTestHeldOut.medianPx).padStart(8)}  ${fmt(e.heldOutSignedBiasDyPx).padStart(6)}`,
           ),
         ].join("\n")}
       </pre>
 
-      <h4 className="diag-heading">Repeatability (neutral train → repeat)</h4>
+      <h4 className="diag-heading">Matched neutral→pose shifts (test blocks)</h4>
+      <pre className="accuracy-report" aria-label="Matched pose shifts">
+        {[
+          "estimator                ok  n  med_Δpx  frac>within",
+          ...bundle.matchedPoseShiftSummaries.map(
+            (s) =>
+              `${s.estimatorId.padEnd(24)} ${s.available ? "Y" : "N"}  ${String(s.pairCount).padStart(1)}  ${fmt(s.medianPredDeltaMagPx).padStart(7)}  ${fmt(s.fractionShiftExceedsWithinVisit, 2).padStart(11)}`,
+          ),
+        ].join("\n")}
+      </pre>
+
+      <h4 className="diag-heading">Late neutral repeatability</h4>
       <pre className="accuracy-report" aria-label="Repeatability">
         {[
           "estimator                ok  n  med_dpx  late_err",
@@ -74,13 +94,13 @@ export function HeadPosePanel({ bundle }: Props) {
         ].join("\n")}
       </pre>
 
-      <h4 className="diag-heading">Head-pose sensitivity</h4>
+      <h4 className="diag-heading">Head-pose sensitivity (fixation-level)</h4>
       <pre className="accuracy-report" aria-label="Sensitivity">
         {[
-          "estimator                head_med  neut_med  Δ  dy~pitch  dx~yaw",
+          "estimator                head_med  late_med  Δ  dy~pitch  dx~yaw",
           ...bundle.headPoseSensitivity.map(
             (s) =>
-              `${s.estimatorId.padEnd(24)} ${fmt(s.headTestMedianPx).padStart(8)}  ${fmt(s.neutralRepeatMedianPx).padStart(8)}  ${fmt(s.headMinusNeutralMedianPx).padStart(4)}  ${fmt(s.signedDyVsPitchCorr, 2).padStart(8)}  ${fmt(s.signedDxVsYawCorr, 2).padStart(6)}`,
+              `${s.estimatorId.padEnd(24)} ${fmt(s.headTestMedianPx).padStart(8)}  ${fmt(s.lateNeutralMedianPx).padStart(8)}  ${fmt(s.headMinusLateNeutralMedianPx).padStart(4)}  ${fmt(s.signedDyVsPitchCorr, 2).padStart(8)}  ${fmt(s.signedDxVsYawCorr, 2).padStart(6)}`,
           ),
         ].join("\n")}
       </pre>

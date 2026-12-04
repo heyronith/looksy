@@ -14,6 +14,11 @@ import {
 } from "./headPoseAffine";
 import { isFitEligibleTargetId } from "./fitCalibration";
 import type { FrameSize } from "./frameGeometry";
+import {
+  isHeadPoseTestBlockId,
+  isHeadPoseTrainBlockId,
+  isHeadTrainTargetId,
+} from "./headPoseTargets";
 import { median, percentile } from "./linalg";
 import { extractMinimalIris } from "./minimalIrisAffine";
 import {
@@ -31,6 +36,10 @@ import type {
   HeadPoseSensitivity,
   HeadRepeatabilityRow,
   HeadRepeatabilitySummary,
+  MatchedPoseShiftRow,
+  MatchedPoseShiftSummary,
+  PoseBlockStats,
+  TrainPoseCoverage,
 } from "./headPoseTypes";
 import type {
   CalibrationTarget,
@@ -39,6 +48,9 @@ import type {
   PlaneBounds,
   Point2,
 } from "./types";
+
+/** Minimum train yaw/pitch span (degrees) for interpretable pose compensation. */
+export const MIN_TRAIN_POSE_SPAN_DEG = 8;
 
 export type RawHeadPoseObservation = {
   targetId: string;
@@ -68,7 +80,7 @@ function toAuditRaw(o: RawHeadPoseObservation): RawAuditObservation {
   };
 }
 
-function extractHeadFeats(
+export function extractHeadFeats(
   face: FaceFeaturesV1,
   frame: FrameSize | null,
 ): HeadPoseFeatures | null {
@@ -81,6 +93,14 @@ function extractHeadFeats(
 
 function avg(xs: number[]): number | null {
   return xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : null;
+}
+
+function stdev(xs: number[]): number | null {
+  if (xs.length < 2) return xs.length === 1 ? 0 : null;
+  const m = avg(xs)!;
+  return Math.sqrt(
+    xs.reduce((s, x) => s + (x - m) ** 2, 0) / (xs.length - 1),
+  );
 }
 
 function keysFrom(
@@ -128,12 +148,23 @@ function toCollected(obs: RawHeadPoseObservation): CollectedSample {
   };
 }
 
+function dispersionPx(preds: Point2[], plane: PlaneBounds): number | null {
+  if (!preds.length) return null;
+  const mx = avg(preds.map((p) => p.x))!;
+  const my = avg(preds.map((p) => p.y))!;
+  return avg(
+    preds.map((p) =>
+      Math.hypot((p.x - mx) * plane.width, (p.y - my) * plane.height),
+    ),
+  );
+}
+
 function evalErrors(
   indices: number[],
   raw: RawHeadPoseObservation[],
   plane: PlaneBounds,
   predict: (i: number) => Point2 | null,
-): AxisErrorSummaryLike {
+) {
   const rows: Array<{ dxPx: number; dyPx: number }> = [];
   for (const i of indices) {
     const pred = predict(i);
@@ -147,11 +178,226 @@ function evalErrors(
   return axisErrorsFromPredictions(rows);
 }
 
-type AxisErrorSummaryLike = ReturnType<typeof axisErrorsFromPredictions>;
+function blockRole(blockId: string | null): PoseBlockStats["role"] {
+  if (!blockId) return "other";
+  if (isHeadPoseTrainBlockId(blockId)) return "train";
+  if (blockId === "test_neutral_late") return "repeat";
+  if (isHeadPoseTestBlockId(blockId)) return "test";
+  if (blockId === "validation") return "validation";
+  return "other";
+}
+
+function isPrimaryTrainId(id: string): boolean {
+  return isHeadTrainTargetId(id) && isFitEligibleTargetId(id);
+}
+
+function isHeadTestEvalId(id: string): boolean {
+  return (
+    id.startsWith("test-") &&
+    !id.startsWith("test-neutral") &&
+    !isValidationTargetId(id)
+  );
+}
+
+function buildPoseBlockStats(
+  raw: RawHeadPoseObservation[],
+  sharedIdx: number[],
+  featsAll: Array<HeadPoseFeatures | null>,
+): PoseBlockStats[] {
+  const sharedSet = new Set(sharedIdx);
+  const byBlock = new Map<string, number[]>();
+  for (let i = 0; i < raw.length; i += 1) {
+    const b = raw[i]!.blockId ?? "unknown";
+    const list = byBlock.get(b) ?? [];
+    list.push(i);
+    byBlock.set(b, list);
+  }
+
+  const neutralIdx = byBlock.get("neutral_train") ?? [];
+  const neutralYaws = neutralIdx
+    .filter((i) => sharedSet.has(i) && featsAll[i])
+    .map((i) => featsAll[i]!.yaw);
+  const neutralPitches = neutralIdx
+    .filter((i) => sharedSet.has(i) && featsAll[i])
+    .map((i) => featsAll[i]!.pitch);
+  const nYaw = avg(neutralYaws);
+  const nPitch = avg(neutralPitches);
+
+  const out: PoseBlockStats[] = [];
+  for (const [blockId, idxs] of byBlock) {
+    const shared = idxs.filter((i) => sharedSet.has(i));
+    const yaws = shared.map((i) => featsAll[i]!.yaw);
+    const pitches = shared.map((i) => featsAll[i]!.pitch);
+    // Fixation count = unique target ids in shared
+    const fix = new Set(shared.map((i) => raw[i]!.targetId));
+    const meanYaw = avg(yaws);
+    const meanPitch = avg(pitches);
+    out.push({
+      blockId,
+      role: blockRole(blockId),
+      observationCount: idxs.length,
+      sharedUvPoseCount: shared.length,
+      fixationCount: fix.size,
+      meanYaw,
+      meanPitch,
+      stdYaw: stdev(yaws),
+      stdPitch: stdev(pitches),
+      deltaYawVsNeutralTrain:
+        meanYaw != null && nYaw != null ? meanYaw - nYaw : null,
+      deltaPitchVsNeutralTrain:
+        meanPitch != null && nPitch != null ? meanPitch - nPitch : null,
+    });
+  }
+  return out;
+}
+
+function buildTrainPoseCoverage(
+  raw: RawHeadPoseObservation[],
+  sharedIdx: number[],
+  featsAll: Array<HeadPoseFeatures | null>,
+): TrainPoseCoverage {
+  // Fixation-level means on train blocks only.
+  const byTarget = new Map<string, { yaws: number[]; pitches: number[] }>();
+  for (const i of sharedIdx) {
+    const o = raw[i]!;
+    if (!isHeadPoseTrainBlockId(o.blockId)) continue;
+    const f = featsAll[i];
+    if (!f) continue;
+    const g = byTarget.get(o.targetId) ?? { yaws: [], pitches: [] };
+    g.yaws.push(f.yaw);
+    g.pitches.push(f.pitch);
+    byTarget.set(o.targetId, g);
+  }
+  const fixYaws: number[] = [];
+  const fixPitches: number[] = [];
+  for (const g of byTarget.values()) {
+    const y = avg(g.yaws);
+    const p = avg(g.pitches);
+    if (y != null) fixYaws.push(y);
+    if (p != null) fixPitches.push(p);
+  }
+  const yawMin = fixYaws.length ? Math.min(...fixYaws) : null;
+  const yawMax = fixYaws.length ? Math.max(...fixYaws) : null;
+  const pitchMin = fixPitches.length ? Math.min(...fixPitches) : null;
+  const pitchMax = fixPitches.length ? Math.max(...fixPitches) : null;
+  const yawSpan =
+    yawMin != null && yawMax != null ? yawMax - yawMin : null;
+  const pitchSpan =
+    pitchMin != null && pitchMax != null ? pitchMax - pitchMin : null;
+
+  const notes = [
+    "Head yaw/pitch are experimental proxies (MediaPipe), not optical gaze angles.",
+    `Minimum interpretable train pose span: ${MIN_TRAIN_POSE_SPAN_DEG}° on both yaw and pitch.`,
+  ];
+  let sufficient = false;
+  let unavailableReason: string | null = null;
+  if (fixYaws.length < 6) {
+    unavailableReason = "Too few train fixations with valid UV+pose.";
+  } else if (
+    yawSpan == null ||
+    pitchSpan == null ||
+    yawSpan < MIN_TRAIN_POSE_SPAN_DEG ||
+    pitchSpan < MIN_TRAIN_POSE_SPAN_DEG
+  ) {
+    unavailableReason = `Insufficient train pose variation (yawSpan=${yawSpan?.toFixed(1) ?? "—"}°, pitchSpan=${pitchSpan?.toFixed(1) ?? "—"}°).`;
+    notes.push(
+      "Compensation marked uninterpretable — do not treat a negative result as feasibility failure.",
+    );
+  } else {
+    sufficient = true;
+    notes.push("Train pose span meets minimum coverage for interpretation.");
+  }
+
+  return {
+    poseIsExperimentalProxy: true,
+    trainFixationCount: byTarget.size,
+    yawMin,
+    yawMax,
+    pitchMin,
+    pitchMax,
+    yawSpan,
+    pitchSpan,
+    minSpanDegrees: MIN_TRAIN_POSE_SPAN_DEG,
+    sufficient,
+    unavailableReason,
+    notes,
+  };
+}
+
+/** Pose-diverse train rows used by both primary estimators (explicit membership). */
+export function collectPoseDiverseTrainRows(options: {
+  raw: RawHeadPoseObservation[];
+  frozenCameraFrame: FrameSize | null;
+}): {
+  samples: CollectedSample[];
+  uv: NonNullable<ReturnType<typeof extractMinimalIris>>[];
+  feats: HeadPoseFeatures[];
+  trainPoseCoverage: TrainPoseCoverage;
+} {
+  const frame = options.frozenCameraFrame;
+  const featsAll = options.raw.map((o) => extractHeadFeats(o.face, frame));
+  const uvAll = options.raw.map((o) =>
+    extractMinimalIris(o.face, "eye_width_v", frame),
+  );
+  const sharedIdx: number[] = [];
+  for (let i = 0; i < options.raw.length; i += 1) {
+    if (uvAll[i] && featsAll[i]) sharedIdx.push(i);
+  }
+  const samples: CollectedSample[] = [];
+  const uv: NonNullable<ReturnType<typeof extractMinimalIris>>[] = [];
+  const feats: HeadPoseFeatures[] = [];
+  for (const i of sharedIdx) {
+    const o = options.raw[i]!;
+    if (!isPrimaryTrainId(o.targetId) || !isHeadPoseTrainBlockId(o.blockId)) {
+      continue;
+    }
+    samples.push(toCollected(o));
+    uv.push(uvAll[i]!);
+    feats.push(featsAll[i]!);
+  }
+  return {
+    samples,
+    uv,
+    feats,
+    trainPoseCoverage: buildTrainPoseCoverage(
+      options.raw,
+      sharedIdx,
+      featsAll,
+    ),
+  };
+}
 
 /**
- * Task 03.9 analysis: standardized affine control vs UV+yaw/pitch affine.
- * Entire test-/val-/revisit-/late- blocks excluded from fit and feature norm.
+ * Fit the two primary estimators on identical pose-diverse train rows.
+ * Exposed for leakage/recovery tests — coefficients never enter export.
+ */
+export function fitPrimaryHeadPoseModels(options: {
+  raw: RawHeadPoseObservation[];
+  frozenCameraFrame: FrameSize | null;
+}): {
+  uvModel: StandardizedAffineModel;
+  headModel: HeadCompensatedAffineModel;
+  trainPoseCoverage: TrainPoseCoverage;
+  trainSampleCount: number;
+} {
+  const rows = collectPoseDiverseTrainRows(options);
+  return {
+    uvModel: fitStandardizedMinimalAffine({
+      samples: rows.samples,
+      uv: rows.uv,
+    }),
+    headModel: fitHeadCompensatedAffine({
+      samples: rows.samples,
+      feats: rows.feats,
+    }),
+    trainPoseCoverage: rows.trainPoseCoverage,
+    trainSampleCount: rows.samples.length,
+  };
+}
+
+/**
+ * Task 03.9 analysis: pose-diverse train for both primary estimators;
+ * independent test blocks; optional neutral-only diagnostic control.
  */
 export function analyzeHeadPoseCompensation(options: {
   raw: RawHeadPoseObservation[];
@@ -175,13 +421,13 @@ export function analyzeHeadPoseCompensation(options: {
       ? options.meanKeyWidthPx
       : null;
   const valFilter = (id: string) => isValidationTargetId(id);
+  const headTestFilter = (id: string) => isHeadTestEvalId(id);
 
   const featsAll = options.raw.map((o) => extractHeadFeats(o.face, frame));
   const uvAll = options.raw.map((o) =>
     extractMinimalIris(o.face, "eye_width_v", frame),
   );
 
-  // Shared: valid UV + head pose (needed for both estimators' fair compare on head blocks).
   const sharedIdx: number[] = [];
   for (let i = 0; i < options.raw.length; i += 1) {
     if (uvAll[i] && featsAll[i]) sharedIdx.push(i);
@@ -191,7 +437,26 @@ export function analyzeHeadPoseCompensation(options: {
   const uvShared = sharedIdx.map((i) => uvAll[i]!);
   const featsShared = sharedIdx.map((i) => featsAll[i]!);
   const samplesShared = rawShared.map(toCollected);
-  const valN = samplesShared.filter((s) => valFilter(s.targetId)).length;
+
+  // Pose-diverse train subset (explicit membership).
+  const poseTrainMask = rawShared.map(
+    (o) =>
+      isPrimaryTrainId(o.targetId) && isHeadPoseTrainBlockId(o.blockId),
+  );
+  const samplesPoseTrain = samplesShared.filter((_, i) => poseTrainMask[i]);
+  const uvPoseTrain = uvShared.filter((_, i) => poseTrainMask[i]);
+  const featsPoseTrain = featsShared.filter((_, i) => poseTrainMask[i]);
+
+  // Neutral-only diagnostic subset.
+  const neutralMask = rawShared.map((o) => o.blockId === "neutral_train");
+  const samplesNeutral = samplesShared.filter((_, i) => neutralMask[i]);
+  const uvNeutral = uvShared.filter((_, i) => neutralMask[i]);
+
+  // Remap for fit APIs that zip samples/uv by index — build parallel arrays
+  // from pose-diverse train only for primary estimators.
+  const fitSamples = samplesPoseTrain;
+  const fitUv = uvPoseTrain;
+  const fitFeats = featsPoseTrain;
 
   const protocol = buildProtocolAudit({
     raw: options.raw.map(toAuditRaw),
@@ -214,28 +479,75 @@ export function analyzeHeadPoseCompensation(options: {
     },
   ];
 
+  const poseBlockStats = buildPoseBlockStats(
+    options.raw,
+    sharedIdx,
+    featsAll,
+  );
+  const trainPoseCoverage = buildTrainPoseCoverage(
+    options.raw,
+    sharedIdx,
+    featsAll,
+  );
+
   const estimators: HeadPoseEstimatorRow[] = [];
   const empty = axisErrorsFromPredictions([]);
-  let control: StandardizedAffineModel | null = null;
+  let poseUvModel: StandardizedAffineModel | null = null;
   let headModel: HeadCompensatedAffineModel | null = null;
+  let neutralOnlyModel: StandardizedAffineModel | null = null;
 
+  const valN = samplesShared.filter((s) => valFilter(s.targetId)).length;
+  const headTestN = samplesShared.filter((s) =>
+    headTestFilter(s.targetId),
+  ).length;
+
+  const pushEstimator = (
+    row: Omit<HeadPoseEstimatorRow, "heldOutMedianKeys" | "heldOutP90Keys"> & {
+      heldOut: ReturnType<typeof axisErrorsFromPredictions>;
+      headTestHeldOut: ReturnType<typeof axisErrorsFromPredictions>;
+    },
+  ) => {
+    const keys = keysFrom(
+      row.heldOut.medianPx,
+      row.heldOut.p90Px,
+      meanKeyWidthPx,
+    );
+    estimators.push({
+      ...row,
+      heldOutMedianKeys: keys.med,
+      heldOutP90Keys: keys.p90,
+    });
+  };
+
+  // Primary UV control on pose-diverse train.
   try {
-    control = fitStandardizedMinimalAffine({
-      samples: samplesShared,
-      uv: uvShared,
+    // fit APIs filter by isFitEligibleTargetId — ensure parallel arrays align
+    // by reconstructing full shared length with nulls for non-train? Easier:
+    // pass only train rows with eligible ids (train-* / cal-* already eligible).
+    poseUvModel = fitStandardizedMinimalAffine({
+      samples: fitSamples,
+      uv: fitUv,
     });
     const held = evaluateStandardizedMinimalAffine({
-      model: control,
+      model: poseUvModel,
       samples: samplesShared,
       uv: uvShared,
       evalTargetFilter: valFilter,
       calibrationPlane: plane,
     });
-    const keys = keysFrom(held.heldOutMedianPx, held.heldOutP90Px, meanKeyWidthPx);
-    estimators.push({
-      id: "std_affine_control",
-      label: "Eye-width UV + train-only z-score + minimal affine (control)",
-      available: true,
+    const headHeld = evaluateStandardizedMinimalAffine({
+      model: poseUvModel,
+      samples: samplesShared,
+      uv: uvShared,
+      evalTargetFilter: headTestFilter,
+      calibrationPlane: plane,
+    });
+    pushEstimator({
+      id: "std_affine_pose_train",
+      label:
+        "UV-only affine trained on pose-diverse train blocks (primary control)",
+      available: trainPoseCoverage.sufficient,
+      trainSet: "pose_diverse",
       heldOut: {
         medianAbsDxPx: held.heldOutMedianAbsDxPx,
         medianAbsDyPx: held.heldOutMedianAbsDyPx,
@@ -246,33 +558,49 @@ export function analyzeHeadPoseCompensation(options: {
         n: valN,
       },
       heldOutSignedBiasDyPx: held.signedBiasDyPx,
+      headTestHeldOut: {
+        medianAbsDxPx: headHeld.heldOutMedianAbsDxPx,
+        medianAbsDyPx: headHeld.heldOutMedianAbsDyPx,
+        signedBiasDxPx: headHeld.signedBiasDxPx,
+        signedBiasDyPx: headHeld.signedBiasDyPx,
+        medianPx: headHeld.heldOutMedianPx,
+        p90Px: headHeld.heldOutP90Px,
+        n: headTestN,
+      },
       baselineCenter: baselineAxis(samplesShared, plane, valFilter),
-      heldOutMedianKeys: keys.med,
-      heldOutP90Keys: keys.p90,
       sharedObservationCount: sharedN,
-      trainSampleCount: control.trainSampleCount,
-      note: held.note,
+      trainSampleCount: poseUvModel.trainSampleCount,
+      note: trainPoseCoverage.sufficient
+        ? held.note
+        : `${held.note} Coverage: ${trainPoseCoverage.unavailableReason}`,
     });
+    if (!trainPoseCoverage.sufficient) {
+      // Keep model for diagnostics but mark unavailable for claims.
+      estimators[estimators.length - 1]!.available = false;
+    }
   } catch (err) {
-    estimators.push({
-      id: "std_affine_control",
-      label: "Eye-width UV + train-only z-score + minimal affine (control)",
+    pushEstimator({
+      id: "std_affine_pose_train",
+      label:
+        "UV-only affine trained on pose-diverse train blocks (primary control)",
       available: false,
+      trainSet: "pose_diverse",
       heldOut: empty,
       heldOutSignedBiasDyPx: null,
+      headTestHeldOut: empty,
       baselineCenter: empty,
-      heldOutMedianKeys: null,
-      heldOutP90Keys: null,
       sharedObservationCount: sharedN,
       trainSampleCount: null,
       note: err instanceof Error ? err.message : String(err),
     });
+    poseUvModel = null;
   }
 
+  // Primary candidate: UV + yaw/pitch on same pose-diverse train.
   try {
     headModel = fitHeadCompensatedAffine({
-      samples: samplesShared,
-      feats: featsShared,
+      samples: fitSamples,
+      feats: fitFeats,
     });
     const held = evaluateHeadCompensatedAffine({
       model: headModel,
@@ -281,11 +609,18 @@ export function analyzeHeadPoseCompensation(options: {
       evalTargetFilter: valFilter,
       calibrationPlane: plane,
     });
-    const keys = keysFrom(held.heldOutMedianPx, held.heldOutP90Px, meanKeyWidthPx);
-    estimators.push({
+    const headHeld = evaluateHeadCompensatedAffine({
+      model: headModel,
+      samples: samplesShared,
+      feats: featsShared,
+      evalTargetFilter: headTestFilter,
+      calibrationPlane: plane,
+    });
+    pushEstimator({
       id: "head_yaw_pitch_affine",
-      label: "Eye-width UV + yaw/pitch + train-only z-score + affine",
-      available: true,
+      label: "UV+yaw/pitch affine on same pose-diverse train (candidate)",
+      available: trainPoseCoverage.sufficient,
+      trainSet: "pose_diverse",
       heldOut: {
         medianAbsDxPx: held.heldOutMedianAbsDxPx,
         medianAbsDyPx: held.heldOutMedianAbsDyPx,
@@ -296,27 +631,108 @@ export function analyzeHeadPoseCompensation(options: {
         n: valN,
       },
       heldOutSignedBiasDyPx: held.signedBiasDyPx,
+      headTestHeldOut: {
+        medianAbsDxPx: headHeld.heldOutMedianAbsDxPx,
+        medianAbsDyPx: headHeld.heldOutMedianAbsDyPx,
+        signedBiasDxPx: headHeld.signedBiasDxPx,
+        signedBiasDyPx: headHeld.signedBiasDyPx,
+        medianPx: headHeld.heldOutMedianPx,
+        p90Px: headHeld.heldOutP90Px,
+        n: headTestN,
+      },
       baselineCenter: baselineAxis(samplesShared, plane, valFilter),
-      heldOutMedianKeys: keys.med,
-      heldOutP90Keys: keys.p90,
       sharedObservationCount: sharedN,
       trainSampleCount: headModel.trainSampleCount,
-      note: held.note,
+      note: trainPoseCoverage.sufficient
+        ? held.note
+        : `${held.note} Coverage: ${trainPoseCoverage.unavailableReason}`,
     });
+    if (!trainPoseCoverage.sufficient) {
+      estimators[estimators.length - 1]!.available = false;
+    }
   } catch (err) {
-    estimators.push({
+    pushEstimator({
       id: "head_yaw_pitch_affine",
-      label: "Eye-width UV + yaw/pitch + train-only z-score + affine",
+      label: "UV+yaw/pitch affine on same pose-diverse train (candidate)",
       available: false,
+      trainSet: "pose_diverse",
       heldOut: empty,
       heldOutSignedBiasDyPx: null,
+      headTestHeldOut: empty,
       baselineCenter: empty,
-      heldOutMedianKeys: null,
-      heldOutP90Keys: null,
       sharedObservationCount: sharedN,
       trainSampleCount: null,
       note: err instanceof Error ? err.message : String(err),
     });
+    headModel = null;
+  }
+
+  // Optional diagnostic: UV affine on neutral_train only.
+  try {
+    neutralOnlyModel = fitStandardizedMinimalAffine({
+      samples: samplesNeutral,
+      uv: uvNeutral,
+    });
+    const held = evaluateStandardizedMinimalAffine({
+      model: neutralOnlyModel,
+      samples: samplesShared,
+      uv: uvShared,
+      evalTargetFilter: valFilter,
+      calibrationPlane: plane,
+    });
+    const headHeld = evaluateStandardizedMinimalAffine({
+      model: neutralOnlyModel,
+      samples: samplesShared,
+      uv: uvShared,
+      evalTargetFilter: headTestFilter,
+      calibrationPlane: plane,
+    });
+    pushEstimator({
+      id: "std_affine_neutral_only",
+      label:
+        "Diagnostic: UV-only affine trained on neutral_train only (not primary)",
+      available: true,
+      trainSet: "neutral_only",
+      heldOut: {
+        medianAbsDxPx: held.heldOutMedianAbsDxPx,
+        medianAbsDyPx: held.heldOutMedianAbsDyPx,
+        signedBiasDxPx: held.signedBiasDxPx,
+        signedBiasDyPx: held.signedBiasDyPx,
+        medianPx: held.heldOutMedianPx,
+        p90Px: held.heldOutP90Px,
+        n: valN,
+      },
+      heldOutSignedBiasDyPx: held.signedBiasDyPx,
+      headTestHeldOut: {
+        medianAbsDxPx: headHeld.heldOutMedianAbsDxPx,
+        medianAbsDyPx: headHeld.heldOutMedianAbsDyPx,
+        signedBiasDxPx: headHeld.signedBiasDxPx,
+        signedBiasDyPx: headHeld.signedBiasDyPx,
+        medianPx: headHeld.heldOutMedianPx,
+        p90Px: headHeld.heldOutP90Px,
+        n: headTestN,
+      },
+      baselineCenter: baselineAxis(samplesShared, plane, valFilter),
+      sharedObservationCount: sharedN,
+      trainSampleCount: neutralOnlyModel.trainSampleCount,
+      note: `${held.note} Separately labeled diagnostic — not the primary control.`,
+    });
+  } catch (err) {
+    pushEstimator({
+      id: "std_affine_neutral_only",
+      label:
+        "Diagnostic: UV-only affine trained on neutral_train only (not primary)",
+      available: false,
+      trainSet: "neutral_only",
+      heldOut: empty,
+      heldOutSignedBiasDyPx: null,
+      headTestHeldOut: empty,
+      baselineCenter: empty,
+      sharedObservationCount: sharedN,
+      trainSampleCount: null,
+      note: err instanceof Error ? err.message : String(err),
+    });
+    neutralOnlyModel = null;
   }
 
   const sharedSet = new Set(sharedIdx);
@@ -326,19 +742,19 @@ export function analyzeHeadPoseCompensation(options: {
     predict: ((i: number) => Point2 | null) | null;
   }> = [
     {
-      id: "std_affine_control",
-      available: control != null,
-      predict: control
+      id: "std_affine_pose_train",
+      available: poseUvModel != null && trainPoseCoverage.sufficient,
+      predict: poseUvModel
         ? (i) => {
             if (!sharedSet.has(i)) return null;
             const f = uvAll[i];
-            return f ? predictStandardizedAffine(control!, f) : null;
+            return f ? predictStandardizedAffine(poseUvModel!, f) : null;
           }
         : null,
     },
     {
       id: "head_yaw_pitch_affine",
-      available: headModel != null,
+      available: headModel != null && trainPoseCoverage.sufficient,
       predict: headModel
         ? (i) => {
             if (!sharedSet.has(i)) return null;
@@ -347,9 +763,20 @@ export function analyzeHeadPoseCompensation(options: {
           }
         : null,
     },
+    {
+      id: "std_affine_neutral_only",
+      available: neutralOnlyModel != null,
+      predict: neutralOnlyModel
+        ? (i) => {
+            if (!sharedSet.has(i)) return null;
+            const f = uvAll[i];
+            return f ? predictStandardizedAffine(neutralOnlyModel!, f) : null;
+          }
+        : null,
+    },
   ];
 
-  // Block accuracy on shared obs by blockId.
+  // Block accuracy
   const byBlock = new Map<string, number[]>();
   for (const i of sharedIdx) {
     const b = options.raw[i]!.blockId ?? "unknown";
@@ -389,7 +816,7 @@ export function analyzeHeadPoseCompensation(options: {
     }
   }
 
-  // Neutral train → neutral_repeat repeatability (shared).
+  // Matched-location neutral_train → independent head TEST shifts.
   const byTarget = new Map<string, number[]>();
   for (const i of sharedIdx) {
     const id = options.raw[i]!.targetId;
@@ -397,11 +824,123 @@ export function analyzeHeadPoseCompensation(options: {
     list.push(i);
     byTarget.set(id, list);
   }
-  const repeats = options.targets.filter(
-    (t) => t.blockId === "neutral_repeat" && t.revisitOf,
+  const matchedPoseShifts: MatchedPoseShiftRow[] = [];
+  const testTargets = options.targets.filter(
+    (t) => isHeadTestEvalId(t.id) && t.revisitOf,
+  );
+  for (const poseT of testTargets) {
+    const neutralId = poseT.revisitOf!;
+    const neutIdx = byTarget.get(neutralId) ?? [];
+    const poseIdx = byTarget.get(poseT.id) ?? [];
+    for (const pred of predictors) {
+      if (!pred.available || !pred.predict) {
+        matchedPoseShifts.push({
+          estimatorId: pred.id,
+          available: false,
+          locationKey: `${poseT.x.toFixed(2)},${poseT.y.toFixed(2)}`,
+          poseBlockId: poseT.blockId ?? "unknown",
+          neutralTargetId: neutralId,
+          poseTargetId: poseT.id,
+          predDeltaPx: null,
+          predDeltaMagPx: null,
+          withinVisitDispersionNeutralPx: null,
+          withinVisitDispersionPosePx: null,
+          shiftExceedsWithinVisit: null,
+        });
+        continue;
+      }
+      const neutPreds = neutIdx
+        .map((i) => pred.predict!(i))
+        .filter((p): p is Point2 => p != null);
+      const posePreds = poseIdx
+        .map((i) => pred.predict!(i))
+        .filter((p): p is Point2 => p != null);
+      const m0 =
+        neutPreds.length > 0
+          ? {
+              x: avg(neutPreds.map((p) => p.x))!,
+              y: avg(neutPreds.map((p) => p.y))!,
+            }
+          : null;
+      const m1 =
+        posePreds.length > 0
+          ? {
+              x: avg(posePreds.map((p) => p.x))!,
+              y: avg(posePreds.map((p) => p.y))!,
+            }
+          : null;
+      const dispN = dispersionPx(neutPreds, plane);
+      const dispP = dispersionPx(posePreds, plane);
+      let predDeltaPx: { x: number; y: number } | null = null;
+      let predDeltaMagPx: number | null = null;
+      if (m0 && m1) {
+        predDeltaPx = {
+          x: (m1.x - m0.x) * plane.width,
+          y: (m1.y - m0.y) * plane.height,
+        };
+        predDeltaMagPx = Math.hypot(predDeltaPx.x, predDeltaPx.y);
+      }
+      const withinMax =
+        dispN != null && dispP != null
+          ? Math.max(dispN, dispP)
+          : (dispN ?? dispP);
+      const shiftExceedsWithinVisit =
+        predDeltaMagPx != null && withinMax != null
+          ? predDeltaMagPx > withinMax + 5
+          : null;
+      matchedPoseShifts.push({
+        estimatorId: pred.id,
+        available: true,
+        locationKey: `${poseT.x.toFixed(2)},${poseT.y.toFixed(2)}`,
+        poseBlockId: poseT.blockId ?? "unknown",
+        neutralTargetId: neutralId,
+        poseTargetId: poseT.id,
+        predDeltaPx,
+        predDeltaMagPx,
+        withinVisitDispersionNeutralPx: dispN,
+        withinVisitDispersionPosePx: dispP,
+        shiftExceedsWithinVisit,
+      });
+    }
+  }
+
+  const matchedPoseShiftSummaries: MatchedPoseShiftSummary[] = predictors.map(
+    (pred) => {
+      const mine = matchedPoseShifts.filter((r) => r.estimatorId === pred.id);
+      if (!pred.available) {
+        return {
+          estimatorId: pred.id,
+          available: false,
+          pairCount: 0,
+          medianPredDeltaMagPx: null,
+          p90PredDeltaMagPx: null,
+          fractionShiftExceedsWithinVisit: null,
+        };
+      }
+      const mags = mine
+        .map((r) => r.predDeltaMagPx)
+        .filter((v): v is number => v != null);
+      const exceed = mine.filter((r) => r.shiftExceedsWithinVisit === true)
+        .length;
+      const known = mine.filter((r) => r.shiftExceedsWithinVisit != null)
+        .length;
+      return {
+        estimatorId: pred.id,
+        available: true,
+        pairCount: mags.length,
+        medianPredDeltaMagPx: median(mags),
+        p90PredDeltaMagPx: percentile(mags, 90),
+        fractionShiftExceedsWithinVisit: known ? exceed / known : null,
+      };
+    },
+  );
+
+  // Late neutral repeatability after stress.
+  const lateRepeats = options.targets.filter(
+    (t) => t.blockId === "test_neutral_late" && t.revisitOf,
   );
   const repeatability: HeadRepeatabilityRow[] = [];
-  for (const rep of repeats) {
+  for (const rep of lateRepeats) {
     const trainId = rep.revisitOf!;
     const earlyIdx = byTarget.get(trainId) ?? [];
     const lateIdx = byTarget.get(rep.id) ?? [];
@@ -422,6 +961,8 @@ export function analyzeHeadPoseCompensation(options: {
           gapMs,
           predDeltaPx: null,
           predDeltaMagPx: null,
+          withinVisitDispersionTrainPx: null,
+          withinVisitDispersionRepeatPx: null,
           lateAbsErrorPx: null,
         });
         continue;
@@ -467,6 +1008,8 @@ export function analyzeHeadPoseCompensation(options: {
         gapMs,
         predDeltaPx,
         predDeltaMagPx,
+        withinVisitDispersionTrainPx: dispersionPx(earlyPreds, plane),
+        withinVisitDispersionRepeatPx: dispersionPx(latePreds, plane),
         lateAbsErrorPx: avg(lateErrs),
       });
     }
@@ -502,135 +1045,129 @@ export function analyzeHeadPoseCompensation(options: {
     },
   );
 
-  // Head-pose sensitivity on head_* test blocks (exclude neutral_repeat/train/val).
-  const headTestIdx = sharedIdx.filter((i) => {
-    const b = options.raw[i]!.blockId ?? "";
-    return b.startsWith("head_");
-  });
-  const neutralRepIdx = sharedIdx.filter(
-    (i) => options.raw[i]!.blockId === "neutral_repeat",
-  );
-
+  // Fixation-level sensitivity on head TEST blocks only.
   const headPoseSensitivity: HeadPoseSensitivity[] = predictors.map((pred) => {
     if (!pred.available || !pred.predict) {
       return {
         estimatorId: pred.id,
         available: false,
         signedDyVsPitchCorr: null,
-        signedDyVsPitchPairCount: 0,
+        signedDyVsPitchFixationCount: 0,
         signedDxVsYawCorr: null,
-        signedDxVsYawPairCount: 0,
+        signedDxVsYawFixationCount: 0,
         headTestMedianPx: null,
-        neutralRepeatMedianPx: null,
-        headMinusNeutralMedianPx: null,
-        notes: ["Estimator unavailable."],
+        lateNeutralMedianPx: null,
+        headMinusLateNeutralMedianPx: null,
+        notes: ["Estimator unavailable or train pose coverage insufficient."],
       };
     }
-    const dys: number[] = [];
-    const pitches: number[] = [];
-    const dxs: number[] = [];
-    const yaws: number[] = [];
-    const headErrs: number[] = [];
-    for (const i of headTestIdx) {
+    const fixMap = new Map<
+      string,
+      { dys: number[]; dxs: number[]; pitches: number[]; yaws: number[]; errs: number[] }
+    >();
+    for (const i of sharedIdx) {
+      const o = options.raw[i]!;
+      if (!isHeadTestEvalId(o.targetId)) continue;
       const p = pred.predict!(i);
       const f = featsAll[i];
       if (!p || !f) continue;
-      const t = options.raw[i]!.target;
-      const dx = (p.x - t.x) * plane.width;
-      const dy = (p.y - t.y) * plane.height;
-      headErrs.push(Math.hypot(dx, dy));
-      dys.push(dy);
-      pitches.push(f.pitch);
-      dxs.push(dx);
-      yaws.push(f.yaw);
+      const dx = (p.x - o.target.x) * plane.width;
+      const dy = (p.y - o.target.y) * plane.height;
+      const g = fixMap.get(o.targetId) ?? {
+        dys: [],
+        dxs: [],
+        pitches: [],
+        yaws: [],
+        errs: [],
+      };
+      g.dys.push(dy);
+      g.dxs.push(dx);
+      g.pitches.push(f.pitch);
+      g.yaws.push(f.yaw);
+      g.errs.push(Math.hypot(dx, dy));
+      fixMap.set(o.targetId, g);
     }
-    const neutErrs: number[] = [];
-    for (const i of neutralRepIdx) {
+    const fixDy: number[] = [];
+    const fixPitch: number[] = [];
+    const fixDx: number[] = [];
+    const fixYaw: number[] = [];
+    const headErrs: number[] = [];
+    for (const g of fixMap.values()) {
+      fixDy.push(avg(g.dys)!);
+      fixPitch.push(avg(g.pitches)!);
+      fixDx.push(avg(g.dxs)!);
+      fixYaw.push(avg(g.yaws)!);
+      headErrs.push(avg(g.errs)!);
+    }
+    const lateIdx = sharedIdx.filter(
+      (i) => options.raw[i]!.blockId === "test_neutral_late",
+    );
+    const lateErrs: number[] = [];
+    for (const i of lateIdx) {
       const p = pred.predict!(i);
       if (!p) continue;
       const t = options.raw[i]!.target;
-      neutErrs.push(
-        Math.hypot(
-          (p.x - t.x) * plane.width,
-          (p.y - t.y) * plane.height,
-        ),
+      lateErrs.push(
+        Math.hypot((p.x - t.x) * plane.width, (p.y - t.y) * plane.height),
       );
     }
     const headMed = median(headErrs);
-    const neutMed = median(neutErrs);
-    const dyPitch = pearson(dys, pitches);
-    const dxYaw = pearson(dxs, yaws);
+    const lateMed = median(lateErrs);
     return {
       estimatorId: pred.id,
       available: true,
-      signedDyVsPitchCorr: dyPitch,
-      signedDyVsPitchPairCount: Math.min(dys.length, pitches.length),
-      signedDxVsYawCorr: dxYaw,
-      signedDxVsYawPairCount: Math.min(dxs.length, yaws.length),
+      signedDyVsPitchCorr: pearson(fixDy, fixPitch),
+      signedDyVsPitchFixationCount: Math.min(fixDy.length, fixPitch.length),
+      signedDxVsYawCorr: pearson(fixDx, fixYaw),
+      signedDxVsYawFixationCount: Math.min(fixDx.length, fixYaw.length),
       headTestMedianPx: headMed,
-      neutralRepeatMedianPx: neutMed,
-      headMinusNeutralMedianPx:
-        headMed != null && neutMed != null ? headMed - neutMed : null,
+      lateNeutralMedianPx: lateMed,
+      headMinusLateNeutralMedianPx:
+        headMed != null && lateMed != null ? headMed - lateMed : null,
       notes: [
-        "Head-pose sensitivity is exploratory (one session) — not causal.",
-        "Test-/val- blocks never enter fit or feature normalization.",
+        "Sensitivity uses fixation-level means on independent head TEST blocks.",
+        "Head pose is an experimental proxy — correlations are exploratory.",
       ],
     };
   });
 
   const defectHypothesisNotes: string[] = [];
-  const ctrl = estimators.find((e) => e.id === "std_affine_control");
-  const head = estimators.find((e) => e.id === "head_yaw_pitch_affine");
+  if (!trainPoseCoverage.sufficient) {
+    defectHypothesisNotes.push(
+      `Train pose coverage insufficient: ${trainPoseCoverage.unavailableReason}`,
+    );
+  }
+  const primaryUv = estimators.find((e) => e.id === "std_affine_pose_train");
+  const primaryHead = estimators.find((e) => e.id === "head_yaw_pitch_affine");
   if (
-    ctrl?.available &&
-    head?.available &&
-    ctrl.heldOut.medianPx != null &&
-    head.heldOut.medianPx != null &&
-    head.heldOut.medianPx + 10 < ctrl.heldOut.medianPx
+    primaryUv?.available &&
+    primaryHead?.available &&
+    primaryUv.headTestHeldOut.medianPx != null &&
+    primaryHead.headTestHeldOut.medianPx != null &&
+    primaryHead.headTestHeldOut.medianPx + 10 <
+      primaryUv.headTestHeldOut.medianPx
   ) {
     defectHypothesisNotes.push(
-      "Head yaw/pitch affine improves held-out median vs standardized affine control.",
+      "Head yaw/pitch affine improves independent head-test median vs pose-trained UV control.",
     );
   }
   if (
-    ctrl?.heldOutSignedBiasDyPx != null &&
-    head?.heldOutSignedBiasDyPx != null &&
-    Math.abs(head.heldOutSignedBiasDyPx) + 5 <
-      Math.abs(ctrl.heldOutSignedBiasDyPx)
+    primaryUv?.heldOutSignedBiasDyPx != null &&
+    primaryHead?.heldOutSignedBiasDyPx != null &&
+    Math.abs(primaryHead.heldOutSignedBiasDyPx) + 5 <
+      Math.abs(primaryUv.heldOutSignedBiasDyPx)
   ) {
     defectHypothesisNotes.push(
       "Head compensation reduces |vertical signed bias| on val-*.",
     );
   }
-  for (const s of headPoseSensitivity) {
-    if (
-      s.available &&
-      s.headMinusNeutralMedianPx != null &&
-      s.headMinusNeutralMedianPx > 30
-    ) {
-      defectHypothesisNotes.push(
-        `${s.estimatorId}: head-test median exceeds neutral-repeat by ${s.headMinusNeutralMedianPx.toFixed(1)} px.`,
-      );
-    }
-  }
-
-  // Sanity: no test ids in train counts.
-  for (const e of estimators) {
-    if (e.trainSampleCount != null) {
-      const trainN = samplesShared.filter((s) =>
-        isFitEligibleTargetId(s.targetId),
-      ).length;
-      if (e.available && e.trainSampleCount !== trainN) {
-        // head model and control should match train counts when both succeed
-      }
-    }
-  }
 
   const notes = [
     "Task 03.9 head-pose compensation — no λ sweep, no adaptive val correction.",
-    "Control = standardized minimal affine (eye-width UV). Candidate adds yaw+pitch.",
-    "Entire test-/val-/revisit-/late- blocks excluded from fitting and feature norm.",
-    "Head cues are operator prompts only — not fit labels.",
+    "Primary comparison: UV-only vs UV+yaw/pitch, both trained on identical pose-diverse train blocks.",
+    "std_affine_neutral_only is a separately labeled diagnostic (neutral train only).",
+    "Independent test-* blocks and val-* never enter fit or feature normalization.",
+    "Head cues are operator prompts; achieved pose is verified from measured yaw/pitch.",
     meanKeyWidthPx != null
       ? `Mean key width: ${meanKeyWidthPx.toFixed(1)} px.`
       : "Mean key width unavailable.",
@@ -653,8 +1190,12 @@ export function analyzeHeadPoseCompensation(options: {
     settleMs,
     protocol,
     rejectionCoverage,
+    poseBlockStats,
+    trainPoseCoverage,
     estimators,
     blockAccuracy,
+    matchedPoseShifts,
+    matchedPoseShiftSummaries,
     repeatability,
     repeatabilitySummaries,
     headPoseSensitivity,

@@ -74,9 +74,9 @@ Do **not** pick a new λ from model-compare. Instead:
 ## Task 03.9 — Head-pose compensation
 
 1. Start tracking; confirm camera WxH is shown.
-2. Click **Start head-pose** and follow neutral vs controlled head cues.
-3. Record held-out medians / vertical bias for control vs yaw+pitch affine;
-   note head-test vs neutral-repeat sensitivity.
+2. Click **Start head-pose** and follow neutral, pose-diverse train, then independent test cues.
+3. Record held-out medians / matched pose shifts for pose-trained UV vs UV+yaw/pitch;
+   confirm train pose coverage is sufficient before interpreting.
 4. **Export head-pose JSON** (aggregate only). No Task 04 / NN / cloud.
 
 ## Run B — second Mac evaluation (same conditions)

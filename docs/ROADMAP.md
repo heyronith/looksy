@@ -1,6 +1,6 @@
 # Roadmap
 
-High-level phases. Task 03.9 (head-pose compensation) is the current feature branch.
+High-level phases. Task 03.9 (head-pose compensation) is under research-lead review.
 
 ## Task 01 — Foundation (merged)
 
@@ -57,13 +57,12 @@ High-level phases. Task 03.9 (head-pose compensation) is the current feature bra
 - Untouched `val-*` evaluation; late/revisit never enter fit or norm
 - Aggregate-only export; offline; volatile raw cleared after analysis
 
-## Task 03.9 — Head-pose compensation (this work)
+## Task 03.9 — Head-pose compensation
 
-- Control: eye-width UV + train-only z-score + standardized minimal affine
-- Candidate: same UV plus head yaw/pitch in a simple affine (no poly / λ sweep)
-- Neutral train + controlled head-orientation test blocks + untouched `val-*`
-- Entire `test-*` / `val-*` blocks excluded from fit and feature normalization
-- Held-out accuracy, vertical bias, neutral repeatability, head-pose sensitivity
+- Primary control/candidate: UV-only vs UV+yaw/pitch on identical pose-diverse train
+- Pose-diverse `train-*` blocks + independent `test-*` + late neutral + untouched `val-*`
+- Measure achieved yaw/pitch coverage; flag insufficient train span as uninterpretable
+- Matched neutral→pose shifts vs within-visit dispersion; fixation-level sensitivity
 - Preserve Task 03.7 protocol diagnostics; aggregate-only export
 - **Do not** start Task 04 / neural training / paid GPU
 

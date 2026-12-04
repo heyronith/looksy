@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import { isFitEligibleTargetId } from "./fitCalibration";
 import {
   analyzeHeadPoseCompensation,
+  fitPrimaryHeadPoseModels,
+  MIN_TRAIN_POSE_SPAN_DEG,
   type RawHeadPoseObservation,
 } from "./headPoseCompensation";
 import {
@@ -10,7 +12,10 @@ import {
   headPoseExportJson,
 } from "./headPoseExport";
 import { HeadPoseSession } from "./headPoseSession";
-import { headPosePlan } from "./headPoseTargets";
+import {
+  headPosePlan,
+  isHeadPoseTrainBlockId,
+} from "./headPoseTargets";
 import { MESH, type FaceFeaturesV1 } from "./types";
 
 function meshForGaze(
@@ -59,37 +64,54 @@ function meshForGaze(
   };
 }
 
-function makeRaw(seed = 309): {
+function poseForBlock(
+  blockId: string | null | undefined,
+): { yaw: number; pitch: number } {
+  switch (blockId) {
+    case "train_pitch_up":
+    case "test_pitch_up":
+      return { yaw: 0, pitch: 14 };
+    case "train_pitch_down":
+    case "test_pitch_down":
+      return { yaw: 0, pitch: -14 };
+    case "train_yaw_left":
+    case "test_yaw_left":
+      return { yaw: -16, pitch: 0 };
+    case "train_yaw_right":
+    case "test_yaw_right":
+      return { yaw: 16, pitch: 0 };
+    default:
+      return { yaw: 0, pitch: 0 };
+  }
+}
+
+/** UV corrupted by known independent yaw/pitch nuisance (recovery fixture). */
+function makeRecoveryRaw(
+  seed = 309,
+  options?: { degeneratePose?: boolean },
+): {
   raw: RawHeadPoseObservation[];
   targets: ReturnType<typeof headPosePlan>;
 } {
   const targets = headPosePlan({ seed });
   const raw: RawHeadPoseObservation[] = [];
   let t = 1000;
+  const yawNuisance = 0.018;
+  const pitchNuisance = 0.022;
   for (const target of targets) {
     const displayed = t;
     const settleEnds = displayed + 600;
     t = settleEnds + 100;
-    const pose =
-      target.blockId === "head_pitch_up"
-        ? { yaw: 0, pitch: 12 }
-        : target.blockId === "head_pitch_down"
-          ? { yaw: 0, pitch: -12 }
-          : target.blockId === "head_yaw_left"
-            ? { yaw: -15, pitch: 0 }
-            : target.blockId === "head_yaw_right"
-              ? { yaw: 15, pitch: 0 }
-              : { yaw: 0, pitch: 0 };
+    const pose = options?.degeneratePose
+      ? { yaw: 0, pitch: 0 }
+      : poseForBlock(target.blockId);
     for (let k = 0; k < 3; k += 1) {
-      // Simulate residual iris coupling with pitch on vertical for head blocks.
-      const vExtra =
-        target.blockId?.startsWith("head_pitch") ? pose.pitch * 0.01 : 0;
-      const face = meshForGaze(
-        target.x - 0.5,
-        target.y - 0.5 + vExtra,
-        t,
-        pose,
-      );
+      // True gaze UV from target; observed UV += known pose nuisance.
+      const uTrue = target.x - 0.5;
+      const vTrue = target.y - 0.5;
+      const uObs = uTrue + yawNuisance * pose.yaw;
+      const vObs = vTrue + pitchNuisance * pose.pitch;
+      const face = meshForGaze(uObs, vObs, t, pose);
       raw.push({
         targetId: target.id,
         target: { x: target.x, y: target.y },
@@ -109,21 +131,37 @@ function makeRaw(seed = 309): {
   return { raw, targets };
 }
 
+function makeRaw(seed = 309): {
+  raw: RawHeadPoseObservation[];
+  targets: ReturnType<typeof headPosePlan>;
+} {
+  return makeRecoveryRaw(seed);
+}
+
 describe("Task 03.9 head-pose compensation", () => {
-  it("keeps train before test blocks and excludes test ids from fit", () => {
+  it("includes pose-diverse train before independent test; excludes test from fit", () => {
     for (const seed of [1, 309, 9991]) {
       const plan = headPosePlan({ seed });
       const idx = (id: string) => plan.findIndex((t) => t.id === id);
-      const train = plan.filter((t) => t.blockId === "neutral_train");
+      const neutral = plan.filter((t) => t.blockId === "neutral_train");
+      const trainPose = plan.filter((t) => t.id.startsWith("train-"));
       const tests = plan.filter((t) => t.id.startsWith("test-"));
       const vals = plan.filter((t) => t.blockId === "validation");
-      expect(train).toHaveLength(9);
+      expect(neutral).toHaveLength(9);
+      expect(trainPose.length).toBe(20); // 5 probes × 4 poses
       expect(tests.length).toBeGreaterThan(0);
       expect(vals).toHaveLength(4);
+      expect(idx(trainPose[0]!.id)).toBeGreaterThan(
+        idx(neutral[neutral.length - 1]!.id),
+      );
       expect(idx(tests[0]!.id)).toBeGreaterThan(
-        idx(train[train.length - 1]!.id),
+        idx(trainPose[trainPose.length - 1]!.id),
       );
       expect(idx(vals[0]!.id)).toBeGreaterThan(idx(tests[tests.length - 1]!.id));
+      for (const t of trainPose) {
+        expect(isHeadPoseTrainBlockId(t.blockId)).toBe(true);
+        expect(isFitEligibleTargetId(t.id)).toBe(true);
+      }
       for (const t of tests) {
         expect(isFitEligibleTargetId(t.id)).toBe(false);
         if (t.revisitOf) {
@@ -132,10 +170,11 @@ describe("Task 03.9 head-pose compensation", () => {
       }
     }
     expect(isFitEligibleTargetId("cal-1")).toBe(true);
+    expect(isFitEligibleTargetId("train-pitch-up-cal-1")).toBe(true);
     expect(isFitEligibleTargetId("test-pitch-up-cal-1")).toBe(false);
   });
 
-  it("compares control and head-affine on shared observations", () => {
+  it("trains both primary estimators on identical pose-diverse observations", () => {
     const { raw, targets } = makeRaw(42);
     const bundle = analyzeHeadPoseCompensation({
       raw,
@@ -155,53 +194,146 @@ describe("Task 03.9 head-pose compensation", () => {
       nowMs: 1,
     });
     expect(bundle.estimators.map((e) => e.id)).toEqual([
-      "std_affine_control",
+      "std_affine_pose_train",
       "head_yaw_pitch_affine",
+      "std_affine_neutral_only",
     ]);
-    expect(bundle.estimators.every((e) => e.available)).toBe(true);
-    expect(new Set(bundle.estimators.map((e) => e.sharedObservationCount)).size).toBe(
-      1,
+    const primary = bundle.estimators.filter(
+      (e) => e.trainSet === "pose_diverse",
+    );
+    expect(primary).toHaveLength(2);
+    expect(primary.every((e) => e.available)).toBe(true);
+    expect(primary[0]!.trainSampleCount).toBe(primary[1]!.trainSampleCount);
+    expect(primary[0]!.trainSampleCount!).toBeGreaterThan(
+      bundle.estimators.find((e) => e.id === "std_affine_neutral_only")!
+        .trainSampleCount!,
+    );
+    expect(bundle.trainPoseCoverage.sufficient).toBe(true);
+    expect(bundle.trainPoseCoverage.yawSpan!).toBeGreaterThanOrEqual(
+      MIN_TRAIN_POSE_SPAN_DEG,
+    );
+    expect(bundle.trainPoseCoverage.pitchSpan!).toBeGreaterThanOrEqual(
+      MIN_TRAIN_POSE_SPAN_DEG,
     );
     expect(bundle.protocol.totalRejected).toBe(1);
-    expect(bundle.headPoseSensitivity).toHaveLength(2);
+    expect(bundle.matchedPoseShiftSummaries.length).toBe(3);
+    expect(bundle.headPoseSensitivity).toHaveLength(3);
     expect(
-      bundle.headPoseSensitivity.every((s) => s.signedDyVsPitchPairCount > 0),
+      bundle.headPoseSensitivity
+        .filter((s) => s.available)
+        .every((s) => s.signedDyVsPitchFixationCount > 0),
     ).toBe(true);
     expect(bundle.notes.some((n) => n.includes("no λ sweep"))).toBe(true);
-    for (const e of bundle.estimators) {
-      expect(e.trainSampleCount).toBeGreaterThanOrEqual(6);
-    }
   });
 
-  it("does not let test-block features change train-only fit size", () => {
-    const base = makeRaw(7);
-    const pert = makeRaw(7);
+  it("recovers from known head-pose-induced UV distortion on held-out test", () => {
+    const { raw, targets } = makeRecoveryRaw(77);
+    const bundle = analyzeHeadPoseCompensation({
+      raw,
+      targets,
+      frozenPlane: { left: 0, top: 0, width: 800, height: 450 },
+      frozenCameraFrame: { widthPx: 1280, heightPx: 720 },
+      experimentSeed: 77,
+      dataSource: "synthetic_fixture",
+    });
+    const uv = bundle.estimators.find((e) => e.id === "std_affine_pose_train")!;
+    const head = bundle.estimators.find(
+      (e) => e.id === "head_yaw_pitch_affine",
+    )!;
+    expect(uv.available && head.available).toBe(true);
+    expect(uv.trainSampleCount).toBe(head.trainSampleCount);
+    expect(uv.headTestHeldOut.medianPx!).toBeGreaterThan(20);
+    expect(head.headTestHeldOut.medianPx!).toBeLessThan(
+      uv.headTestHeldOut.medianPx! * 0.35,
+    );
+    expect(head.headTestHeldOut.medianPx!).toBeLessThan(8);
+    const uvShift = bundle.matchedPoseShiftSummaries.find(
+      (s) => s.estimatorId === "std_affine_pose_train",
+    )!;
+    const headShift = bundle.matchedPoseShiftSummaries.find(
+      (s) => s.estimatorId === "head_yaw_pitch_affine",
+    )!;
+    expect(uvShift.medianPredDeltaMagPx!).toBeGreaterThan(20);
+    expect(headShift.medianPredDeltaMagPx!).toBeLessThan(
+      uvShift.medianPredDeltaMagPx! * 0.35,
+    );
+  });
+
+  it("flags constant/degenerate train pose as insufficient coverage", () => {
+    const { raw, targets } = makeRecoveryRaw(5, { degeneratePose: true });
+    const bundle = analyzeHeadPoseCompensation({
+      raw,
+      targets,
+      frozenPlane: { left: 0, top: 0, width: 800, height: 450 },
+      frozenCameraFrame: { widthPx: 1280, heightPx: 720 },
+      experimentSeed: 5,
+      dataSource: "synthetic_fixture",
+    });
+    expect(bundle.trainPoseCoverage.sufficient).toBe(false);
+    expect(bundle.trainPoseCoverage.unavailableReason).toMatch(/Insufficient/);
+    expect(
+      bundle.estimators
+        .filter((e) => e.trainSet === "pose_diverse")
+        .every((e) => e.available === false),
+    ).toBe(true);
+  });
+
+  it("keeps coefficients/norm unchanged when test and val features are perturbed", () => {
+    const base = makeRaw(13);
+    const pert = makeRaw(13);
     for (const o of pert.raw) {
-      if (o.targetId.startsWith("test-") || o.targetId.startsWith("val-")) {
+      if (
+        o.targetId.startsWith("test-") ||
+        o.targetId.startsWith("val-")
+      ) {
         o.face = meshForGaze(3, 3, o.featureTimestampMs, {
           yaw: 40,
           pitch: -40,
         });
       }
     }
-    const a = analyzeHeadPoseCompensation({
+    const frame = { widthPx: 1280, heightPx: 720 };
+    const a = fitPrimaryHeadPoseModels({
+      raw: base.raw,
+      frozenCameraFrame: frame,
+    });
+    const b = fitPrimaryHeadPoseModels({
+      raw: pert.raw,
+      frozenCameraFrame: frame,
+    });
+    expect(a.trainSampleCount).toBe(b.trainSampleCount);
+    expect(a.uvModel.uvNorm).toEqual(b.uvModel.uvNorm);
+    expect(a.uvModel.betaX).toEqual(b.uvModel.betaX);
+    expect(a.uvModel.betaY).toEqual(b.uvModel.betaY);
+    expect(a.headModel.featNorm).toEqual(b.headModel.featNorm);
+    expect(a.headModel.betaX).toEqual(b.headModel.betaX);
+    expect(a.headModel.betaY).toEqual(b.headModel.betaY);
+
+    const ba = analyzeHeadPoseCompensation({
       raw: base.raw,
       targets: base.targets,
       frozenPlane: { left: 0, top: 0, width: 800, height: 450 },
-      frozenCameraFrame: { widthPx: 1280, heightPx: 720 },
-      experimentSeed: 7,
+      frozenCameraFrame: frame,
+      experimentSeed: 13,
       dataSource: "synthetic_fixture",
     });
-    const b = analyzeHeadPoseCompensation({
+    const bb = analyzeHeadPoseCompensation({
       raw: pert.raw,
       targets: pert.targets,
       frozenPlane: { left: 0, top: 0, width: 800, height: 450 },
-      frozenCameraFrame: { widthPx: 1280, heightPx: 720 },
-      experimentSeed: 7,
+      frozenCameraFrame: frame,
+      experimentSeed: 13,
       dataSource: "synthetic_fixture",
     });
-    expect(a.estimators.map((e) => e.trainSampleCount)).toEqual(
-      b.estimators.map((e) => e.trainSampleCount),
+    expect(
+      ba.estimators.map((e) => e.trainSampleCount),
+    ).toEqual(bb.estimators.map((e) => e.trainSampleCount));
+    // Held-out head-test medians must change after test perturbation.
+    const aHead = ba.estimators.find((e) => e.id === "head_yaw_pitch_affine")!;
+    const bHead = bb.estimators.find((e) => e.id === "head_yaw_pitch_affine")!;
+    expect(aHead.headTestHeldOut.medianPx).not.toBeCloseTo(
+      bHead.headTestHeldOut.medianPx ?? -1,
+      3,
     );
   });
 
@@ -218,11 +350,15 @@ describe("Task 03.9 head-pose compensation", () => {
     const json = headPoseExportJson(
       buildHeadPoseExport({ bundle, nowMs: 9 }),
     );
-    expect(Object.keys(allowlistHeadPose(bundle))).not.toContain("raw");
+    const allowed = allowlistHeadPose(bundle);
+    expect(Object.keys(allowed)).toContain("trainPoseCoverage");
+    expect(Object.keys(allowed)).toContain("matchedPoseShifts");
+    expect(Object.keys(allowed)).not.toContain("raw");
     expect(json).not.toMatch(/face_landmarks/);
     expect(json).not.toMatch(/featNorm/);
     expect(json).not.toMatch(/betaX/);
     expect(json).toMatch(/"headPoseSensitivity"/);
+    expect(json).toMatch(/"trainPoseCoverage"/);
     expect(json).toMatch(/"protocol"/);
   });
 
@@ -245,10 +381,7 @@ describe("Task 03.9 head-pose compensation", () => {
       const cur = session.getSnapshot().current!;
       session.notifyTargetDisplayed(now);
       now += 1;
-      const pose =
-        cur.blockId === "head_pitch_up"
-          ? { yaw: 0, pitch: 10 }
-          : { yaw: 0, pitch: 0 };
+      const pose = poseForBlock(cur.blockId);
       session.ingestFeatures(
         meshForGaze(cur.x - 0.5, cur.y - 0.5, now, pose),
         now,
@@ -256,6 +389,9 @@ describe("Task 03.9 head-pose compensation", () => {
     }
     expect(session.getSnapshot().phase).toBe("complete");
     expect(session.getSnapshot().bundle?.experimentSeed).toBe(11);
+    expect(session.getSnapshot().bundle?.trainPoseCoverage.sufficient).toBe(
+      true,
+    );
     expect(session.hasRawObservations()).toBe(false);
   });
 });

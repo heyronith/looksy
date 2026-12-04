@@ -99,10 +99,10 @@ After Task 03.7 (strong iris correlations; large V2 / revisit errors), use
 After Task 03.8 (better median, poor temporal stability), use **Start head-pose**:
 
 1. Start tracking so camera WxH is known — session freezes that frame size.
-2. Complete neutral train, neutral repeat, controlled pitch/yaw blocks, then `val-*`.
-3. Follow on-screen head cues (operator prompts only — not fit labels).
-4. Compare standardized affine (control) vs UV+yaw/pitch affine on shared observations.
-5. Review held-out accuracy, vertical bias, repeatability, and head-pose sensitivity.
+2. Complete neutral train (`cal-*`), pose-diverse **train** blocks (`train-*` pitch±/yaw±), independent **test** blocks (`test-*`), late neutral repeat, then untouched `val-*`.
+3. Follow on-screen head cues (operator prompts only). Achieved yaw/pitch is measured and reported; insufficient train pose span flags compensation as uninterpretable.
+4. Compare UV-only vs UV+yaw/pitch affine trained on the **same** pose-diverse train set (neutral-only UV is a labeled diagnostic, not the primary control).
+5. Review held-out accuracy, matched neutral→pose prediction shifts vs within-visit dispersion, and fixation-level sensitivity.
 6. Export aggregate head-pose JSON only. Raw FaceFeatures cleared after analysis.
 
 `test-*`, `late-*`, `revisit-*`, and `val-*` never enter fitting or feature norm.

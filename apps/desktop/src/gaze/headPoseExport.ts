@@ -26,8 +26,12 @@ export type HeadPoseExportV1 = {
     settleMs: number;
     protocol: HeadPoseBundle["protocol"];
     rejectionCoverage: HeadPoseBundle["rejectionCoverage"];
+    poseBlockStats: HeadPoseBundle["poseBlockStats"];
+    trainPoseCoverage: HeadPoseBundle["trainPoseCoverage"];
     estimators: HeadPoseBundle["estimators"];
     blockAccuracy: HeadPoseBundle["blockAccuracy"];
+    matchedPoseShifts: HeadPoseBundle["matchedPoseShifts"];
+    matchedPoseShiftSummaries: HeadPoseBundle["matchedPoseShiftSummaries"];
     repeatability: HeadPoseBundle["repeatability"];
     repeatabilitySummaries: HeadPoseBundle["repeatabilitySummaries"];
     headPoseSensitivity: HeadPoseBundle["headPoseSensitivity"];
@@ -59,8 +63,14 @@ export function allowlistHeadPose(
     settleMs: bundle.settleMs,
     protocol: cloneAggregate(bundle.protocol),
     rejectionCoverage: cloneAggregate(bundle.rejectionCoverage),
+    poseBlockStats: cloneAggregate(bundle.poseBlockStats),
+    trainPoseCoverage: cloneAggregate(bundle.trainPoseCoverage),
     estimators: cloneAggregate(bundle.estimators),
     blockAccuracy: cloneAggregate(bundle.blockAccuracy),
+    matchedPoseShifts: cloneAggregate(bundle.matchedPoseShifts),
+    matchedPoseShiftSummaries: cloneAggregate(
+      bundle.matchedPoseShiftSummaries,
+    ),
     repeatability: cloneAggregate(bundle.repeatability),
     repeatabilitySummaries: cloneAggregate(bundle.repeatabilitySummaries),
     headPoseSensitivity: cloneAggregate(bundle.headPoseSensitivity),
@@ -84,7 +94,7 @@ export function buildHeadPoseExport(options: {
       includes_sample_predictions: false,
       includes_face_features: false,
       note:
-        "Aggregate protocol, estimator, block-accuracy, repeatability, and head-pose sensitivity summaries only. Raw FaceFeatures, landmarks, norms, and coefficients are never exported.",
+        "Aggregate protocol, pose-coverage, estimator, matched-shift, repeatability, and sensitivity summaries only. Raw FaceFeatures, landmarks, norms, and coefficients are never exported.",
     },
     experiment: allowlistHeadPose(options.bundle),
   };
