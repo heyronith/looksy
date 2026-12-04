@@ -3,6 +3,7 @@ import { DiagnosticsPanel } from "./DiagnosticsPanel";
 import { GazePreview } from "./GazePreview";
 import { SignalAuditPanel } from "./SignalAuditPanel";
 import { StableGazePanel } from "./StableGazePanel";
+import { HeadPosePanel } from "./HeadPosePanel";
 import {
   CalibrationSession,
   type SessionSnapshot,
@@ -15,6 +16,10 @@ import {
   StableGazeSession,
   type StableGazeSessionSnapshot,
 } from "../gaze/stableGazeSession";
+import {
+  HeadPoseSession,
+  type HeadPoseSessionSnapshot,
+} from "../gaze/headPoseSession";
 import { measureTargetAgainstFrozenPlane } from "../gaze/signalAudit";
 import { estimateGaze } from "../gaze/gazeEstimator";
 import {
@@ -113,7 +118,28 @@ const emptyStable: StableGazeSessionSnapshot = {
   requiresRestart: false,
 };
 
-type RunMode = "calibration" | "audit" | "stable";
+const emptyHeadPose: HeadPoseSessionSnapshot = {
+  phase: "idle",
+  mode: "head_pose",
+  targets: [],
+  index: 0,
+  current: null,
+  collected: 0,
+  needed: 8,
+  rejectedForPoint: 0,
+  settleRemainingMs: 0,
+  awaitingDisplay: false,
+  message: null,
+  bundle: null,
+  progress: 0,
+  frozenPlane: null,
+  frozenCameraFrame: null,
+  experimentSeed: 0,
+  rawObservationCount: 0,
+  requiresRestart: false,
+};
+
+type RunMode = "calibration" | "audit" | "stable" | "headpose";
 
 function isCollectingPhase(phase: string): boolean {
   return (
@@ -174,11 +200,20 @@ export function CalibrationPanel({
       minSampleSpacingMs: 80,
     }),
   );
+  const headPoseRef = useRef(
+    new HeadPoseSession({
+      samplesPerPoint: 8,
+      settleMs: 600,
+      minSampleSpacingMs: 80,
+    }),
+  );
   const [session, setSession] = useState<SessionSnapshot>(emptySession);
   const [auditSession, setAuditSession] =
     useState<AuditSessionSnapshot>(emptyAudit);
   const [stableSession, setStableSession] =
     useState<StableGazeSessionSnapshot>(emptyStable);
+  const [headPoseSession, setHeadPoseSession] =
+    useState<HeadPoseSessionSnapshot>(emptyHeadPose);
   const [runMode, setRunMode] = useState<RunMode>("calibration");
   const [model, setModel] = useState<CalibrationModelV1 | null>(
     () => loadCalibrationLocally()?.model ?? null,
@@ -220,6 +255,7 @@ export function CalibrationPanel({
       sessionRef.current.setPlane(bounds);
       setAuditSession(auditRef.current.setPlane(bounds));
       setStableSession(stableRef.current.setPlane(bounds));
+      setHeadPoseSession(headPoseRef.current.setPlane(bounds));
     });
   }, []);
 
@@ -230,6 +266,7 @@ export function CalibrationPanel({
       setKeyboardPlane(bounds);
       auditRef.current.setKeyboardPlane(bounds);
       stableRef.current.setKeyboardPlane(bounds);
+      headPoseRef.current.setKeyboardPlane(bounds);
     });
   }, [keyboardHostEl, layout]);
 
@@ -242,6 +279,7 @@ export function CalibrationPanel({
     });
     auditRef.current.setMeanKeyWidthPx(keyPx);
     stableRef.current.setMeanKeyWidthPx(keyPx);
+    headPoseRef.current.setMeanKeyWidthPx(keyPx);
   }, [layout, keyboardPlane, metrics.inferenceFps, metrics.latencyMs]);
 
   useEffect(() => {
@@ -251,6 +289,7 @@ export function CalibrationPanel({
     sessionRef.current.setCameraFrame(frame);
     setAuditSession(auditRef.current.setCameraFrame(frame));
     setStableSession(stableRef.current.setCameraFrame(frame));
+    setHeadPoseSession(headPoseRef.current.setCameraFrame(frame));
   }, [metrics.cameraWidth, metrics.cameraHeight]);
 
   // Cancel experiment collectors and clear volatile raw if tracking stops.
@@ -266,15 +305,22 @@ export function CalibrationPanel({
       if (isCollectingPhase(phase)) {
         setStableSession(stableRef.current.dispose());
       }
+    } else if (runMode === "headpose") {
+      const phase = headPoseRef.current.getSnapshot().phase;
+      if (isCollectingPhase(phase)) {
+        setHeadPoseSession(headPoseRef.current.dispose());
+      }
     }
   }, [trackingState, runMode]);
 
   useEffect(() => {
     const audit = auditRef.current;
     const stable = stableRef.current;
+    const headPose = headPoseRef.current;
     return () => {
       audit.dispose();
       stable.dispose();
+      headPose.dispose();
     };
   }, []);
 
@@ -283,7 +329,9 @@ export function CalibrationPanel({
       ? auditSession
       : runMode === "stable"
         ? stableSession
-        : session;
+        : runMode === "headpose"
+          ? headPoseSession
+          : session;
   const awaitingDisplay = activeUi.awaitingDisplay;
   const currentTargetId = activeUi.current?.id ?? null;
 
@@ -292,9 +340,17 @@ export function CalibrationPanel({
   useEffect(() => {
     if (!awaitingDisplay || !currentTargetId) return;
     const id = requestAnimationFrame(() => {
-      if (runMode === "audit" || runMode === "stable") {
+      if (
+        runMode === "audit" ||
+        runMode === "stable" ||
+        runMode === "headpose"
+      ) {
         const collector =
-          runMode === "audit" ? auditRef.current : stableRef.current;
+          runMode === "audit"
+            ? auditRef.current
+            : runMode === "stable"
+              ? stableRef.current
+              : headPoseRef.current;
         const clock = collector.clock();
         const frozen = collector.getSnapshot().frozenPlane;
         const planeEl = planeRef.current;
@@ -325,7 +381,9 @@ export function CalibrationPanel({
         }
         const next = collector.notifyTargetDisplayed(clock(), measurement);
         if (runMode === "audit") setAuditSession(next as AuditSessionSnapshot);
-        else setStableSession(next as StableGazeSessionSnapshot);
+        else if (runMode === "stable")
+          setStableSession(next as StableGazeSessionSnapshot);
+        else setHeadPoseSession(next as HeadPoseSessionSnapshot);
       } else {
         const clock = sessionRef.current.clock();
         sessionRef.current.notifyTargetDisplayed(clock());
@@ -343,6 +401,8 @@ export function CalibrationPanel({
         setAuditSession(auditRef.current.getSnapshot());
       } else if (runMode === "stable") {
         setStableSession(stableRef.current.getSnapshot());
+      } else if (runMode === "headpose") {
+        setHeadPoseSession(headPoseRef.current.getSnapshot());
       } else {
         setSession(sessionRef.current.getSnapshot());
       }
@@ -363,6 +423,13 @@ export function CalibrationPanel({
       if (phase !== "point_collecting" && phase !== "settling") return;
       const clock = stableRef.current.clock();
       setStableSession(stableRef.current.ingestFeatures(frame, clock()));
+      return;
+    }
+    if (runMode === "headpose") {
+      const phase = headPoseRef.current.getSnapshot().phase;
+      if (phase !== "point_collecting" && phase !== "settling") return;
+      const clock = headPoseRef.current.clock();
+      setHeadPoseSession(headPoseRef.current.ingestFeatures(frame, clock()));
       return;
     }
     const phase = sessionRef.current.getSnapshot().phase;
@@ -401,6 +468,7 @@ export function CalibrationPanel({
     setSession(sessionRef.current.getSnapshot());
     setAuditSession(auditRef.current.getSnapshot());
     setStableSession(stableRef.current.getSnapshot());
+    setHeadPoseSession(headPoseRef.current.getSnapshot());
   }
 
   function selectedFitConfig(): CalibrationFitConfig {
@@ -423,6 +491,7 @@ export function CalibrationPanel({
     }
     auditRef.current.cancel();
     stableRef.current.cancel();
+    headPoseRef.current.cancel();
     setRunMode("calibration");
     const fitConfig = selectedFitConfig();
     sessionRef.current.start({ includeExtras, fitConfig });
@@ -442,6 +511,7 @@ export function CalibrationPanel({
     }
     sessionRef.current.cancel();
     stableRef.current.cancel();
+    headPoseRef.current.cancel();
     setRunMode("audit");
     auditRef.current.start();
     setSaveNote(null);
@@ -460,8 +530,28 @@ export function CalibrationPanel({
     }
     sessionRef.current.cancel();
     auditRef.current.cancel();
+    headPoseRef.current.cancel();
     setRunMode("stable");
     stableRef.current.start();
+    setSaveNote(null);
+    refreshSession();
+  }
+
+  function onStartHeadPose() {
+    if (!trackingLive) {
+      setSaveNote("Start landmark tracking before head-pose experiment.");
+      return;
+    }
+    const policy = assessDisplayPolicy();
+    if (!policy.supported) {
+      setSaveNote(policy.reason);
+      return;
+    }
+    sessionRef.current.cancel();
+    auditRef.current.cancel();
+    stableRef.current.cancel();
+    setRunMode("headpose");
+    headPoseRef.current.start();
     setSaveNote(null);
     refreshSession();
   }
@@ -471,6 +561,8 @@ export function CalibrationPanel({
       auditRef.current.cancel();
     } else if (runMode === "stable") {
       stableRef.current.cancel();
+    } else if (runMode === "headpose") {
+      headPoseRef.current.cancel();
     } else {
       sessionRef.current.cancel();
     }
@@ -482,6 +574,8 @@ export function CalibrationPanel({
       auditRef.current.retryPoint();
     } else if (runMode === "stable") {
       stableRef.current.retryPoint();
+    } else if (runMode === "headpose") {
+      headPoseRef.current.retryPoint();
     } else {
       sessionRef.current.retryPoint();
     }
@@ -505,18 +599,23 @@ export function CalibrationPanel({
       ? isCollectingPhase(auditSession.phase)
       : runMode === "stable"
         ? isCollectingPhase(stableSession.phase)
-        : isCollectingPhase(session.phase);
+        : runMode === "headpose"
+          ? isCollectingPhase(headPoseSession.phase)
+          : isCollectingPhase(session.phase);
 
   const experimentNeedsRestart =
     (runMode === "audit" && auditSession.phase === "invalidated") ||
-    (runMode === "stable" && stableSession.phase === "invalidated");
+    (runMode === "stable" && stableSession.phase === "invalidated") ||
+    (runMode === "headpose" && headPoseSession.phase === "invalidated");
 
   const experimentUi =
     runMode === "audit"
       ? auditSession
       : runMode === "stable"
         ? stableSession
-        : null;
+        : runMode === "headpose"
+          ? headPoseSession
+          : null;
 
   const planeTargets =
     experimentUi && (active || experimentUi.targets.length)
@@ -583,6 +682,7 @@ export function CalibrationPanel({
                     ? `Settle ${(planeSettle / 1000).toFixed(1)}s`
                     : `Fixate · ${planeCollected}/${planeNeeded}`}
                   {t.revisitOf ? " · revisit" : ""}
+                  {t.headCue ? ` · ${t.headCue}` : ""}
                 </span>
               ) : null}
             </span>
@@ -700,6 +800,16 @@ export function CalibrationPanel({
             ? "Stable gaze…"
             : "Start stable gaze"}
         </button>
+        <button
+          type="button"
+          className="ghost-btn"
+          onClick={onStartHeadPose}
+          disabled={active || !trackingLive}
+        >
+          {active && runMode === "headpose"
+            ? "Head pose…"
+            : "Start head-pose"}
+        </button>
         <button type="button" className="ghost-btn" onClick={onCancel} disabled={!active}>
           Cancel
         </button>
@@ -712,7 +822,9 @@ export function CalibrationPanel({
               ? auditSession.phase !== "point_failed"
               : runMode === "stable"
                 ? stableSession.phase !== "point_failed"
-                : session.phase !== "point_failed"
+                : runMode === "headpose"
+                  ? headPoseSession.phase !== "point_failed"
+                  : session.phase !== "point_failed"
           }
         >
           Retry point
@@ -721,25 +833,30 @@ export function CalibrationPanel({
           <input
             type="checkbox"
             checked={includeExtras}
-            disabled={active || runMode === "audit" || runMode === "stable"}
+            disabled={
+              active ||
+              runMode === "audit" ||
+              runMode === "stable" ||
+              runMode === "headpose"
+            }
             onChange={(e) => setIncludeExtras(e.target.checked)}
           />
           Extra fit points
         </label>
       </div>
       <p className="fine-print">
-        Signal audit compares v1 vs v2 under one regression. Stable gaze keeps
-        legacy as control, uses eye-width UV + train-only standardization, and
-        compares independent-axis linear vs minimal affine across early/late
-        blocks — no poly expansion or λ sweep. Geometry invalidation requires a
-        full restart.
+        Head-pose compares standardized affine (control) vs UV+yaw/pitch affine
+        under neutral and controlled head orientations — test blocks never enter
+        fit/norm; no λ sweep. Geometry invalidation requires a full restart.
       </p>
       {experimentNeedsRestart ? (
         <p className="error-text" role="alert">
           {planeMessage ??
-            (runMode === "stable"
-              ? "Stable gaze invalidated — click Start stable gaze to restart."
-              : "Signal audit invalidated — click Start signal audit to restart.")}
+            (runMode === "headpose"
+              ? "Head-pose invalidated — click Start head-pose to restart."
+              : runMode === "stable"
+                ? "Stable gaze invalidated — click Start stable gaze to restart."
+                : "Signal audit invalidated — click Start signal audit to restart.")}
         </p>
       ) : null}
 
@@ -795,6 +912,10 @@ export function CalibrationPanel({
 
       {stableSession.bundle ? (
         <StableGazePanel bundle={stableSession.bundle} />
+      ) : null}
+
+      {headPoseSession.bundle ? (
+        <HeadPosePanel bundle={headPoseSession.bundle} />
       ) : null}
 
       <div className="button-row">

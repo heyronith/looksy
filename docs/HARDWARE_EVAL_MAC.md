@@ -71,6 +71,14 @@ Do **not** pick a new λ from model-compare. Instead:
    head/eyelid covariate correlations.
 5. **Export stable-gaze JSON** (aggregate only). Do not start Task 04 / NN / cloud.
 
+## Task 03.9 — Head-pose compensation
+
+1. Start tracking; confirm camera WxH is shown.
+2. Click **Start head-pose** and follow neutral vs controlled head cues.
+3. Record held-out medians / vertical bias for control vs yaw+pitch affine;
+   note head-test vs neutral-repeat sensitivity.
+4. **Export head-pose JSON** (aggregate only). No Task 04 / NN / cloud.
+
 ## Run B — second Mac evaluation (same conditions)
 
 Purpose: compare baseline vs a **candidate** basis/λ chosen from Run A’s

@@ -18,6 +18,13 @@ import {
   type StableGazeExportV1,
 } from "./stableGazeExport";
 import type { StableGazeBundle } from "./stableGazeTypes";
+import {
+  buildHeadPoseExport,
+  defaultHeadPoseFilename,
+  headPoseExportJson,
+  type HeadPoseExportV1,
+} from "./headPoseExport";
+import type { HeadPoseBundle } from "./headPoseTypes";
 import type { AccuracyReport, DiagnosticBundle } from "./types";
 
 export type SaveDiagnosticsResult =
@@ -32,6 +39,11 @@ export type SaveSignalAuditResult =
 
 export type SaveStableGazeResult =
   | { status: "saved"; path: string; payload: StableGazeExportV1 }
+  | { status: "cancelled" }
+  | { status: "error"; message: string };
+
+export type SaveHeadPoseResult =
+  | { status: "saved"; path: string; payload: HeadPoseExportV1 }
   | { status: "cancelled" }
   | { status: "error"; message: string };
 
@@ -213,6 +225,60 @@ export async function exportStableGazeToNativeFile(options: {
         : typeof err === "string"
           ? err
           : "Could not save stable-gaze file.";
+    return { status: "error", message };
+  }
+}
+
+/**
+ * Export Task 03.9 head-pose compensation aggregates via the native Save dialog.
+ */
+export async function exportHeadPoseToNativeFile(options: {
+  bundle: HeadPoseBundle;
+  nowMs?: number;
+  saveFn?: (
+    contents: string,
+    defaultFilename: string,
+  ) => Promise<string | null>;
+}): Promise<SaveHeadPoseResult> {
+  const payload = buildHeadPoseExport({
+    bundle: options.bundle,
+    nowMs: options.nowMs,
+  });
+  const contents = headPoseExportJson(payload);
+  const defaultFilename = defaultHeadPoseFilename(payload.exported_at_ms);
+
+  const forbidden = [
+    '"face_landmarks"',
+    '"predictions"',
+    '"betaX"',
+    '"featureNorm"',
+    '"featNorm"',
+    '"uvNorm"',
+    '"left_iris"',
+    '"right_iris"',
+  ];
+  for (const needle of forbidden) {
+    if (contents.includes(needle)) {
+      return {
+        status: "error",
+        message: `Refusing export: biometric/model field ${needle} must not appear.`,
+      };
+    }
+  }
+
+  try {
+    const path = await nativeSave(contents, defaultFilename, options.saveFn);
+    if (path == null || path === "") {
+      return { status: "cancelled" };
+    }
+    return { status: "saved", path, payload };
+  } catch (err) {
+    const message =
+      err instanceof Error
+        ? err.message
+        : typeof err === "string"
+          ? err
+          : "Could not save head-pose file.";
     return { status: "error", message };
   }
 }

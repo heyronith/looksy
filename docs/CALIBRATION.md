@@ -94,6 +94,20 @@ After Task 03.7 (strong iris correlations; large V2 / revisit errors), use
 
 `late-*`, `revisit-*`, and `val-*` never enter fitting or UV standardization.
 
+## Task 03.9 — Head-pose compensation
+
+After Task 03.8 (better median, poor temporal stability), use **Start head-pose**:
+
+1. Start tracking so camera WxH is known — session freezes that frame size.
+2. Complete neutral train, neutral repeat, controlled pitch/yaw blocks, then `val-*`.
+3. Follow on-screen head cues (operator prompts only — not fit labels).
+4. Compare standardized affine (control) vs UV+yaw/pitch affine on shared observations.
+5. Review held-out accuracy, vertical bias, repeatability, and head-pose sensitivity.
+6. Export aggregate head-pose JSON only. Raw FaceFeatures cleared after analysis.
+
+`test-*`, `late-*`, `revisit-*`, and `val-*` never enter fitting or feature norm.
+No λ sweep and no adaptive correction from validation labels.
+
 ## Task 03.6 — Gaze feature correction
 
 - **Gaze-centric iris u/v:** both eyes use image-relative axes (+u right, +v down)

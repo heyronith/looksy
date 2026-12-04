@@ -42,3 +42,12 @@ export {
 } from "./stableGaze";
 export * from "./stableGazeSession";
 export * from "./stableGazeExport";
+export * from "./headPoseTargets";
+export * from "./headPoseAffine";
+export * from "./headPoseTypes";
+export {
+  analyzeHeadPoseCompensation,
+  type RawHeadPoseObservation,
+} from "./headPoseCompensation";
+export * from "./headPoseSession";
+export * from "./headPoseExport";
