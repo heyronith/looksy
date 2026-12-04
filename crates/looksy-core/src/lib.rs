@@ -3,7 +3,8 @@
 //! Coordinate convention (keyboard plane):
 //! - Origin: top-left of the active keyboard bounds
 //! - Axes: `x` rightward, `y` downward
-//! - Range: normalized to `[0.0, 1.0]` unless a layout declares otherwise
+//! - Layout keys stay inside the declared coordinate system (typically `[0, 1]`)
+//! - Gaze samples may leave that unit square (overshoot / drift); never clamped
 
 pub mod contracts;
 pub mod layout;
@@ -12,7 +13,7 @@ pub use contracts::{
     CoordinateSystemV1, DecodeCandidateV1, DecodeResultV1, FixationInfoV1, GazeSampleV1, KeyDefV1,
     KeyboardLayoutV1, PositionalUncertaintyV1, ValidationError,
 };
-pub use layout::{qwerty_us_v1, AppInfo};
+pub use layout::{key_css_box, qwerty_us_v1, AppInfo, QWERTY_US_LAYOUT_V1_JSON};
 
 /// Crate version string for desktop/app introspection.
 pub const LOOKSY_CORE_VERSION: &str = env!("CARGO_PKG_VERSION");

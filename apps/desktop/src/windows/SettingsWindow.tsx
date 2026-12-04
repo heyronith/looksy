@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { StatusIndicators } from "../components/StatusIndicators";
 import { VisualKeyboard } from "../components/VisualKeyboard";
-import { buildClientQwerty } from "../lib/keyboardLayout";
+import { loadCanonicalQwertyLayout } from "../lib/keyboardLayout";
 import {
   getAppInfo,
   getDefaultLayout,
@@ -20,7 +20,7 @@ const DEMO_STATUS: StatusSnapshot = {
 
 export function SettingsWindow() {
   const [info, setInfo] = useState<AppInfo | null>(null);
-  const [layout, setLayout] = useState<KeyboardLayout>(buildClientQwerty());
+  const [layout, setLayout] = useState<KeyboardLayout | null>(null);
   const [preview, setPreview] = useState("");
   const [keyboardVisible, setKeyboardVisible] = useState(false);
   const [ipcError, setIpcError] = useState<string | null>(null);
@@ -36,7 +36,7 @@ export function SettingsWindow() {
         ]);
         if (cancelled) return;
         setInfo(appInfo);
-        if (defaultLayout.keys.length > 0) setLayout(defaultLayout);
+        setLayout(defaultLayout);
         setKeyboardVisible(visible);
       } catch (err) {
         if (!cancelled) {
@@ -48,6 +48,13 @@ export function SettingsWindow() {
             mode: "development/demo",
             offline_runtime: true,
           });
+          try {
+            setLayout(loadCanonicalQwertyLayout());
+          } catch (layoutErr) {
+            setIpcError(
+              layoutErr instanceof Error ? layoutErr.message : String(layoutErr),
+            );
+          }
         }
       }
     })();
@@ -114,7 +121,13 @@ export function SettingsWindow() {
             placeholder="Type with your keyboard or click the on-screen keys…"
             rows={4}
           />
-          <VisualKeyboard layout={layout} onKey={appendKey} />
+          {layout ? (
+            <VisualKeyboard layout={layout} onKey={appendKey} />
+          ) : (
+            <p className="fine-print" role="status">
+              Loading keyboard layout…
+            </p>
+          )}
         </section>
 
         <aside className="side-column">

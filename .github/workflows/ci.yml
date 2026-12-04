@@ -67,9 +67,11 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
 
+      - name: Unit tests
+        run: npm test
+
       - name: Production build
         run: npm run build
-
   python:
     name: Python (ruff, pytest)
     runs-on: ubuntu-latest

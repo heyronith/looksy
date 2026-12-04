@@ -1,4 +1,5 @@
-import type { KeyboardEvent } from "react";
+import type { CSSProperties, KeyboardEvent } from "react";
+import { keyCssBox } from "../lib/geometry";
 import type { KeyDef, KeyboardLayout } from "../lib/types";
 
 type Props = {
@@ -12,58 +13,65 @@ function displayLabel(key: KeyDef): string {
   return key.label;
 }
 
+function keyStyle(key: KeyDef): CSSProperties {
+  const box = keyCssBox(key.x, key.y, key.width, key.height);
+  return {
+    left: `${box.left}%`,
+    top: `${box.top}%`,
+    width: `${box.width}%`,
+    height: `${box.height}%`,
+  };
+}
+
+/**
+ * Renders keys from KeyboardLayoutV1 geometry on a normalized keyboard plane.
+ * Positions use key centers; sizes use normalized width/height; CSS % keeps
+ * the mapping stable under container resize (see docs/COORDINATES.md).
+ */
 export function VisualKeyboard({ layout, onKey, compact = false }: Props) {
-  const rows = groupRows(layout.keys);
+  const planeMin = layout.coordinate_system.min;
+  const planeMax = layout.coordinate_system.max;
+  const span = planeMax - planeMin;
 
   return (
     <div
       className={`visual-keyboard${compact ? " visual-keyboard--compact" : ""}`}
       role="group"
       aria-label="On-screen QWERTY keyboard (manual demo input)"
+      data-layout-id={layout.layout_id}
+      data-layout-version={layout.layout_version}
+      data-schema-version={layout.schema_version}
+      style={
+        {
+          // Aspect hint keeps the plane readable; keys use % of this box.
+          ["--keyboard-plane-span" as string]: String(span),
+        } as CSSProperties
+      }
     >
-      {rows.map((row, idx) => (
-        <div className="keyboard-row" key={`row-${idx}`}>
-          {row.map((key) => (
-            <button
-              key={key.id}
-              type="button"
-              className={`key-btn${key.id === "key_space" ? " key-btn--space" : ""}`}
-              onClick={() => onKey(key.id === "key_space" ? " " : key.label)}
-              onKeyDown={(event: KeyboardEvent<HTMLButtonElement>) => {
-                if (event.key === "Enter" || event.key === " ") {
-                  event.preventDefault();
-                  onKey(key.id === "key_space" ? " " : key.label);
-                }
-              }}
-            >
-              {displayLabel(key)}
-            </button>
-          ))}
-        </div>
-      ))}
+      <div className="keyboard-plane" data-testid="keyboard-plane">
+        {layout.keys.map((key) => (
+          <button
+            key={key.id}
+            type="button"
+            className={`key-btn${key.id === "key_space" ? " key-btn--space" : ""}`}
+            style={keyStyle(key)}
+            data-key-id={key.id}
+            data-key-x={key.x}
+            data-key-y={key.y}
+            data-key-width={key.width}
+            data-key-height={key.height}
+            onClick={() => onKey(key.id === "key_space" ? " " : key.label)}
+            onKeyDown={(event: KeyboardEvent<HTMLButtonElement>) => {
+              if (event.key === "Enter" || event.key === " ") {
+                event.preventDefault();
+                onKey(key.id === "key_space" ? " " : key.label);
+              }
+            }}
+          >
+            {displayLabel(key)}
+          </button>
+        ))}
+      </div>
     </div>
   );
-}
-
-function groupRows(keys: KeyDef[]): KeyDef[][] {
-  const letterKeys = keys.filter((k) => k.id !== "key_space");
-  const space = keys.find((k) => k.id === "key_space");
-  const sorted = [...letterKeys].sort((a, b) => a.y - b.y || a.x - b.x);
-  const rows: KeyDef[][] = [];
-  let current: KeyDef[] = [];
-  let currentY = Number.NaN;
-
-  for (const key of sorted) {
-    if (Number.isNaN(currentY) || Math.abs(key.y - currentY) < 0.05) {
-      current.push(key);
-      currentY = Number.isNaN(currentY) ? key.y : currentY;
-    } else {
-      rows.push(current);
-      current = [key];
-      currentY = key.y;
-    }
-  }
-  if (current.length) rows.push(current);
-  if (space) rows.push([space]);
-  return rows;
 }

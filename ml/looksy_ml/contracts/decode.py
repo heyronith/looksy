@@ -1,11 +1,24 @@
 from __future__ import annotations
 
+import math
+
 from pydantic import BaseModel, Field, field_validator, model_validator
+
+
+def _require_finite(name: str, value: float) -> float:
+    if not math.isfinite(value):
+        raise ValueError(f"{name} must be finite")
+    return value
 
 
 class DecodeCandidateV1(BaseModel):
     text: str = Field(min_length=1)
     score: float
+
+    @field_validator("score")
+    @classmethod
+    def _finite_score(cls, value: float) -> float:
+        return _require_finite("score", value)
 
 
 class DecodeResultV1(BaseModel):
@@ -25,6 +38,13 @@ class DecodeResultV1(BaseModel):
         if value != 1:
             raise ValueError("schema_version must be 1")
         return value
+
+    @field_validator("confidence")
+    @classmethod
+    def _finite_confidence(cls, value: float | None) -> float | None:
+        if value is None:
+            return value
+        return _require_finite("confidence", value)
 
     @model_validator(mode="after")
     def _consistency(self) -> DecodeResultV1:

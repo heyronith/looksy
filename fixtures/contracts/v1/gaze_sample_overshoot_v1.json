@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "timestamp_ms": 2400,
+  "x": -0.06,
+  "y": 1.08,
+  "confidence": 0.47,
+  "uncertainty": {
+    "sigma_x": 0.05,
+    "sigma_y": 0.06
+  }
+}

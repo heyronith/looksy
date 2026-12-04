@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Looksy">
-  <rect width="64" height="64" rx="10" fill="#122033"/>
-  <circle cx="32" cy="28" r="14" fill="none" stroke="#7ec8db" stroke-width="3"/>
-  <circle cx="32" cy="28" r="5" fill="#e8f7fb"/>
-  <path d="M18 48h28" stroke="#7ec8db" stroke-width="3" stroke-linecap="round"/>
+  <rect width="64" height="64" rx="10" fill="#16161c"/>
+  <circle cx="32" cy="28" r="14" fill="none" stroke="#b7a6e3" stroke-width="3"/>
+  <circle cx="32" cy="28" r="5" fill="#ece8f4"/>
+  <path d="M18 48h28" stroke="#b7a6e3" stroke-width="3" stroke-linecap="round"/>
 </svg>

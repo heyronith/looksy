@@ -1,12 +1,25 @@
 from __future__ import annotations
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+import math
+
+from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
+
+
+def _require_finite(name: str, value: float) -> float:
+    if not math.isfinite(value):
+        raise ValueError(f"{name} must be finite")
+    return value
 
 
 class CoordinateSystemV1(BaseModel):
     space: str
     min: float
     max: float
+
+    @field_validator("min", "max")
+    @classmethod
+    def _finite(cls, value: float, info: ValidationInfo) -> float:
+        return _require_finite(str(info.field_name), value)
 
     @model_validator(mode="after")
     def _check(self) -> CoordinateSystemV1:
@@ -22,8 +35,19 @@ class KeyDefV1(BaseModel):
     label: str
     x: float
     y: float
-    width: float = Field(gt=0.0)
-    height: float = Field(gt=0.0)
+    width: float
+    height: float
+
+    @field_validator("x", "y", "width", "height")
+    @classmethod
+    def _finite(cls, value: float, info: ValidationInfo) -> float:
+        return _require_finite(str(info.field_name), value)
+
+    @model_validator(mode="after")
+    def _positive_size(self) -> KeyDefV1:
+        if self.width <= 0.0 or self.height <= 0.0:
+            raise ValueError("width/height must be > 0")
+        return self
 
 
 class KeyboardLayoutV1(BaseModel):

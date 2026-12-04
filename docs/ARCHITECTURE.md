@@ -91,7 +91,9 @@ Versioned schemas live in Rust (`looksy-core`), Python (`looksy_ml.contracts`), 
 - **KeyboardLayoutV1** — layout identity, coordinate system, key geometry
 - **DecodeResultV1** — ranked candidates with scores; supports abstention; never auto-commits on a guess alone
 
-Coordinate convention: keyboard plane normalized to `[0, 1] × [0, 1]` with origin at the **top-left** of the active keyboard bounds, `x` rightward, `y` downward. See fixture README and crate docs for validation and versioning rules.
+Coordinate convention: keyboard plane with origin at the **top-left** of the active keyboard bounds, `x` rightward, `y` downward. Layout keys remain inside the declared `coordinate_system` (typically `[0, 1]`). Gaze samples use the same axes but may leave `[0, 1]` to represent overshoot/drift and must not be silently clamped. See [COORDINATES.md](COORDINATES.md) and `fixtures/contracts/v1/README.md`.
+
+Canonical QWERTY geometry: `fixtures/contracts/v1/qwerty_us_layout_v1.json` (embedded by Rust, imported by TypeScript, validated by Python). The on-screen keyboard renders keys from layout centers/dimensions on a percentage-based plane container so resize preserves geometry.
 
 Contracts intentionally do **not** encode a particular neural architecture.
 

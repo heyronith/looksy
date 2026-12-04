@@ -1,4 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
+import { parseKeyboardLayoutV1 } from "./contracts";
+import { loadCanonicalQwertyLayout } from "./keyboardLayout";
 import type { AppInfo, KeyboardLayout } from "./types";
 
 const isTauri = () =>
@@ -13,21 +15,17 @@ const FALLBACK_INFO: AppInfo = {
   offline_runtime: true,
 };
 
-const FALLBACK_LAYOUT: KeyboardLayout = {
-  schema_version: 1,
-  layout_id: "qwerty_us",
-  layout_version: 1,
-  keys: [],
-};
-
 export async function getAppInfo(): Promise<AppInfo> {
   if (!isTauri()) return FALLBACK_INFO;
   return invoke<AppInfo>("get_app_info");
 }
 
 export async function getDefaultLayout(): Promise<KeyboardLayout> {
-  if (!isTauri()) return FALLBACK_LAYOUT;
-  return invoke<KeyboardLayout>("get_default_layout");
+  if (!isTauri()) {
+    return loadCanonicalQwertyLayout();
+  }
+  const raw = await invoke<unknown>("get_default_layout");
+  return parseKeyboardLayoutV1(raw);
 }
 
 export async function showKeyboardWindow(): Promise<void> {

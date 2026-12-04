@@ -6,6 +6,14 @@ export type AppInfo = {
   offline_runtime: boolean;
 };
 
+/** Must match Rust/Python CoordinateSystemV1. */
+export type CoordinateSystem = {
+  space: string;
+  min: number;
+  max: number;
+};
+
+/** Key center + normalized extents (KeyboardLayoutV1 / KeyDefV1). */
 export type KeyDef = {
   id: string;
   label: string;
@@ -15,10 +23,12 @@ export type KeyDef = {
   height: number;
 };
 
+/** Must match Rust/Python KeyboardLayoutV1, including coordinate_system. */
 export type KeyboardLayout = {
   schema_version: number;
   layout_id: string;
   layout_version: number;
+  coordinate_system: CoordinateSystem;
   keys: KeyDef[];
 };
 

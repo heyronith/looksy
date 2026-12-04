@@ -29,13 +29,40 @@ fn gaze_sample_fixture_roundtrip() {
 }
 
 #[test]
+fn gaze_overshoot_fixture_validates() {
+    let raw = read_fixture("gaze_sample_overshoot_v1.json");
+    let sample: GazeSampleV1 = serde_json::from_str(&raw).expect("deserialize overshoot");
+    sample.validate().expect("overshoot gaze validates");
+    assert!(sample.x < 0.0);
+    assert!(sample.y > 1.0);
+}
+
+#[test]
 fn keyboard_layout_fixture_roundtrip() {
     let raw = read_fixture("keyboard_layout_v1.json");
     let layout: KeyboardLayoutV1 =
         serde_json::from_str(&raw).expect("deserialize KeyboardLayoutV1");
     layout.validate().expect("validate KeyboardLayoutV1");
     assert_eq!(layout.layout_id, "qwerty_us");
+    assert_eq!(layout.coordinate_system.space, "normalized_top_left");
     assert!(!layout.keys.is_empty());
+}
+
+#[test]
+fn canonical_qwerty_fixture_matches_api() {
+    let raw = read_fixture("qwerty_us_layout_v1.json");
+    let from_file: KeyboardLayoutV1 =
+        serde_json::from_str(&raw).expect("deserialize canonical qwerty");
+    from_file.validate().expect("canonical qwerty validates");
+    let from_api = looksy_core::qwerty_us_v1();
+    assert_eq!(from_file, from_api);
+    for key in &from_api.keys {
+        let (left, top, w, h) = looksy_core::key_css_box(key.x, key.y, key.width, key.height);
+        let center_x = left / 100.0 + (w / 100.0) / 2.0;
+        let center_y = top / 100.0 + (h / 100.0) / 2.0;
+        assert!((center_x - key.x).abs() < 1e-9);
+        assert!((center_y - key.y).abs() < 1e-9);
+    }
 }
 
 #[test]

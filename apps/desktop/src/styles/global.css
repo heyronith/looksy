@@ -1,18 +1,21 @@
 :root {
-  color-scheme: light;
-  --bg0: #eef3f7;
-  --bg1: #dfe9f2;
-  --ink: #122033;
-  --ink-muted: #4a5d73;
-  --panel: rgba(255, 255, 255, 0.78);
-  --line: rgba(18, 32, 51, 0.12);
-  --accent: #0f6e8c;
-  --accent-soft: #d5eef5;
-  --warn: #215a8a;
-  --warn-bg: #d9e8f5;
-  --danger: #9b2c2c;
-  --shadow: 0 16px 36px rgba(18, 32, 51, 0.08);
+  color-scheme: dark;
+  --bg0: #16161c;
+  --bg1: #1c1c24;
+  --ink: #ece8f4;
+  --ink-muted: #a39eb3;
+  --panel: rgba(34, 34, 44, 0.88);
+  --line: rgba(196, 180, 230, 0.16);
+  --accent: #b7a6e3;
+  --accent-soft: rgba(183, 166, 227, 0.16);
+  --warn: #d2c4f0;
+  --warn-bg: rgba(183, 166, 227, 0.12);
+  --danger: #e08a8a;
+  --shadow: 0 18px 40px rgba(0, 0, 0, 0.35);
   --radius: 16px;
+  --key-bg: linear-gradient(180deg, #2a2a36, #22222c);
+  --key-border: rgba(196, 180, 230, 0.22);
+  --input-bg: #121218;
   --font-display: "Avenir Next Condensed", "Gill Sans", "Trebuchet MS", sans-serif;
   --font-body: "Avenir Next", "Segoe UI", "Helvetica Neue", sans-serif;
   --font-mono: "SF Mono", ui-monospace, Menlo, Consolas, monospace;
@@ -21,8 +24,8 @@
   font-weight: 450;
   color: var(--ink);
   background:
-    radial-gradient(1000px 520px at 0% -10%, #cfe3f0 0%, transparent 55%),
-    radial-gradient(800px 420px at 100% 0%, #c7ddd6 0%, transparent 50%),
+    radial-gradient(900px 480px at 8% -12%, rgba(183, 166, 227, 0.14) 0%, transparent 55%),
+    radial-gradient(700px 420px at 100% 0%, rgba(120, 110, 150, 0.12) 0%, transparent 50%),
     linear-gradient(165deg, var(--bg0), var(--bg1));
   font-synthesis: none;
   text-rendering: optimizeLegibility;
@@ -104,6 +107,7 @@ select {
   letter-spacing: 0.02em;
   line-height: 1.05;
   text-transform: uppercase;
+  color: var(--ink);
 }
 
 .brand-name--small {
@@ -124,7 +128,7 @@ select {
   border-radius: 8px;
   background: var(--warn-bg);
   color: var(--warn);
-  border: 1px solid rgba(33, 90, 138, 0.25);
+  border: 1px solid rgba(183, 166, 227, 0.28);
   font-size: 0.85rem;
   font-weight: 650;
   letter-spacing: 0.02em;
@@ -205,7 +209,7 @@ select {
   width: 100%;
   border: 1px solid var(--line);
   border-radius: 10px;
-  background: #fbfdff;
+  background: var(--input-bg);
   color: var(--ink);
   padding: 0.75rem 0.85rem;
 }
@@ -223,37 +227,50 @@ select {
 .key-btn:focus-visible,
 .primary-btn:focus-visible,
 .ghost-btn:focus-visible {
-  outline: 3px solid rgba(15, 110, 140, 0.35);
+  outline: 3px solid rgba(183, 166, 227, 0.55);
   outline-offset: 2px;
 }
 
 .visual-keyboard {
-  display: grid;
-  gap: 0.45rem;
+  width: 100%;
 }
 
-.keyboard-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.35rem;
-  justify-content: center;
+.keyboard-plane {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 2.4 / 1;
+  min-height: 11rem;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background:
+    linear-gradient(180deg, rgba(183, 166, 227, 0.05), transparent 40%),
+    #14141a;
+}
+
+.visual-keyboard--compact .keyboard-plane {
+  aspect-ratio: 2.6 / 1;
+  min-height: 8.5rem;
 }
 
 .key-btn {
-  min-width: 2.35rem;
-  min-height: 2.35rem;
-  padding: 0.35rem 0.55rem;
+  position: absolute;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin: 0;
+  padding: 0;
   border-radius: 8px;
-  border: 1px solid rgba(18, 32, 51, 0.14);
-  background: linear-gradient(180deg, #ffffff, #eaf2f7);
+  border: 1px solid var(--key-border);
+  background: var(--key-bg);
   color: var(--ink);
   cursor: pointer;
   font-weight: 600;
+  font-size: clamp(0.7rem, 1.6vw, 0.95rem);
   transition: background 120ms ease, border-color 120ms ease, transform 120ms ease;
 }
 
 .key-btn:hover {
-  border-color: rgba(15, 110, 140, 0.45);
+  border-color: rgba(183, 166, 227, 0.55);
   background: var(--accent-soft);
 }
 
@@ -262,14 +279,9 @@ select {
 }
 
 .key-btn--space {
-  min-width: 10rem;
-  flex: 1 1 10rem;
-}
-
-.visual-keyboard--compact .key-btn {
-  min-width: 2rem;
-  min-height: 2rem;
-  font-size: 0.85rem;
+  font-size: clamp(0.65rem, 1.4vw, 0.85rem);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
 }
 
 .status-list {
@@ -291,20 +303,20 @@ select {
   height: 0.7rem;
   margin-top: 0.35rem;
   border-radius: 50%;
-  background: #8a97a8;
+  background: #7a7588;
   flex: 0 0 auto;
 }
 
 .status-dot--unavailable {
-  background: #8a97a8;
+  background: #7a7588;
 }
 
 .status-dot--idle {
-  background: #3d7ea6;
+  background: #9b8ec4;
 }
 
 .status-dot--ready {
-  background: #1f8a6e;
+  background: #8fbfa5;
 }
 
 .status-dot--error {
@@ -338,7 +350,7 @@ select {
 
 .primary-btn {
   background: var(--accent);
-  color: #f4fcff;
+  color: #1a1624;
   font-weight: 650;
 }
 
@@ -353,7 +365,7 @@ select {
 }
 
 .ghost-btn:hover {
-  background: rgba(255, 255, 255, 0.55);
+  background: var(--accent-soft);
 }
 
 .settings-form {
@@ -409,8 +421,8 @@ select {
   gap: 0.65rem;
   align-content: start;
   background:
-    radial-gradient(700px 280px at 0% 0%, #cfe3f0 0%, transparent 60%),
-    linear-gradient(180deg, #f2f7fb, #e4eef3);
+    radial-gradient(700px 280px at 0% 0%, rgba(183, 166, 227, 0.12) 0%, transparent 60%),
+    linear-gradient(180deg, #14141a, #1a1a22);
   animation: rise 360ms ease-out;
 }
 
@@ -427,7 +439,7 @@ select {
   border-radius: 10px;
   background: var(--warn-bg);
   color: var(--warn);
-  border: 1px solid rgba(33, 90, 138, 0.22);
+  border: 1px solid rgba(183, 166, 227, 0.22);
   font-size: 0.86rem;
 }
 
