@@ -1,14 +1,39 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CameraService } from "./cameraService";
 
-function mockTrack(readyState: MediaStreamTrackState = "live") {
-  return {
+type MockTrack = MediaStreamTrack & {
+  readyState: MediaStreamTrackState;
+  emitEnded: () => void;
+};
+
+function mockTrack(readyState: MediaStreamTrackState = "live"): MockTrack {
+  const listeners = new Map<string, Set<EventListener>>();
+  const track = {
     kind: "video",
     readyState,
-    stop: vi.fn(),
+    stop: vi.fn(() => {
+      track.readyState = "ended";
+      // Browsers also fire `ended` when stop() is called.
+      for (const fn of [...(listeners.get("ended") ?? [])]) {
+        (fn as EventListener)(new Event("ended"));
+      }
+    }),
     getSettings: () => ({ width: 640, height: 360, deviceId: "cam-1" }),
-    addEventListener: vi.fn(),
-  } as unknown as MediaStreamTrack;
+    addEventListener: vi.fn((type: string, fn: EventListener) => {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type)!.add(fn);
+    }),
+    removeEventListener: vi.fn((type: string, fn: EventListener) => {
+      listeners.get(type)?.delete(fn);
+    }),
+    emitEnded: () => {
+      track.readyState = "ended";
+      for (const fn of [...(listeners.get("ended") ?? [])]) {
+        (fn as EventListener)(new Event("ended"));
+      }
+    },
+  };
+  return track as unknown as MockTrack;
 }
 
 function mockStream(tracks: MediaStreamTrack[]) {
@@ -20,6 +45,29 @@ function mockStream(tracks: MediaStreamTrack[]) {
   } as unknown as MediaStream;
 }
 
+function stubMedia(stream: MediaStream) {
+  vi.stubGlobal("navigator", {
+    mediaDevices: {
+      getUserMedia: vi.fn().mockResolvedValue(stream),
+      enumerateDevices: vi.fn().mockResolvedValue([
+        { kind: "videoinput", deviceId: "cam-1", label: "FaceCam" },
+      ]),
+    },
+  });
+}
+
+function mockVideo(): HTMLVideoElement {
+  return {
+    srcObject: null as MediaStream | null,
+    muted: false,
+    playsInline: false,
+    videoWidth: 640,
+    videoHeight: 360,
+    play: vi.fn().mockResolvedValue(undefined),
+    pause: vi.fn(),
+  } as unknown as HTMLVideoElement;
+}
+
 describe("CameraService", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
@@ -29,31 +77,14 @@ describe("CameraService", () => {
   it("requests video only and cleans up on stop", async () => {
     const track = mockTrack();
     const stream = mockStream([track]);
-    const getUserMedia = vi.fn().mockResolvedValue(stream);
-    vi.stubGlobal("navigator", {
-      mediaDevices: {
-        getUserMedia,
-        enumerateDevices: vi.fn().mockResolvedValue([
-          { kind: "videoinput", deviceId: "cam-1", label: "FaceCam" },
-        ]),
-      },
-    });
+    stubMedia(stream);
 
-    const video = {
-      srcObject: null as MediaStream | null,
-      muted: false,
-      playsInline: false,
-      videoWidth: 640,
-      videoHeight: 360,
-      play: vi.fn().mockResolvedValue(undefined),
-      pause: vi.fn(),
-    } as unknown as HTMLVideoElement;
-
+    const video = mockVideo();
     const camera = new CameraService();
     const size = await camera.start(video, { deviceId: "cam-1" });
     expect(size.width).toBe(640);
     expect(size.height).toBe(360);
-    expect(getUserMedia).toHaveBeenCalledWith(
+    expect(navigator.mediaDevices.getUserMedia).toHaveBeenCalledWith(
       expect.objectContaining({ audio: false }),
     );
     expect(video.srcObject).toBe(stream);
@@ -71,11 +102,7 @@ describe("CameraService", () => {
           .mockRejectedValue(Object.assign(new Error("denied"), { name: "NotAllowedError" })),
       },
     });
-    const video = {
-      play: vi.fn(),
-      pause: vi.fn(),
-      srcObject: null,
-    } as unknown as HTMLVideoElement;
+    const video = mockVideo();
     const camera = new CameraService();
     await expect(camera.start(video)).rejects.toMatchObject({ name: "permission_denied" });
   });
@@ -93,16 +120,7 @@ describe("CameraService", () => {
       },
     });
 
-    const video = {
-      srcObject: null as MediaStream | null,
-      muted: false,
-      playsInline: false,
-      videoWidth: 640,
-      videoHeight: 360,
-      play: vi.fn().mockResolvedValue(undefined),
-      pause: vi.fn(),
-    } as unknown as HTMLVideoElement;
-
+    const video = mockVideo();
     const camera = new CameraService();
     const startPromise = camera.start(video);
     await camera.stop();
@@ -125,5 +143,34 @@ describe("CameraService", () => {
     await expect(camera.listDevices()).resolves.toEqual([
       { deviceId: "cam", label: "Cam" },
     ]);
+  });
+
+  it("notifies onTrackEnded when the video track ends without a stop", async () => {
+    const track = mockTrack();
+    const stream = mockStream([track]);
+    stubMedia(stream);
+    const onTrackEnded = vi.fn();
+    const camera = new CameraService();
+    const { epoch } = await camera.start(mockVideo(), { onTrackEnded });
+
+    expect(track.addEventListener).toHaveBeenCalledWith("ended", expect.any(Function));
+    track.emitEnded();
+
+    expect(onTrackEnded).toHaveBeenCalledTimes(1);
+    expect(onTrackEnded).toHaveBeenCalledWith({ epoch });
+  });
+
+  it("does not notify onTrackEnded for intentional stop", async () => {
+    const track = mockTrack();
+    const stream = mockStream([track]);
+    stubMedia(stream);
+    const onTrackEnded = vi.fn();
+    const camera = new CameraService();
+    await camera.start(mockVideo(), { onTrackEnded });
+
+    await camera.stop();
+
+    expect(track.stop).toHaveBeenCalled();
+    expect(onTrackEnded).not.toHaveBeenCalled();
   });
 });

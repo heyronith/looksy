@@ -1,5 +1,11 @@
 import type { CameraDeviceInfo } from "./types";
 
+/** Fired when the active video track ends unexpectedly (not via Stop/Dispose). */
+export type CameraTrackEndedHandler = (info: {
+  /** CameraService generation that owned the ended track. */
+  epoch: number;
+}) => void;
+
 export type CameraStartOptions = {
   deviceId?: string | null;
   /** Prefer 1280x720 when the device supports it. */
@@ -10,6 +16,11 @@ export type CameraStartOptions = {
    * If the token is stale when getUserMedia resolves, the stream is stopped immediately.
    */
   isCurrent?: () => boolean;
+  /**
+   * Invoked when the video track fires `ended` without an intentional stop.
+   * Not called for Stop/Dispose (listener is detached before `track.stop()`).
+   */
+  onTrackEnded?: CameraTrackEndedHandler;
 };
 
 function stopStream(stream: MediaStream | null | undefined): void {
@@ -22,6 +33,9 @@ function stopStream(stream: MediaStream | null | undefined): void {
 export class CameraService {
   private stream: MediaStream | null = null;
   private video: HTMLVideoElement | null = null;
+  private videoTrack: MediaStreamTrack | null = null;
+  private trackEndedHandler: ((event: Event) => void) | null = null;
+  private onTrackEnded: CameraTrackEndedHandler | null = null;
   /** Bumped by start (claim) and stop (cancel). */
   private startEpoch = 0;
 
@@ -148,6 +162,8 @@ export class CameraService {
       });
     }
 
+    this.attachTrackEnded(videoTrack, epoch, options.onTrackEnded ?? null);
+
     const width = video.videoWidth || videoTrack.getSettings().width || 0;
     const height = video.videoHeight || videoTrack.getSettings().height || 0;
     return { width, height, epoch };
@@ -163,7 +179,14 @@ export class CameraService {
     await this.teardownMedia();
   }
 
+  /**
+   * Detach the `ended` listener before stopping tracks so intentional
+   * Stop/Dispose does not look like an unexpected disconnect.
+   */
   private async teardownMedia(): Promise<void> {
+    this.detachTrackEnded();
+    this.onTrackEnded = null;
+
     if (this.video) {
       this.video.pause();
       this.video.srcObject = null;
@@ -173,5 +196,31 @@ export class CameraService {
       stopStream(this.stream);
       this.stream = null;
     }
+  }
+
+  private attachTrackEnded(
+    track: MediaStreamTrack,
+    epoch: number,
+    onTrackEnded: CameraTrackEndedHandler | null,
+  ): void {
+    this.detachTrackEnded();
+    this.onTrackEnded = onTrackEnded;
+    this.videoTrack = track;
+    this.trackEndedHandler = () => {
+      // Ignore events for superseded sessions.
+      if (this.startEpoch !== epoch) return;
+      const handler = this.onTrackEnded;
+      if (!handler) return;
+      handler({ epoch });
+    };
+    track.addEventListener("ended", this.trackEndedHandler);
+  }
+
+  private detachTrackEnded(): void {
+    if (this.videoTrack && this.trackEndedHandler) {
+      this.videoTrack.removeEventListener("ended", this.trackEndedHandler);
+    }
+    this.videoTrack = null;
+    this.trackEndedHandler = null;
   }
 }

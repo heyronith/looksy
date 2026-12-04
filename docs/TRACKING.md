@@ -61,6 +61,8 @@ Refresh: `cd apps/desktop && npm run mediapipe:setup`
 
 `TrackingController` uses a monotonic `runId`. Stop/Dispose increments it so late `landmarker.init()`, `getUserMedia`, or device enumeration cannot resume tracking. Late MediaStreams are stopped immediately.
 
+Unexpected webcam loss is detected via the video track’s `ended` event (not only inside a frame callback). Intentional Stop/Dispose detaches that listener before `track.stop()`, so teardown does not surface a false `device_error`.
+
 ## Manual smoke checklist
 
 1. Launch Looksy Settings; click **Start tracking**; grant camera.

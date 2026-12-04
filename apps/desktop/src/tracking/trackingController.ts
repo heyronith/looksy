@@ -109,6 +109,10 @@ export class TrackingController {
       const { width, height } = await this.camera.start(video, {
         deviceId: this.selectedDeviceId,
         isCurrent: () => this.isCurrent(runId),
+        // Track `ended` must not depend on another delivered frame.
+        onTrackEnded: () => {
+          void this.handleDisconnect(runId);
+        },
       });
       if (!this.isCurrent(runId)) {
         await this.camera.stop();
@@ -242,14 +246,23 @@ export class TrackingController {
     }
   }
 
+  /**
+   * Unexpected camera loss (track `ended` or dead track on a delivered frame).
+   * Guarded by `runId` so Stop/Dispose and superseded sessions are ignored.
+   */
   private async handleDisconnect(runId: number): Promise<void> {
     if (!this.isCurrent(runId)) return;
+    // Invalidate the session before awaiting teardown so late frames/events are ignored.
     this.runId = 0;
     this.frames.stop();
-    await this.camera.stop();
     this.features = null;
+    this.metrics = { ...EMPTY_METRICS };
+    this.inferTimestamps = [];
+    this.lastInferAt = 0;
+    this.video = null;
     this.error = "Camera disconnected";
     this.setState("device_error");
+    await this.camera.stop();
   }
 
   private setState(state: TrackingState): void {
