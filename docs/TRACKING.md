@@ -11,7 +11,10 @@ Webcam (getUserMedia, video-only)
   → Settings diagnostics UI
 ```
 
-\* Head-pose Euler angles are **experimental / heuristic** — not calibrated measurements.
+\* Head-pose Euler angles (Task 03.10) are **experimental proxies** from the facial
+  transformation matrix using corrected YXZ labelling (yaw=turn, pitch=nod,
+  roll=tilt). Not calibrated optical-gaze measurements. The matrix is MediaPipe’s
+  flat **column-major** 4×4 (`@mediapipe/tasks-vision@0.10.21`).
 
 **Not yet:** calibrated keyboard-plane gaze (`GazeSampleV1`), GazeSwipeNet-G, or system typing.
 
@@ -68,7 +71,8 @@ Unexpected webcam loss is detected via the video track’s `ended` event (not on
 1. Launch Looksy Settings; click **Start tracking**; grant camera.
 2. Confirm live video + face/eye/iris landmarks.
 3. Note Camera FPS, Inference FPS, Inference latency (should be plausible, not a flat 60 from rAF).
-4. Move head / blink; landmarks and eye openness should respond.
+4. Move head / blink; landmarks and eye openness should respond. Use **Orientation
+   check**: nod→pitch, turn→yaw, tilt→roll (camera-space signs; preview is mirrored).
 5. **Stop**; confirm OS camera-in-use indicator clears.
 6. **Start** again successfully.
 7. Deny permission (or reset OS privacy) and confirm a clear error state.

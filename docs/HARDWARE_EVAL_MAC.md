@@ -73,11 +73,21 @@ Do **not** pick a new λ from model-compare. Instead:
 
 ## Task 03.9 — Head-pose compensation
 
-1. Start tracking; confirm camera WxH is shown.
+1. Start tracking; confirm camera WxH is shown. Optionally verify **Orientation check**
+   (nod→pitch, turn→yaw, tilt→roll) after Task 03.10.
 2. Click **Start head-pose** and follow neutral, pose-diverse train, then independent test cues.
 3. Record held-out medians / matched pose shifts for pose-trained UV vs UV+yaw/pitch;
    confirm train pose coverage is sufficient before interpreting.
 4. **Export head-pose JSON** (aggregate only). No Task 04 / NN / cloud.
+   Re-run after Task 03.10 — pre-03.10 axis labels were wrong.
+
+## Task 03.10 — Head-pose geometry smoke
+
+1. Start tracking; face the camera near-neutral.
+2. Nod (chin up/down) — pitch should dominate Orientation check.
+3. Turn left/right — yaw should dominate.
+4. Tilt ear to shoulder — roll should dominate.
+5. Confirm no cloud calls; offline assets only.
 
 ## Run B — second Mac evaluation (same conditions)
 

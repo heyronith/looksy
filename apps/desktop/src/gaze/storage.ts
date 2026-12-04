@@ -38,7 +38,7 @@ export function loadCalibrationLocally(
     if (!parsed.model.basisKind) {
       parsed.model.basisKind = "polynomial";
     }
-    // Feature representation changed in Task 03.6 — invalidate older calibrations.
+    // Feature representation / head-pose Euler labelling — invalidate older calibrations.
     if (
       parsed.model.featureSchemaVersion == null ||
       parsed.model.featureSchemaVersion !== FEATURE_SCHEMA_VERSION

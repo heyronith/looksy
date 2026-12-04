@@ -24,8 +24,9 @@ export const MESH = {
 /**
  * Bump when feature semantics or FEATURE_NAMES change incompatibly.
  * Task 03.6: gaze-centric iris u/v (+u right, +v down) + basis standardization.
+ * Task 03.10: corrected head-pose Euler labelling (yaw/pitch/roll) from facial matrix.
  */
-export const FEATURE_SCHEMA_VERSION = 2 as const;
+export const FEATURE_SCHEMA_VERSION = 3 as const;
 
 export type Point2 = { x: number; y: number };
 
