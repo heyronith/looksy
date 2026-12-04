@@ -1,12 +1,16 @@
 import { expandBasis, predictFromBasis } from "./basis";
+import { maskFeatureVector, type FeatureSubset } from "./featureMasks";
+import { applyFeatureNorm, fitFeatureNorm } from "./featureNorm";
 import { ridgeRegression, rmse } from "./linalg";
 import {
   FEATURE_NAMES,
+  FEATURE_SCHEMA_VERSION,
   QUALITY_THRESHOLDS,
   type BasisKind,
   type CalibrationModelV1,
   type CalibrationQuality,
   type CollectedSample,
+  type FeatureNormV1,
   type Point2,
 } from "./types";
 
@@ -14,6 +18,13 @@ export type FitOptions = {
   ridgeLambda?: number;
   basisKind?: BasisKind;
   nowMs?: number;
+  /** Zero out channels outside this subset before expansion. */
+  featureSubset?: FeatureSubset;
+  /**
+   * Explicit rejected-observation count from the session (pre-accept rejects).
+   * When omitted, falls back to invalid rows inside `samples`.
+   */
+  rejectedSampleCount?: number;
 };
 
 function usable(samples: CollectedSample[]): CollectedSample[] {
@@ -27,9 +38,21 @@ export function qualityFromMedianNorm(medianNorm: number | null): CalibrationQua
   return "insufficient";
 }
 
+function prepareBasisRow(
+  vector: number[],
+  basisKind: BasisKind,
+  subset: FeatureSubset,
+): { values: number[]; names: string[] } {
+  const masked = maskFeatureVector(vector, subset);
+  return expandBasis(masked, basisKind);
+}
+
 /**
  * Fit a regularized mapping from gaze features → calibration-plane coordinates.
  * CPU ridge regression — not neural-network training.
+ *
+ * Expanded basis columns are standardized using **training rows only**;
+ * stats are persisted on the model for apply-time.
  */
 export function fitCalibrationModel(
   samples: CollectedSample[],
@@ -37,11 +60,16 @@ export function fitCalibrationModel(
 ): CalibrationModelV1 {
   const ridgeLambda = options.ridgeLambda ?? 0.08;
   const basisKind: BasisKind = options.basisKind ?? "polynomial";
+  const subset: FeatureSubset = options.featureSubset ?? "combined";
   const trainFiltered = usable(
     samples.filter((s) => !s.targetId.startsWith("val-")),
   );
   const rows = trainFiltered;
-  const rejected = samples.length - usable(samples).length;
+  const rejectedFromArrays = samples.length - usable(samples).length;
+  const rejected =
+    options.rejectedSampleCount != null
+      ? options.rejectedSampleCount
+      : rejectedFromArrays;
 
   if (rows.length < 6) {
     throw new Error(
@@ -49,18 +77,25 @@ export function fitCalibrationModel(
     );
   }
 
-  const phi: number[][] = [];
+  const rawPhi: number[][] = [];
   const yx: number[] = [];
   const yy: number[] = [];
   let basisNames: string[] = [];
 
   for (const row of rows) {
-    const expanded = expandBasis(row.features.vector!, basisKind);
+    const expanded = prepareBasisRow(
+      row.features.vector!,
+      basisKind,
+      subset,
+    );
     basisNames = expanded.names;
-    phi.push(expanded.values);
+    rawPhi.push(expanded.values);
     yx.push(row.target.x);
     yy.push(row.target.y);
   }
+
+  const featureNorm = fitFeatureNorm(rawPhi);
+  const phi = rawPhi.map((row) => applyFeatureNorm(row, featureNorm));
 
   const betaX = ridgeRegression(phi, yx, ridgeLambda);
   const betaY = ridgeRegression(phi, yy, ridgeLambda);
@@ -77,12 +112,18 @@ export function fitCalibrationModel(
   return {
     schema_version: 1,
     created_at_ms: options.nowMs ?? Date.now(),
+    featureSchemaVersion: FEATURE_SCHEMA_VERSION,
     ridgeLambda,
     basisKind,
     basisNames,
     betaX,
     betaY,
     featureNames: FEATURE_NAMES,
+    featureNorm: {
+      mean: featureNorm.mean,
+      std: featureNorm.std,
+      eps: featureNorm.eps,
+    },
     trainPointCount: uniqueTargets.size,
     trainSampleCount: rows.length,
     rejectedSampleCount: rejected,
@@ -94,12 +135,21 @@ export function fitCalibrationModel(
 export function applyModel(
   model: CalibrationModelV1,
   vector: number[],
+  subset: FeatureSubset = "combined",
 ): Point2 {
   const kind = model.basisKind ?? "polynomial";
-  const { values } = expandBasis(vector, kind);
+  const { values } = prepareBasisRow(vector, kind, subset);
+  const norm: FeatureNormV1 | undefined = model.featureNorm;
+  const basis = norm
+    ? applyFeatureNorm(values, {
+        mean: norm.mean,
+        std: norm.std,
+        eps: norm.eps,
+      })
+    : values;
   return {
-    x: predictFromBasis(values, model.betaX),
-    y: predictFromBasis(values, model.betaY),
+    x: predictFromBasis(basis, model.betaX),
+    y: predictFromBasis(basis, model.betaY),
   };
 }
 

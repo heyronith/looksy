@@ -1,13 +1,16 @@
+import { compareFeatureSubsets } from "./featureAblation";
 import { formatFitConfig, type CalibrationFitConfig } from "./fitConfig";
 import { buildPerTargetSummaries } from "./perTargetDiagnostics";
 import { runGeometryHypotheses } from "./geometrySanity";
 import { compareCalibrationModels } from "./modelCompare";
+import { targetGroupedCrossValidate } from "./targetGroupedCv";
 import { probeTemporalSmoothing } from "./temporalSmooth";
-import type {
-  CalibrationModelV1,
-  CollectedSample,
-  DiagnosticBundle,
-  PlaneBounds,
+import {
+  FEATURE_SCHEMA_VERSION,
+  type CalibrationModelV1,
+  type CollectedSample,
+  type DiagnosticBundle,
+  type PlaneBounds,
 } from "./types";
 
 export function buildDiagnosticBundle(options: {
@@ -40,6 +43,21 @@ export function buildDiagnosticBundle(options: {
     calibrationPlane: options.calibrationPlane,
     meanKeyWidthPx: options.meanKeyWidthPx,
   });
+  const featureAblation = compareFeatureSubsets({
+    trainSamples: options.trainSamples,
+    validationSamples: options.validationSamples,
+    calibrationPlane: options.calibrationPlane,
+    basisKind: fitConfig.basisKind,
+    ridgeLambda: fitConfig.ridgeLambda,
+    meanKeyWidthPx: options.meanKeyWidthPx,
+  });
+  const targetGroupedCv = targetGroupedCrossValidate({
+    trainSamples: options.trainSamples,
+    calibrationPlane: options.calibrationPlane,
+    basisKind: fitConfig.basisKind,
+    ridgeLambda: fitConfig.ridgeLambda,
+    featureSubset: "combined",
+  });
   const smoothing = probeTemporalSmoothing({
     model: options.model,
     validationSamples: options.validationSamples,
@@ -48,9 +66,12 @@ export function buildDiagnosticBundle(options: {
 
   const identity = geometryHypotheses.find((h) => h.id === "identity");
   const notes = [
-    `Primary fit config: ${formatFitConfig(fitConfig)}.`,
-    "Diagnostics use held-out validation samples only for error claims.",
-    "Model-compare rows on this split are exploratory selection scores — evaluate a chosen candidate on a fresh Run B validation trial.",
+    `Primary fit config: ${formatFitConfig(fitConfig)} · featureSchema v${FEATURE_SCHEMA_VERSION}.`,
+    "Iris u/v are gaze-centric (+u right, +v down) with eyelid aspect scaling when available.",
+    "Basis features are standardized from training rows only; near-zero variance uses eps floor.",
+    "Feature ablation CV uses leave-one-target-out on fit targets; held-out val-* stays separate.",
+    "Diagnostics use held-out validation samples only for final error claims.",
+    "Model-compare / ablation CV scores are exploratory — evaluate a candidate on a fresh Run B trial.",
     "Synthetic fixture improvements are not real-webcam accuracy.",
     "Refreshing CSS bounds after moving the calibration plane does not preserve physical gaze calibration.",
   ];
@@ -66,15 +87,26 @@ export function buildDiagnosticBundle(options: {
       "No simple axis-flip / eye-swap hypothesis beat identity by >5 px on this set.",
     );
   }
+  const bestAblation = [...featureAblation]
+    .filter((r) => r.cvMedianPx != null)
+    .sort((a, b) => (a.cvMedianPx ?? 0) - (b.cvMedianPx ?? 0))[0];
+  if (bestAblation) {
+    notes.push(
+      `Lowest target-grouped CV among subsets: ${bestAblation.label} (cv ${bestAblation.cvMedianPx!.toFixed(1)} px) — held-out remains ${bestAblation.heldOutMedianPx?.toFixed(1) ?? "—"} px.`,
+    );
+  }
 
   return {
     schema_version: 1,
     created_at_ms: options.nowMs ?? Date.now(),
     dataSource: options.dataSource,
+    featureSchemaVersion: FEATURE_SCHEMA_VERSION,
     fitConfig,
     perTarget,
     geometryHypotheses,
     modelCompare,
+    featureAblation,
+    targetGroupedCv,
     smoothing,
     primaryMedianPx: identity?.medianErrorPx ?? null,
     notes,

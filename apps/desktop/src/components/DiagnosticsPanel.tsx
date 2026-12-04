@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { ErrorScatter } from "./ErrorScatter";
+import { formatFeatureAblation } from "../gaze/featureAblation";
 import { formatFitConfig } from "../gaze/fitConfig";
 import { formatModelCompare } from "../gaze/modelCompare";
 import { formatPerTargetSummaries } from "../gaze/perTargetDiagnostics";
@@ -108,6 +109,22 @@ export function DiagnosticsPanel({ diagnostics, accuracy }: Props) {
       <pre className="accuracy-report" aria-label="Model comparison table">
         {formatModelCompare(diagnostics.modelCompare)}
       </pre>
+
+      <h4 className="diag-heading">Feature ablation (iris / head / combined)</h4>
+      <p className="fine-print">
+        CV = leave-one-target-out on fit targets only. Held-out column is the
+        separate final validation set (not used for selection).
+      </p>
+      <pre className="accuracy-report" aria-label="Feature ablation table">
+        {formatFeatureAblation(diagnostics.featureAblation)}
+      </pre>
+      {diagnostics.targetGroupedCv ? (
+        <p className="fine-print">
+          Combined target-grouped CV: folds {diagnostics.targetGroupedCv.foldCount} ·
+          med {diagnostics.targetGroupedCv.medianPx?.toFixed(1) ?? "—"} px · p90{" "}
+          {diagnostics.targetGroupedCv.p90Px?.toFixed(1) ?? "—"} px
+        </p>
+      ) : null}
 
       {diagnostics.smoothing ? (
         <>

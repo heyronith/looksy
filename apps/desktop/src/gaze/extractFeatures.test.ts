@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { extractGazeFeatures, isUsableForCalibration } from "./extractFeatures";
+import {
+  extractGazeFeatures,
+  irisInEyeGazeCentric,
+  isUsableForCalibration,
+} from "./extractFeatures";
 import { FEATURE_NAMES, MESH, type FaceFeaturesV1 } from "./types";
 
 function blankFeatures(over: Partial<FaceFeaturesV1> = {}): FaceFeaturesV1 {
@@ -10,8 +14,12 @@ function blankFeatures(over: Partial<FaceFeaturesV1> = {}): FaceFeaturesV1 {
   // Place eye corners + iris centers in sensible positions.
   face[MESH.LEFT_EYE_OUTER] = { x: 0.3, y: 0.4 };
   face[MESH.LEFT_EYE_INNER] = { x: 0.4, y: 0.4 };
+  face[MESH.LEFT_EYE_UPPER] = { x: 0.35, y: 0.38 };
+  face[MESH.LEFT_EYE_LOWER] = { x: 0.35, y: 0.42 };
   face[MESH.RIGHT_EYE_INNER] = { x: 0.6, y: 0.4 };
   face[MESH.RIGHT_EYE_OUTER] = { x: 0.7, y: 0.4 };
+  face[MESH.RIGHT_EYE_UPPER] = { x: 0.65, y: 0.38 };
+  face[MESH.RIGHT_EYE_LOWER] = { x: 0.65, y: 0.42 };
   face[MESH.LEFT_IRIS_CENTER] = { x: 0.35, y: 0.4 };
   face[MESH.RIGHT_IRIS_CENTER] = { x: 0.65, y: 0.4 };
 
@@ -62,11 +70,52 @@ describe("extractGazeFeatures", () => {
       x: number;
       y: number;
     };
-    // Truncate so mesh indices are gone and clear iris arrays.
     f.face_landmarks = f.face_landmarks.slice(0, 100);
     f.left_iris = [];
     f.right_iris = [];
     const sample = extractGazeFeatures(f);
     expect(sample.validity).toBe("missing_iris");
+  });
+
+  it("gives conjugate horizontal iris features the same sign (+u = look right)", () => {
+    const centered = extractGazeFeatures(blankFeatures())!;
+    const lookRight = blankFeatures();
+    // Both irises shift right in image (conjugate look-right).
+    lookRight.face_landmarks[MESH.LEFT_IRIS_CENTER] = { x: 0.38, y: 0.4 };
+    lookRight.face_landmarks[MESH.RIGHT_IRIS_CENTER] = { x: 0.68, y: 0.4 };
+    lookRight.left_iris = [lookRight.face_landmarks[MESH.LEFT_IRIS_CENTER]!];
+    lookRight.right_iris = [lookRight.face_landmarks[MESH.RIGHT_IRIS_CENTER]!];
+    const rightSample = extractGazeFeatures(lookRight);
+    expect(rightSample.vector).not.toBeNull();
+    const dLu = rightSample.vector![0]! - centered.vector![0]!;
+    const dRu = rightSample.vector![2]! - centered.vector![2]!;
+    const dMean = rightSample.vector![4]! - centered.vector![4]!;
+    expect(dLu).toBeGreaterThan(0);
+    expect(dRu).toBeGreaterThan(0);
+    expect(dMean).toBeGreaterThan(0);
+  });
+
+  it("gives conjugate vertical iris features the same sign (+v = look down)", () => {
+    const centered = extractGazeFeatures(blankFeatures())!;
+    const lookDown = blankFeatures();
+    lookDown.face_landmarks[MESH.LEFT_IRIS_CENTER] = { x: 0.35, y: 0.41 };
+    lookDown.face_landmarks[MESH.RIGHT_IRIS_CENTER] = { x: 0.65, y: 0.41 };
+    lookDown.left_iris = [lookDown.face_landmarks[MESH.LEFT_IRIS_CENTER]!];
+    lookDown.right_iris = [lookDown.face_landmarks[MESH.RIGHT_IRIS_CENTER]!];
+    const downSample = extractGazeFeatures(lookDown);
+    expect(downSample.vector).not.toBeNull();
+    const dLv = downSample.vector![1]! - centered.vector![1]!;
+    const dRv = downSample.vector![3]! - centered.vector![3]!;
+    expect(dLv).toBeGreaterThan(0);
+    expect(dRv).toBeGreaterThan(0);
+  });
+
+  it("scales vertical iris by eyelid opening (aspect-aware)", () => {
+    const corners = { outer: { x: 0.3, y: 0.4 }, inner: { x: 0.4, y: 0.4 } };
+    const iris = { x: 0.35, y: 0.41 };
+    const withLid = irisInEyeGazeCentric(iris, corners, 0.02)!;
+    const withoutLid = irisInEyeGazeCentric(iris, corners, null)!;
+    // Smaller vertical span → larger |v| for the same pixel offset.
+    expect(Math.abs(withLid.v)).toBeGreaterThan(Math.abs(withoutLid.v));
   });
 });

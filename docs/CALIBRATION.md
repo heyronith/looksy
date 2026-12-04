@@ -63,6 +63,19 @@ Bounds refresh on resize **and** scroll.
   (`mean(key.width) * keyboardPlane.width`). If that measurement is missing →
   **unavailable** (never invent a nominal normalized key width).
 
+## Task 03.6 — Gaze feature correction
+
+- **Gaze-centric iris u/v:** both eyes use image axes (+u right, +v down) so
+  conjugate movements agree in sign. Vertical scale uses eyelid opening when
+  landmarks exist (aspect-aware); otherwise falls back to horizontal eye span.
+- **Basis standardization:** expanded ridge features are z-scored from **train
+  rows only**; stats persist on the model; near-zero variance uses an eps floor.
+- **Feature ablation:** iris-only / head-pose-only / combined compared with
+  leave-one-target-out CV on fit targets; final `val-*` held-out stays separate.
+- **Feature schema v2:** incompatible saved calibrations are invalidated on load.
+- **Rejection accounting:** session-tracked rejects (not only invalid stored rows)
+  appear in accuracy reports and `rejectedSampleCount`.
+
 ## Task 03.5 — Accuracy diagnostics
 
 Before starting, choose **basis** and **ridge λ** in the Settings panel (default

@@ -1,8 +1,13 @@
-# Mac hardware evaluation checklist (Task 03 / 03.5)
+# Mac hardware evaluation checklist (Task 03 / 03.5 / 03.6)
 
 Repeatable manual protocol. CI uses synthetic fixtures only — this checklist is
 required before claiming real-webcam feasibility. **Do not invent numbers.**
 Keep **synthetic** and **real-webcam** results in separate rows / reports.
+
+Prior real-Mac gate (pre–feature-correction, for comparison only):
+- Run A median **138.0 px** / p90 **181.8 px**
+- Run B median **163.9 px** / p90 **226.1 px**
+- Feasibility gate **failed**. Re-run after Task 03.6 under the same seating/lighting.
 
 ## Setup (lock seating and lighting)
 
@@ -32,7 +37,10 @@ Keep **synthetic** and **real-webcam** results in separate rows / reports.
    - Per-target bias / dispersion highlights
    - Best geometry hypothesis (if any Δ < −5 px)
    - Model-compare table (affine + λ sweep medians)
-   - Smoothing probe: raw vs smoothed median + added latency
+   - Feature ablation (iris / head / combined) CV vs held-out
+   - Target-grouped CV median for combined
+   - Smoothing probe: raw vs smoothed median + theoretical lag
+   - Confirm **rejected** count is non-zero if any frames were rejected during collection
 7. Optional: **Export diagnostics JSON** (numerical only). Do not attach video.
 8. Optional: enable **Extra fit points**, recalibrate, note differences.
 9. **Save locally** only if desired; confirm **Clear saved** works.

@@ -1,6 +1,6 @@
 # Roadmap
 
-High-level phases. Task 03.5 (accuracy diagnostics) is the current feature branch.
+High-level phases. Task 03.6 (gaze feature correction) is the current feature branch.
 
 ## Task 01 — Foundation (merged)
 
@@ -21,13 +21,20 @@ High-level phases. Task 03.5 (accuracy diagnostics) is the current feature branc
 - Ridge / polynomial mapping → calibration plane → keyboard-plane `GazeSampleV1`
 - Live diagnostic preview; local opt-in save; Mac hardware checklist
 
-## Task 03.5 — Real-world accuracy diagnostics (this work)
+## Task 03.5 — Real-world accuracy diagnostics (merged)
 
 - Per-target H/V bias / dispersion; intended-vs-predicted scatter (no video)
 - Geometry / feature-sign hypothesis probes
 - Affine vs polynomial + λ sweep on the same held-out protocol
 - Optional temporal smoothing probe + latency documentation
 - Opt-in statistics-only diagnostic export; second Mac eval protocol
+
+## Task 03.6 — Gaze feature correction (this work)
+
+- Gaze-centric binocular iris u/v (+ eyelid aspect scaling)
+- Train-only basis standardization with persisted norms
+- Iris / head / combined ablation + target-grouped CV (val held out)
+- Feature schema v2 invalidates incompatible saves; fix rejection accounting
 - **Do not** start Task 04 / neural training until real-webcam calibration improves
 
 ## Task 04+ (not started)

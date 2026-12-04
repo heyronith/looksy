@@ -4,7 +4,7 @@ import {
   loadCalibrationLocally,
   saveCalibrationLocally,
 } from "./storage";
-import type { CalibrationModelV1 } from "./types";
+import { FEATURE_SCHEMA_VERSION, type CalibrationModelV1 } from "./types";
 
 function memoryStorage(): Storage {
   const map = new Map<string, string>();
@@ -31,12 +31,14 @@ describe("calibration storage", () => {
     const model: CalibrationModelV1 = {
       schema_version: 1,
       created_at_ms: 1,
+      featureSchemaVersion: FEATURE_SCHEMA_VERSION,
       ridgeLambda: 0.1,
       basisKind: "polynomial",
       basisNames: ["bias"],
       betaX: [0.5],
       betaY: [0.5],
       featureNames: [],
+      featureNorm: { mean: [1], std: [1e-6], eps: 1e-6 },
       trainPointCount: 9,
       trainSampleCount: 72,
       rejectedSampleCount: 3,
@@ -46,6 +48,29 @@ describe("calibration storage", () => {
     saveCalibrationLocally(model, "test", storage);
     expect(loadCalibrationLocally(storage)?.model.quality).toBe("marginal");
     clearCalibrationLocally(storage);
+    expect(loadCalibrationLocally(storage)).toBeNull();
+  });
+
+  it("invalidates saves with outdated feature schema", () => {
+    const storage = memoryStorage();
+    const stale: CalibrationModelV1 = {
+      schema_version: 1,
+      created_at_ms: 1,
+      featureSchemaVersion: 1,
+      ridgeLambda: 0.1,
+      basisKind: "polynomial",
+      basisNames: ["bias"],
+      betaX: [0.5],
+      betaY: [0.5],
+      featureNames: [],
+      featureNorm: { mean: [1], std: [1e-6], eps: 1e-6 },
+      trainPointCount: 9,
+      trainSampleCount: 72,
+      rejectedSampleCount: 0,
+      trainRmse: 0.05,
+      quality: "marginal",
+    };
+    saveCalibrationLocally(stale, "old", storage);
     expect(loadCalibrationLocally(storage)).toBeNull();
   });
 });

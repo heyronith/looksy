@@ -27,16 +27,23 @@ function features(): FaceFeaturesV1 {
 }
 
 function model(): CalibrationModelV1 {
-  // Constant (0.5, 0.5) predictor: bias only.
+  // Constant (0.5, 0.5) predictor: bias only (affine expand still runs; betas pad with 0).
+  const dim = 15; // bias + 14 features
   return {
     schema_version: 1,
     created_at_ms: 1,
+    featureSchemaVersion: 2,
     ridgeLambda: 0.1,
     basisKind: "affine",
     basisNames: ["bias"],
-    betaX: [0.5],
-    betaY: [0.5],
+    betaX: [0.5, ...Array(dim - 1).fill(0)],
+    betaY: [0.5, ...Array(dim - 1).fill(0)],
     featureNames: [],
+    featureNorm: {
+      mean: Array(dim).fill(0),
+      std: Array(dim).fill(1),
+      eps: 1e-6,
+    },
     trainPointCount: 9,
     trainSampleCount: 72,
     rejectedSampleCount: 0,

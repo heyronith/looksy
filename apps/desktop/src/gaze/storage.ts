@@ -1,4 +1,8 @@
-import type { CalibrationModelV1, StoredCalibration } from "./types";
+import {
+  FEATURE_SCHEMA_VERSION,
+  type CalibrationModelV1,
+  type StoredCalibration,
+} from "./types";
 
 const STORAGE_KEY = "looksy.calibration.v1";
 
@@ -15,6 +19,10 @@ export function saveCalibrationLocally(
   storage.setItem(STORAGE_KEY, JSON.stringify(payload));
 }
 
+/**
+ * Load a local calibration if compatible with the current feature schema.
+ * Incompatible / missing featureSchemaVersion → null (caller must recalibrate).
+ */
 export function loadCalibrationLocally(
   storage: Storage = localStorage,
 ): StoredCalibration | null {
@@ -29,6 +37,22 @@ export function loadCalibrationLocally(
     // Older saves may omit basisKind — treat as polynomial.
     if (!parsed.model.basisKind) {
       parsed.model.basisKind = "polynomial";
+    }
+    // Feature representation changed in Task 03.6 — invalidate older calibrations.
+    if (
+      parsed.model.featureSchemaVersion == null ||
+      parsed.model.featureSchemaVersion !== FEATURE_SCHEMA_VERSION
+    ) {
+      storage.removeItem(STORAGE_KEY);
+      return null;
+    }
+    if (
+      !parsed.model.featureNorm ||
+      !Array.isArray(parsed.model.featureNorm.mean) ||
+      !Array.isArray(parsed.model.featureNorm.std)
+    ) {
+      storage.removeItem(STORAGE_KEY);
+      return null;
     }
     return parsed;
   } catch {

@@ -43,6 +43,11 @@ function irisCenter(
   return centroid(arr);
 }
 
+/**
+ * Anatomical outer/inner corners. Landmark correspondence:
+ * - Left: 33 outer (temporal), 133 inner (nasal)
+ * - Right: 263 outer (temporal), 362 inner (nasal)
+ */
 function eyeCorners(
   features: FaceFeaturesV1,
   side: "left" | "right",
@@ -69,32 +74,63 @@ function eyeCorners(
     : { outer: maxX, inner: minX };
 }
 
-/**
- * Normalize iris position inside the eye segment (outer→inner).
- * This is a geometric ratio in the image plane — not a measured optical gaze angle.
- */
-function irisInEye(
-  iris: Point2,
-  corners: { outer: Point2; inner: Point2 },
-): { u: number; v: number } | null {
-  const dx = corners.inner.x - corners.outer.x;
-  const dy = corners.inner.y - corners.outer.y;
-  const span = Math.hypot(dx, dy);
-  if (span < MIN_EYE_SPAN) return null;
-  const ux = dx / span;
-  const uy = dy / span;
-  const vx = -uy;
-  const vy = ux;
-  const rx = iris.x - corners.outer.x;
-  const ry = iris.y - corners.outer.y;
-  const u = (rx * ux + ry * uy) / span;
-  const v = (rx * vx + ry * vy) / span;
-  if (![u, v].every(Number.isFinite)) return null;
-  return { u, v };
+/** Vertical eyelid opening in image coords (down positive). */
+function eyeVerticalSpan(
+  features: FaceFeaturesV1,
+  side: "left" | "right",
+): number | null {
+  const upperIdx =
+    side === "left" ? MESH.LEFT_EYE_UPPER : MESH.RIGHT_EYE_UPPER;
+  const lowerIdx =
+    side === "left" ? MESH.LEFT_EYE_LOWER : MESH.RIGHT_EYE_LOWER;
+  const upper = meshPoint(features.face_landmarks, upperIdx);
+  const lower = meshPoint(features.face_landmarks, lowerIdx);
+  if (upper && lower) {
+    const span = Math.abs(lower.y - upper.y);
+    return span >= MIN_EYE_SPAN ? span : null;
+  }
+  const eye = side === "left" ? features.left_eye : features.right_eye;
+  if (eye.length < 2) return null;
+  let minY = eye[0]!.y;
+  let maxY = eye[0]!.y;
+  for (const p of eye) {
+    minY = Math.min(minY, p.y);
+    maxY = Math.max(maxY, p.y);
+  }
+  const span = maxY - minY;
+  return span >= MIN_EYE_SPAN ? span : null;
 }
 
-function clamp01(v: number): number {
-  return Math.min(1, Math.max(0, v));
+/**
+ * Gaze-centric iris ratios in the image plane.
+ *
+ * +u = iris right of eye midpoint (conjugate look-right)
+ * +v = iris below eye midpoint (conjugate look-down)
+ *
+ * Both eyes share image axes so conjugate movements agree in sign.
+ * Horizontal scale = outer↔inner span; vertical scale = eyelid opening
+ * when available (aspect-aware), else falls back to horizontal span.
+ */
+export function irisInEyeGazeCentric(
+  iris: Point2,
+  corners: { outer: Point2; inner: Point2 },
+  verticalSpan: number | null,
+): { u: number; v: number } | null {
+  const midX = (corners.outer.x + corners.inner.x) / 2;
+  const midY = (corners.outer.y + corners.inner.y) / 2;
+  const horizSpan = Math.hypot(
+    corners.inner.x - corners.outer.x,
+    corners.inner.y - corners.outer.y,
+  );
+  if (horizSpan < MIN_EYE_SPAN) return null;
+  const vScale =
+    verticalSpan != null && verticalSpan >= MIN_EYE_SPAN
+      ? verticalSpan
+      : horizSpan;
+  const u = (iris.x - midX) / horizSpan;
+  const v = (iris.y - midY) / vScale;
+  if (![u, v].every(Number.isFinite)) return null;
+  return { u, v };
 }
 
 /**
@@ -122,6 +158,8 @@ export function extractGazeFeatures(
   const rightIris = irisCenter(features, "right");
   const leftCorners = eyeCorners(features, "left");
   const rightCorners = eyeCorners(features, "right");
+  const leftVSpan = eyeVerticalSpan(features, "left");
+  const rightVSpan = eyeVerticalSpan(features, "right");
 
   const openL = features.left_eye_openness;
   const openR = features.right_eye_openness;
@@ -168,10 +206,10 @@ export function extractGazeFeatures(
   let leftUV: { u: number; v: number } | null = null;
   let rightUV: { u: number; v: number } | null = null;
   if (leftIris && leftCorners) {
-    leftUV = irisInEye(leftIris, leftCorners);
+    leftUV = irisInEyeGazeCentric(leftIris, leftCorners, leftVSpan);
   }
   if (rightIris && rightCorners) {
-    rightUV = irisInEye(rightIris, rightCorners);
+    rightUV = irisInEyeGazeCentric(rightIris, rightCorners, rightVSpan);
   }
 
   if (!leftUV && !rightUV) {
@@ -191,7 +229,9 @@ export function extractGazeFeatures(
   const ru = rightUV?.u ?? leftUV!.u;
   const rv = rightUV?.v ?? leftUV!.v;
   if (!leftUV || !rightUV) {
-    notes.push("One iris/eye ratio missing — mirrored from the available eye (inferred).");
+    notes.push(
+      "One iris/eye ratio missing — mirrored from the available eye (inferred).",
+    );
   }
 
   let iod = 0;
@@ -217,9 +257,11 @@ export function extractGazeFeatures(
   notes.push("Face center is the mean of MediaPipe face mesh points (observed).");
 
   const pose = features.head_pose;
-  const yawNorm = pose ? clamp01((pose.yaw + 45) / 90) : 0.5;
-  const pitchNorm = pose ? clamp01((pose.pitch + 45) / 90) : 0.5;
-  const rollNorm = pose ? clamp01((pose.roll + 45) / 90) : 0.5;
+  const yawNorm = pose ? Math.min(1, Math.max(0, (pose.yaw + 45) / 90)) : 0.5;
+  const pitchNorm = pose
+    ? Math.min(1, Math.max(0, (pose.pitch + 45) / 90))
+    : 0.5;
+  const rollNorm = pose ? Math.min(1, Math.max(0, (pose.roll + 45) / 90)) : 0.5;
   if (pose) {
     notes.push(
       "Head pose yaw/pitch/roll are heuristic Euler angles from the facial matrix (inferred, experimental).",
@@ -253,7 +295,7 @@ export function extractGazeFeatures(
   }
 
   notes.push(
-    "Iris u/v are ratios along the eye corner segment (geometric inference, not optical axis).",
+    "Iris u/v are gaze-centric image ratios (+u right, +v down) scaled by eye span / eyelid opening — geometric inference, not optical axis.",
   );
 
   const validity: GazeFeatureValidity = "valid";
