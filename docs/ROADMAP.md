@@ -1,6 +1,6 @@
 # Roadmap
 
-High-level phases. Task 03.10 (head-pose geometry correction) is the current feature branch.
+High-level phases. Task 03.11 (fullscreen gaze feasibility) is the current feature branch.
 
 ## Task 01 — Foundation (merged)
 
@@ -66,7 +66,7 @@ High-level phases. Task 03.10 (head-pose geometry correction) is the current fea
 - Preserve Task 03.7 protocol diagnostics; aggregate-only export
 - **Pre-03.10 caveat:** Euler yaw/pitch/roll channels were cyclically mislabeled — treat 03.9 head-pose aggregates as provisional until re-run after 03.10
 
-## Task 03.10 — Head-pose geometry correction (this work)
+## Task 03.10 — Head-pose geometry correction (merged)
 
 - Correct MediaPipe facial-matrix Euler labelling (YXZ: yaw=turn, pitch=nod, roll=tilt)
 - Verify column-major matrix storage against `@mediapipe/tasks-vision@0.10.21`
@@ -74,7 +74,19 @@ High-level phases. Task 03.10 (head-pose geometry correction) is the current fea
 - Live orientation diagnostic (nod / turn / tilt) in Settings tracking
 - Feature schema v3 invalidates incompatible saved calibrations
 - Document impact on prior 03.8/03.9 head-pose-dependent results
-- **Do not** start Task 04 / neural training / paid GPU
+
+## Task 03.11 — Full-screen gaze feasibility (this work)
+
+- Borderless fullscreen calibration plane covering the keyboard operating area
+- Freeze window position/size, DPR, camera resolution; invalidate on change
+- 10s iris jitter/drift fixations at three screen positions
+- Operator-entered physical display mm + viewing distance → angular error
+- UV-only vs corrected UV+yaw/pitch on identical pose-diverse train
+- Achieved-pose verification before accepting controlled-pose samples
+- Spatial val + temporal repeatability; px / deg / key-width + per-fixation stats
+- Hardened degenerate facial-matrix rejection; `poseConventionVersion` in exports
+- Aggregate-only export; offline; held-out isolation
+- **Do not** start Task 04 / neural training / paid GPU / polynomial λ sweeps
 
 ## Task 04+ (not started)
 

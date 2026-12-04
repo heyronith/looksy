@@ -89,6 +89,16 @@ Do **not** pick a new λ from model-compare. Instead:
 4. Tilt ear to shoulder — roll should dominate.
 5. Confirm no cloud calls; offline assets only.
 
+## Task 03.11 — Fullscreen gaze feasibility
+
+1. Measure display W/H (mm), viewing distance, optional key width; check **Confirm**.
+2. Start tracking; **Start fullscreen feasibility** (native fullscreen only).
+3. Wait for prepare→freeze; use in-overlay Cancel/Retry; hold ≥10s jitter (5 sites).
+4. **Signed smoke:** confirm chin up/down and yaw left/right match Orientation
+   check signs (chin up → −pitch, chin down → +pitch; yaw left → −yaw). Remap if
+   mirrored before the full trial.
+5. Export aggregate JSON. Confirm restore after invalidate/cancel. No Task 04 / NN.
+
 ## Run B — second Mac evaluation (same conditions)
 
 Purpose: compare baseline vs a **candidate** basis/λ chosen from Run A’s

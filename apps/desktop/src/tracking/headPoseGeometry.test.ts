@@ -82,7 +82,7 @@ describe("headPoseGeometry (Task 03.10)", () => {
     expectPoseClose(pose, { yaw, pitch, roll }, 1e-4);
   });
 
-  it("rejects malformed matrices", () => {
+  it("rejects malformed and degenerate matrices", () => {
     expect(matrixToHeadPose(undefined)).toBeNull();
     expect(matrixToHeadPose(null)).toBeNull();
     expect(matrixToHeadPose({ data: [] })).toBeNull();
@@ -121,6 +121,71 @@ describe("headPoseGeometry (Task 03.10)", () => {
       }),
     ).toBeNull();
     expect(readRotation3x3({ rows: 2, columns: 2, data: [1, 0, 0, 1] })).toBeNull();
+    // Enforce 4×4 length-16 payload.
+    expect(
+      readRotation3x3({
+        rows: 3,
+        columns: 3,
+        data: [1, 0, 0, 0, 1, 0, 0, 0, 1],
+      }),
+    ).toBeNull();
+    // Near-zero / collapsed rotation (det ≈ 0).
+    expect(
+      matrixToHeadPose(
+        facialMatrixFromRotation3x3([
+          [0.01, 0, 0],
+          [0, 0.01, 0],
+          [0, 0, 0.01],
+        ]),
+      ),
+    ).toBeNull();
+    // Strongly non-orthogonal columns.
+    expect(
+      matrixToHeadPose(
+        facialMatrixFromRotation3x3([
+          [1, 0.9, 0],
+          [0, 1, 0],
+          [0, 0, 1],
+        ]),
+      ),
+    ).toBeNull();
+    // Reflection (det < 0) rejected even if column norms look fine.
+    expect(
+      matrixToHeadPose(
+        facialMatrixFromRotation3x3([
+          [1, 0, 0],
+          [0, 1, 0],
+          [0, 0, -1],
+        ]),
+      ),
+    ).toBeNull();
+    // Unequal axis scaling rejected.
+    expect(
+      matrixToHeadPose(
+        facialMatrixFromRotation3x3([
+          [2, 0, 0],
+          [0, 1, 0],
+          [0, 0, 1],
+        ]),
+      ),
+    ).toBeNull();
+  });
+
+  it("accepts positive uniform scale before orthogonality tests", () => {
+    const scaled = facialMatrixFromRotation3x3([
+      [2, 0, 0],
+      [0, 2, 0],
+      [0, 0, 2],
+    ]);
+    expectPoseClose(matrixToHeadPose(scaled), { yaw: 0, pitch: 0, roll: 0 });
+    const scaledYaw = facialMatrixFromRotation3x3(
+      rotationY(15).map((row) => row.map((v) => v * 1.7)),
+    );
+    expectPoseClose(
+      matrixToHeadPose(scaledYaw),
+      { yaw: 15, pitch: 0, roll: 0 },
+      1e-3,
+    );
   });
 
   it("does not cyclically mislabel axes like the pre-03.10 formula", () => {

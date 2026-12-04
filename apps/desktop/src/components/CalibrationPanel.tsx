@@ -4,6 +4,7 @@ import { GazePreview } from "./GazePreview";
 import { SignalAuditPanel } from "./SignalAuditPanel";
 import { StableGazePanel } from "./StableGazePanel";
 import { HeadPosePanel } from "./HeadPosePanel";
+import { FullScreenFeasibilityPanel } from "./FullScreenFeasibilityPanel";
 import {
   CalibrationSession,
   type SessionSnapshot,
@@ -20,6 +21,17 @@ import {
   HeadPoseSession,
   type HeadPoseSessionSnapshot,
 } from "../gaze/headPoseSession";
+import {
+  FullScreenFeasibilitySession,
+  type FullscreenSessionSnapshot,
+} from "../gaze/fullScreenFeasibilitySession";
+import type { PhysicalDisplayConfig } from "../gaze/fullScreenFeasibilityTypes";
+import {
+  enterFeasibilityFullscreen,
+  readWindowGeometry,
+  restoreWindowGeometry,
+} from "../lib/windowGeometry";
+import { FullscreenTransitionController } from "../lib/fullscreenLifecycle";
 import { measureTargetAgainstFrozenPlane } from "../gaze/signalAudit";
 import { estimateGaze } from "../gaze/gazeEstimator";
 import {
@@ -139,7 +151,37 @@ const emptyHeadPose: HeadPoseSessionSnapshot = {
   requiresRestart: false,
 };
 
-type RunMode = "calibration" | "audit" | "stable" | "headpose";
+const emptyFullscreen: FullscreenSessionSnapshot = {
+  phase: "idle",
+  mode: "fullscreen_feasibility",
+  targets: [],
+  index: 0,
+  current: null,
+  collected: 0,
+  needed: 8,
+  rejectedForPoint: 0,
+  settleRemainingMs: 0,
+  awaitingDisplay: false,
+  message: null,
+  bundle: null,
+  progress: 0,
+  frozenPlane: null,
+  frozenCameraFrame: null,
+  frozenWindow: null,
+  experimentSeed: 0,
+  rawObservationCount: 0,
+  requiresRestart: false,
+  poseVerifyRejectCount: 0,
+  poseVerifyAcceptedCount: 0,
+  poseFeedback: null,
+};
+
+type RunMode =
+  | "calibration"
+  | "audit"
+  | "stable"
+  | "headpose"
+  | "fullscreen";
 
 function isCollectingPhase(phase: string): boolean {
   return (
@@ -149,6 +191,10 @@ function isCollectingPhase(phase: string): boolean {
     phase === "analyzing" ||
     phase === "fitting"
   );
+}
+
+function isFullscreenPresenting(phase: string): boolean {
+  return phase === "preparing" || isCollectingPhase(phase);
 }
 
 function observeBounds(
@@ -207,6 +253,16 @@ export function CalibrationPanel({
       minSampleSpacingMs: 80,
     }),
   );
+  const fullscreenRef = useRef(
+    new FullScreenFeasibilitySession({
+      samplesPerPoint: 8,
+      settleMs: 600,
+      minSampleSpacingMs: 80,
+    }),
+  );
+  const fullscreenTransitionRef = useRef<FullscreenTransitionController | null>(
+    null,
+  );
   const [session, setSession] = useState<SessionSnapshot>(emptySession);
   const [auditSession, setAuditSession] =
     useState<AuditSessionSnapshot>(emptyAudit);
@@ -214,7 +270,20 @@ export function CalibrationPanel({
     useState<StableGazeSessionSnapshot>(emptyStable);
   const [headPoseSession, setHeadPoseSession] =
     useState<HeadPoseSessionSnapshot>(emptyHeadPose);
+  const [fullscreenSession, setFullscreenSession] =
+    useState<FullscreenSessionSnapshot>(emptyFullscreen);
+  const [fullscreenTransitionBusy, setFullscreenTransitionBusy] =
+    useState(false);
   const [runMode, setRunMode] = useState<RunMode>("calibration");
+  const [physicalDisplay, setPhysicalDisplay] = useState<PhysicalDisplayConfig>(
+    {
+      widthMm: 345,
+      heightMm: 215,
+      viewingDistanceMm: 550,
+      confirmed: false,
+      keyWidthMm: null,
+    },
+  );
   const [model, setModel] = useState<CalibrationModelV1 | null>(
     () => loadCalibrationLocally()?.model ?? null,
   );
@@ -248,6 +317,51 @@ export function CalibrationPanel({
   }, [model]);
 
   useEffect(() => {
+    fullscreenTransitionRef.current = new FullscreenTransitionController({
+      enterFullscreen: enterFeasibilityFullscreen,
+      restore: restoreWindowGeometry,
+      readGeometry: readWindowGeometry,
+      readPlane: () =>
+        planeRef.current
+          ? boundsFromDomRect(planeRef.current.getBoundingClientRect())
+          : null,
+      getDpr: () => window.devicePixelRatio || 1,
+      sleep: (ms) => new Promise((r) => window.setTimeout(r, ms)),
+      maxSettleAttempts: 40,
+    });
+  }, []);
+
+  const terminalFullscreenRestore = useEffectEvent(async () => {
+    const transition = fullscreenTransitionRef.current;
+    if (!transition) return;
+    setFullscreenTransitionBusy(true);
+    try {
+      await transition.teardown();
+    } catch (err) {
+      setSaveNote(
+        err instanceof Error
+          ? `Fullscreen restore failed: ${err.message}`
+          : `Fullscreen restore failed: ${String(err)}`,
+      );
+    } finally {
+      setFullscreenTransitionBusy(transition.isBusy());
+    }
+  });
+
+  const applyFullscreenSnapshot = useEffectEvent(
+    (next: FullscreenSessionSnapshot) => {
+      setFullscreenSession(next);
+      if (
+        next.phase === "invalidated" ||
+        next.phase === "complete" ||
+        next.phase === "cancelled"
+      ) {
+        void terminalFullscreenRestore();
+      }
+    },
+  );
+
+  useEffect(() => {
     const el = planeRef.current;
     if (!el) return;
     return observeBounds(el, (bounds) => {
@@ -256,6 +370,11 @@ export function CalibrationPanel({
       setAuditSession(auditRef.current.setPlane(bounds));
       setStableSession(stableRef.current.setPlane(bounds));
       setHeadPoseSession(headPoseRef.current.setPlane(bounds));
+      const fs = fullscreenRef.current.setPlane(bounds);
+      setFullscreenSession(fs);
+      if (fs.phase === "invalidated") {
+        void terminalFullscreenRestore();
+      }
     });
   }, []);
 
@@ -267,6 +386,7 @@ export function CalibrationPanel({
       auditRef.current.setKeyboardPlane(bounds);
       stableRef.current.setKeyboardPlane(bounds);
       headPoseRef.current.setKeyboardPlane(bounds);
+      fullscreenRef.current.setKeyboardPlane(bounds);
     });
   }, [keyboardHostEl, layout]);
 
@@ -280,6 +400,7 @@ export function CalibrationPanel({
     auditRef.current.setMeanKeyWidthPx(keyPx);
     stableRef.current.setMeanKeyWidthPx(keyPx);
     headPoseRef.current.setMeanKeyWidthPx(keyPx);
+    fullscreenRef.current.setMeanKeyWidthPx(keyPx);
   }, [layout, keyboardPlane, metrics.inferenceFps, metrics.latencyMs]);
 
   useEffect(() => {
@@ -290,6 +411,11 @@ export function CalibrationPanel({
     setAuditSession(auditRef.current.setCameraFrame(frame));
     setStableSession(stableRef.current.setCameraFrame(frame));
     setHeadPoseSession(headPoseRef.current.setCameraFrame(frame));
+    const fsCam = fullscreenRef.current.setCameraFrame(frame);
+    setFullscreenSession(fsCam);
+    if (fsCam.phase === "invalidated") {
+      void terminalFullscreenRestore();
+    }
   }, [metrics.cameraWidth, metrics.cameraHeight]);
 
   // Cancel experiment collectors and clear volatile raw if tracking stops.
@@ -310,6 +436,13 @@ export function CalibrationPanel({
       if (isCollectingPhase(phase)) {
         setHeadPoseSession(headPoseRef.current.dispose());
       }
+    } else if (runMode === "fullscreen") {
+      const phase = fullscreenRef.current.getSnapshot().phase;
+      if (isFullscreenPresenting(phase)) {
+        fullscreenTransitionRef.current?.requestCancel();
+        setFullscreenSession(fullscreenRef.current.dispose());
+        void terminalFullscreenRestore();
+      }
     }
   }, [trackingState, runMode]);
 
@@ -317,10 +450,21 @@ export function CalibrationPanel({
     const audit = auditRef.current;
     const stable = stableRef.current;
     const headPose = headPoseRef.current;
+    const fullscreen = fullscreenRef.current;
+    const transition = fullscreenTransitionRef.current;
     return () => {
       audit.dispose();
       stable.dispose();
       headPose.dispose();
+      fullscreen.dispose();
+      transition?.requestCancel();
+      void (async () => {
+        try {
+          if (transition) await transition.teardown();
+        } catch {
+          // Unmount — surface is gone; native restore may still have thrown.
+        }
+      })();
     };
   }, []);
 
@@ -331,7 +475,9 @@ export function CalibrationPanel({
         ? stableSession
         : runMode === "headpose"
           ? headPoseSession
-          : session;
+          : runMode === "fullscreen"
+            ? fullscreenSession
+            : session;
   const awaitingDisplay = activeUi.awaitingDisplay;
   const currentTargetId = activeUi.current?.id ?? null;
 
@@ -343,14 +489,17 @@ export function CalibrationPanel({
       if (
         runMode === "audit" ||
         runMode === "stable" ||
-        runMode === "headpose"
+        runMode === "headpose" ||
+        runMode === "fullscreen"
       ) {
         const collector =
           runMode === "audit"
             ? auditRef.current
             : runMode === "stable"
               ? stableRef.current
-              : headPoseRef.current;
+              : runMode === "headpose"
+                ? headPoseRef.current
+                : fullscreenRef.current;
         const clock = collector.clock();
         const frozen = collector.getSnapshot().frozenPlane;
         const planeEl = planeRef.current;
@@ -383,7 +532,9 @@ export function CalibrationPanel({
         if (runMode === "audit") setAuditSession(next as AuditSessionSnapshot);
         else if (runMode === "stable")
           setStableSession(next as StableGazeSessionSnapshot);
-        else setHeadPoseSession(next as HeadPoseSessionSnapshot);
+        else if (runMode === "headpose")
+          setHeadPoseSession(next as HeadPoseSessionSnapshot);
+        else setFullscreenSession(next as FullscreenSessionSnapshot);
       } else {
         const clock = sessionRef.current.clock();
         sessionRef.current.notifyTargetDisplayed(clock());
@@ -403,12 +554,40 @@ export function CalibrationPanel({
         setStableSession(stableRef.current.getSnapshot());
       } else if (runMode === "headpose") {
         setHeadPoseSession(headPoseRef.current.getSnapshot());
+      } else if (runMode === "fullscreen") {
+        setFullscreenSession(fullscreenRef.current.getSnapshot());
       } else {
         setSession(sessionRef.current.getSnapshot());
       }
     }, 50);
     return () => window.clearInterval(id);
   }, [activeUi.phase, runMode]);
+
+  // Freeze-guard: poll window geometry / DPR during fullscreen collecting.
+  useEffect(() => {
+    if (runMode !== "fullscreen") return;
+    const phase = fullscreenSession.phase;
+    if (!isCollectingPhase(phase)) return;
+    let cancelled = false;
+    const id = window.setInterval(() => {
+      void (async () => {
+        const geo = await readWindowGeometry();
+        if (cancelled) return;
+        const next = fullscreenRef.current.notifyWindowGeometry(
+          geo,
+          window.devicePixelRatio || 1,
+        );
+        setFullscreenSession(next);
+        if (next.phase === "invalidated") {
+          await terminalFullscreenRestore();
+        }
+      })();
+    }, 500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [runMode, fullscreenSession.phase]);
 
   const ingestFrame = useEffectEvent((frame: FaceFeaturesV1 | null) => {
     if (runMode === "audit") {
@@ -430,6 +609,14 @@ export function CalibrationPanel({
       if (phase !== "point_collecting" && phase !== "settling") return;
       const clock = headPoseRef.current.clock();
       setHeadPoseSession(headPoseRef.current.ingestFeatures(frame, clock()));
+      return;
+    }
+    if (runMode === "fullscreen") {
+      const phase = fullscreenRef.current.getSnapshot().phase;
+      if (phase !== "point_collecting" && phase !== "settling") return;
+      const clock = fullscreenRef.current.clock();
+      const next = fullscreenRef.current.ingestFeatures(frame, clock());
+      applyFullscreenSnapshot(next);
       return;
     }
     const phase = sessionRef.current.getSnapshot().phase;
@@ -469,6 +656,24 @@ export function CalibrationPanel({
     setAuditSession(auditRef.current.getSnapshot());
     setStableSession(stableRef.current.getSnapshot());
     setHeadPoseSession(headPoseRef.current.getSnapshot());
+    setFullscreenSession(fullscreenRef.current.getSnapshot());
+  }
+
+  async function restoreFeasibilityWindow() {
+    const transition = fullscreenTransitionRef.current;
+    if (!transition) return;
+    setFullscreenTransitionBusy(true);
+    try {
+      await transition.teardown();
+    } catch (err) {
+      setSaveNote(
+        err instanceof Error
+          ? `Fullscreen restore failed: ${err.message}`
+          : `Fullscreen restore failed: ${String(err)}`,
+      );
+    } finally {
+      setFullscreenTransitionBusy(transition.isBusy());
+    }
   }
 
   function selectedFitConfig(): CalibrationFitConfig {
@@ -492,6 +697,8 @@ export function CalibrationPanel({
     auditRef.current.cancel();
     stableRef.current.cancel();
     headPoseRef.current.cancel();
+    fullscreenRef.current.cancel();
+    void restoreFeasibilityWindow();
     setRunMode("calibration");
     const fitConfig = selectedFitConfig();
     sessionRef.current.start({ includeExtras, fitConfig });
@@ -512,6 +719,8 @@ export function CalibrationPanel({
     sessionRef.current.cancel();
     stableRef.current.cancel();
     headPoseRef.current.cancel();
+    fullscreenRef.current.cancel();
+    void restoreFeasibilityWindow();
     setRunMode("audit");
     auditRef.current.start();
     setSaveNote(null);
@@ -531,6 +740,8 @@ export function CalibrationPanel({
     sessionRef.current.cancel();
     auditRef.current.cancel();
     headPoseRef.current.cancel();
+    fullscreenRef.current.cancel();
+    void restoreFeasibilityWindow();
     setRunMode("stable");
     stableRef.current.start();
     setSaveNote(null);
@@ -550,10 +761,103 @@ export function CalibrationPanel({
     sessionRef.current.cancel();
     auditRef.current.cancel();
     stableRef.current.cancel();
+    fullscreenRef.current.cancel();
+    void restoreFeasibilityWindow();
     setRunMode("headpose");
     headPoseRef.current.start();
     setSaveNote(null);
     refreshSession();
+  }
+
+  function onStartFullscreen() {
+    if (!trackingLive) {
+      setSaveNote("Start landmark tracking before fullscreen feasibility.");
+      return;
+    }
+    const policy = assessDisplayPolicy();
+    if (!policy.supported) {
+      setSaveNote(policy.reason);
+      return;
+    }
+    if (!physicalDisplay.confirmed) {
+      setSaveNote(
+        "Confirm measured display width/height mm and viewing distance before fullscreen feasibility.",
+      );
+      return;
+    }
+    const transition = fullscreenTransitionRef.current!;
+    if (transition.isBusy() || fullscreenTransitionBusy) {
+      setSaveNote(
+        "Fullscreen transition still tearing down — wait a moment, then retry.",
+      );
+      return;
+    }
+    void (async () => {
+      setFullscreenTransitionBusy(true);
+      try {
+        sessionRef.current.cancel();
+        auditRef.current.cancel();
+        stableRef.current.cancel();
+        headPoseRef.current.cancel();
+        fullscreenRef.current.cancel();
+        await restoreFeasibilityWindow();
+
+        fullscreenRef.current.setPhysicalDisplay(physicalDisplay);
+        const prep = fullscreenRef.current.beginPreparing();
+        setFullscreenSession(prep);
+        if (prep.phase !== "preparing") {
+          setSaveNote(
+            prep.message ?? "Could not prepare fullscreen feasibility.",
+          );
+          setRunMode("fullscreen");
+          refreshSession();
+          return;
+        }
+        setRunMode("fullscreen");
+        setSaveNote(null);
+        refreshSession();
+
+        const outcome = await transition.runEntry();
+
+        if (outcome.status === "cancelled") {
+          setFullscreenSession(fullscreenRef.current.cancel());
+          refreshSession();
+          return;
+        }
+        if (outcome.status === "failed") {
+          setFullscreenSession(fullscreenRef.current.cancel());
+          setSaveNote(outcome.error);
+          refreshSession();
+          return;
+        }
+
+        const planeSnap = fullscreenRef.current.setPlane(outcome.frozenPlane);
+        if (planeSnap.phase === "invalidated") {
+          setFullscreenSession(planeSnap);
+          await restoreFeasibilityWindow();
+          setSaveNote(planeSnap.message);
+          refreshSession();
+          return;
+        }
+        const started = fullscreenRef.current.commitStart({
+          frozenWindow: outcome.frozenWindow,
+          frozenPlane: outcome.frozenPlane,
+          devicePixelRatio: outcome.devicePixelRatio,
+        });
+        setFullscreenSession(started);
+        if (
+          started.phase === "invalidated" ||
+          started.phase === "complete" ||
+          started.phase === "cancelled"
+        ) {
+          await restoreFeasibilityWindow();
+          setSaveNote(started.message);
+        }
+        refreshSession();
+      } finally {
+        setFullscreenTransitionBusy(false);
+      }
+    })();
   }
 
   function onCancel() {
@@ -563,6 +867,10 @@ export function CalibrationPanel({
       stableRef.current.cancel();
     } else if (runMode === "headpose") {
       headPoseRef.current.cancel();
+    } else if (runMode === "fullscreen") {
+      fullscreenTransitionRef.current?.requestCancel();
+      fullscreenRef.current.cancel();
+      void restoreFeasibilityWindow();
     } else {
       sessionRef.current.cancel();
     }
@@ -576,6 +884,8 @@ export function CalibrationPanel({
       stableRef.current.retryPoint();
     } else if (runMode === "headpose") {
       headPoseRef.current.retryPoint();
+    } else if (runMode === "fullscreen") {
+      fullscreenRef.current.retryPoint();
     } else {
       sessionRef.current.retryPoint();
     }
@@ -601,12 +911,15 @@ export function CalibrationPanel({
         ? isCollectingPhase(stableSession.phase)
         : runMode === "headpose"
           ? isCollectingPhase(headPoseSession.phase)
-          : isCollectingPhase(session.phase);
+          : runMode === "fullscreen"
+            ? isFullscreenPresenting(fullscreenSession.phase)
+            : isCollectingPhase(session.phase);
 
   const experimentNeedsRestart =
     (runMode === "audit" && auditSession.phase === "invalidated") ||
     (runMode === "stable" && stableSession.phase === "invalidated") ||
-    (runMode === "headpose" && headPoseSession.phase === "invalidated");
+    (runMode === "headpose" && headPoseSession.phase === "invalidated") ||
+    (runMode === "fullscreen" && fullscreenSession.phase === "invalidated");
 
   const experimentUi =
     runMode === "audit"
@@ -615,7 +928,9 @@ export function CalibrationPanel({
         ? stableSession
         : runMode === "headpose"
           ? headPoseSession
-          : null;
+          : runMode === "fullscreen"
+            ? fullscreenSession
+            : null;
 
   const planeTargets =
     experimentUi && (active || experimentUi.targets.length)
@@ -659,44 +974,195 @@ export function CalibrationPanel({
         </p>
       )}
 
+      {runMode === "fullscreen" || !active ? (
+        <div className="physical-display-row" role="group" aria-label="Physical display">
+          <label className="fit-config-field">
+            <span className="fine-print">Display W (mm)</span>
+            <input
+              type="number"
+              min={50}
+              step={1}
+              value={physicalDisplay.widthMm}
+              disabled={active}
+              onChange={(e) =>
+                setPhysicalDisplay((p) => ({
+                  ...p,
+                  widthMm: Number(e.target.value),
+                  confirmed: false,
+                }))
+              }
+            />
+          </label>
+          <label className="fit-config-field">
+            <span className="fine-print">Display H (mm)</span>
+            <input
+              type="number"
+              min={50}
+              step={1}
+              value={physicalDisplay.heightMm}
+              disabled={active}
+              onChange={(e) =>
+                setPhysicalDisplay((p) => ({
+                  ...p,
+                  heightMm: Number(e.target.value),
+                  confirmed: false,
+                }))
+              }
+            />
+          </label>
+          <label className="fit-config-field">
+            <span className="fine-print">Viewing distance (mm)</span>
+            <input
+              type="number"
+              min={100}
+              step={10}
+              value={physicalDisplay.viewingDistanceMm}
+              disabled={active}
+              onChange={(e) =>
+                setPhysicalDisplay((p) => ({
+                  ...p,
+                  viewingDistanceMm: Number(e.target.value),
+                  confirmed: false,
+                }))
+              }
+            />
+          </label>
+          <label className="fit-config-field">
+            <span className="fine-print">Key width (mm, optional)</span>
+            <input
+              type="number"
+              min={0}
+              step={0.5}
+              value={physicalDisplay.keyWidthMm ?? ""}
+              disabled={active}
+              onChange={(e) =>
+                setPhysicalDisplay((p) => ({
+                  ...p,
+                  keyWidthMm: e.target.value === "" ? null : Number(e.target.value),
+                  confirmed: false,
+                }))
+              }
+            />
+          </label>
+          <label className="inline-check">
+            <input
+              type="checkbox"
+              checked={physicalDisplay.confirmed}
+              disabled={active}
+              onChange={(e) =>
+                setPhysicalDisplay((p) => ({
+                  ...p,
+                  confirmed: e.target.checked,
+                }))
+              }
+            />
+            Confirm measured physical geometry
+          </label>
+        </div>
+      ) : null}
+
       <div
         ref={planeRef}
-        className={`calibration-plane${active ? " calibration-plane--active" : ""}`}
+        className={`calibration-plane${active ? " calibration-plane--active" : ""}${
+          runMode === "fullscreen" && active
+            ? " calibration-plane--fullscreen"
+            : ""
+        }`}
         aria-label="Calibration fixation plane"
       >
-        {planeTargets.map((t) => {
-          const isCurrent = planeCurrent?.id === t.id && active;
-          const done =
-            planeTargets.findIndex((x) => x.id === t.id) < planeIndex;
-          return (
-            <span
-              key={t.id}
-              className={`calibration-target${isCurrent ? " is-current" : ""}${done ? " is-done" : ""}${t.validationOnly ? " is-validation" : ""}${t.revisitOf ? " is-revisit" : ""}`}
-              style={{ left: `${t.x * 100}%`, top: `${t.y * 100}%` }}
-              aria-hidden={!isCurrent}
-            >
-              <span className="calibration-target-dot" />
-              {isCurrent ? (
-                <span className="calibration-target-label">
-                  {planePhase === "settling"
-                    ? `Settle ${(planeSettle / 1000).toFixed(1)}s`
-                    : `Fixate · ${planeCollected}/${planeNeeded}`}
-                  {t.revisitOf ? " · revisit" : ""}
-                  {t.headCue ? ` · ${t.headCue}` : ""}
+        {runMode === "fullscreen" && active ? (
+          <>
+            {planeCurrent ? (
+              <>
+                <span
+                  className="calibration-target is-current calibration-target--dot-only"
+                  style={{
+                    left: `${planeCurrent.x * 100}%`,
+                    top: `${planeCurrent.y * 100}%`,
+                  }}
+                  aria-hidden
+                >
+                  <span className="calibration-target-dot" />
                 </span>
-              ) : null}
-            </span>
-          );
-        })}
-        {!active && estimate.valid ? (
-          <span
-            className="gaze-marker gaze-marker--estimate"
-            style={{
-              left: `${estimate.calibration.x * 100}%`,
-              top: `${estimate.calibration.y * 100}%`,
-            }}
-          />
-        ) : null}
+                <div className="fullscreen-cue" role="status">
+                  <p className="fullscreen-cue-title">
+                    {planePhase === "preparing"
+                      ? "Preparing fullscreen…"
+                      : planePhase === "settling"
+                        ? `Settle ${(planeSettle / 1000).toFixed(1)}s`
+                        : planePhase === "point_failed"
+                          ? "Point failed — retry"
+                          : `Fixate · ${planeCollected}/${planeNeeded}`}
+                  </p>
+                  {planeCurrent.headCue ? (
+                    <p className="fullscreen-cue-pose">{planeCurrent.headCue}</p>
+                  ) : null}
+                  {fullscreenSession.poseFeedback ? (
+                    <p className="fullscreen-cue-feedback">
+                      {fullscreenSession.poseFeedback.message}
+                    </p>
+                  ) : null}
+                </div>
+              </>
+            ) : planePhase === "preparing" ? (
+              <div className="fullscreen-cue" role="status">
+                <p className="fullscreen-cue-title">Preparing fullscreen…</p>
+              </div>
+            ) : null}
+            <div className="fullscreen-overlay-controls">
+              <button type="button" className="ghost-btn" onClick={onCancel}>
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="ghost-btn"
+                onClick={onRetry}
+                disabled={fullscreenSession.phase !== "point_failed"}
+              >
+                Retry point
+              </button>
+              <span className="fullscreen-overlay-progress">
+                {Math.round(planeProgress * 100)}%
+              </span>
+            </div>
+          </>
+        ) : (
+          <>
+            {planeTargets.map((t) => {
+              const isCurrent = planeCurrent?.id === t.id && active;
+              const done =
+                planeTargets.findIndex((x) => x.id === t.id) < planeIndex;
+              return (
+                <span
+                  key={t.id}
+                  className={`calibration-target${isCurrent ? " is-current" : ""}${done ? " is-done" : ""}${t.validationOnly ? " is-validation" : ""}${t.revisitOf ? " is-revisit" : ""}`}
+                  style={{ left: `${t.x * 100}%`, top: `${t.y * 100}%` }}
+                  aria-hidden={!isCurrent}
+                >
+                  <span className="calibration-target-dot" />
+                  {isCurrent ? (
+                    <span className="calibration-target-label">
+                      {planePhase === "settling"
+                        ? `Settle ${(planeSettle / 1000).toFixed(1)}s`
+                        : `Fixate · ${planeCollected}/${planeNeeded}`}
+                      {t.revisitOf ? " · revisit" : ""}
+                      {t.headCue ? ` · ${t.headCue}` : ""}
+                    </span>
+                  ) : null}
+                </span>
+              );
+            })}
+            {!active && estimate.valid ? (
+              <span
+                className="gaze-marker gaze-marker--estimate"
+                style={{
+                  left: `${estimate.calibration.x * 100}%`,
+                  top: `${estimate.calibration.y * 100}%`,
+                }}
+              />
+            ) : null}
+          </>
+        )}
       </div>
 
       <div
@@ -810,6 +1276,18 @@ export function CalibrationPanel({
             ? "Head pose…"
             : "Start head-pose"}
         </button>
+        <button
+          type="button"
+          className="ghost-btn"
+          onClick={onStartFullscreen}
+          disabled={active || !trackingLive || fullscreenTransitionBusy}
+        >
+          {active && runMode === "fullscreen"
+            ? "Fullscreen…"
+            : fullscreenTransitionBusy
+              ? "Fullscreen teardown…"
+              : "Start fullscreen feasibility"}
+        </button>
         <button type="button" className="ghost-btn" onClick={onCancel} disabled={!active}>
           Cancel
         </button>
@@ -824,7 +1302,9 @@ export function CalibrationPanel({
                 ? stableSession.phase !== "point_failed"
                 : runMode === "headpose"
                   ? headPoseSession.phase !== "point_failed"
-                  : session.phase !== "point_failed"
+                  : runMode === "fullscreen"
+                    ? fullscreenSession.phase !== "point_failed"
+                    : session.phase !== "point_failed"
           }
         >
           Retry point
@@ -837,7 +1317,8 @@ export function CalibrationPanel({
               active ||
               runMode === "audit" ||
               runMode === "stable" ||
-              runMode === "headpose"
+              runMode === "headpose" ||
+              runMode === "fullscreen"
             }
             onChange={(e) => setIncludeExtras(e.target.checked)}
           />
@@ -845,18 +1326,20 @@ export function CalibrationPanel({
         </label>
       </div>
       <p className="fine-print">
-        Head-pose compares standardized affine (control) vs UV+yaw/pitch affine
-        under neutral and controlled head orientations — test blocks never enter
-        fit/norm; no λ sweep. Geometry invalidation requires a full restart.
+        Fullscreen feasibility freezes window/DPR/camera geometry, measures 10s
+        iris jitter/drift, and compares UV-only vs UV+yaw/pitch on pose-diverse
+        train (corrected YXZ pose). Test/val never enter fit/norm; no λ sweep.
       </p>
       {experimentNeedsRestart ? (
         <p className="error-text" role="alert">
           {planeMessage ??
-            (runMode === "headpose"
-              ? "Head-pose invalidated — click Start head-pose to restart."
-              : runMode === "stable"
-                ? "Stable gaze invalidated — click Start stable gaze to restart."
-                : "Signal audit invalidated — click Start signal audit to restart.")}
+            (runMode === "fullscreen"
+              ? "Fullscreen feasibility invalidated — click Start fullscreen feasibility to restart."
+              : runMode === "headpose"
+                ? "Head-pose invalidated — click Start head-pose to restart."
+                : runMode === "stable"
+                  ? "Stable gaze invalidated — click Start stable gaze to restart."
+                  : "Signal audit invalidated — click Start signal audit to restart.")}
         </p>
       ) : null}
 
@@ -916,6 +1399,10 @@ export function CalibrationPanel({
 
       {headPoseSession.bundle ? (
         <HeadPosePanel bundle={headPoseSession.bundle} />
+      ) : null}
+
+      {fullscreenSession.bundle ? (
+        <FullScreenFeasibilityPanel bundle={fullscreenSession.bundle} />
       ) : null}
 
       <div className="button-row">

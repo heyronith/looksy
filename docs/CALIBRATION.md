@@ -108,6 +108,34 @@ After Task 03.8 (better median, poor temporal stability), use **Start head-pose*
 `test-*`, `late-*`, `revisit-*`, and `val-*` never enter fitting or feature norm.
 No λ sweep and no adaptive correction from validation labels.
 
+## Task 03.11 — Full-screen gaze feasibility
+
+Use **Start fullscreen feasibility** after measuring and **confirming** physical
+display width/height (mm), viewing distance (mm), and optional key width (mm):
+
+1. Start tracking so camera WxH is known.
+2. Native borderless fullscreen only (no browser fake fullscreen). Geometry is
+   frozen only after confirmed fullscreen + a plane that fills the viewport.
+3. Freeze: outer/inner size, decorations, DPR, camera — any change invalidates
+   and restores the prior window. Cancel/retry/pose status live in the overlay.
+4. Complete ≥10s iris jitter/drift at five positions (center + H/V), then
+   pose-diverse train/test with matched-location neutral baselines and
+   geometry-derived pitch signs (chin up → negative pitch), late neutral, and
+   expanded held-out `val-*`.
+5. Review UV-only vs UV+yaw/pitch (same train), ray-based degrees when geometry
+   is supported, gain, repeatability, and matched pose shifts. Export aggregate
+   JSON only.
+
+**Signed pose smoke (required before a full trial):** with Orientation check
+visible, from neutral verify each cue anatomically — chin up → negative pitch,
+chin down → positive pitch, turn left → negative yaw, turn right → positive yaw
+(YXZ / face toward camera). If a live sign is mirrored vs the cue table, stop and
+remap cues to the measured sign before collecting; do not rely on axis-magnitude
+alone.
+
+Exports include `poseConventionVersion` and `angularGeometry.quality`.
+No λ sweep / neural training / Task 04.
+
 ## Task 03.10 — Head-pose geometry correction
 
 Corrected Euler extraction from MediaPipe’s column-major facial transformation

@@ -3,10 +3,11 @@
  * transformation matrices (@mediapipe/tasks-vision@0.10.21).
  *
  * Storage (verified against MediaPipe Tasks docs / Java FaceLandmarkerResult):
- * the 4×4 matrix is a flat **column-major** float16 array of length 16.
- * Element (row r, column c) is at `data[c * rows + r]` with rows=columns=4.
- * The upper-left 3×3 is the rotation mapping the canonical face model into
- * the detected face’s metric/camera space.
+ * the model may store float16, but the JS Tasks API exposes a flat
+ * **column-major `number[]` of length 16**. Element (row r, column c) is at
+ * `data[c * rows + r]` with rows=columns=4. The upper-left 3×3 is the
+ * rotation mapping the canonical face model into detected face metric/camera
+ * space (may include a positive uniform scale factor).
  *
  * Looksy angle labels (camera space, degrees):
  * - yaw   — turn about vertical (Y): subject looking left/right
@@ -44,9 +45,77 @@ export function columnMajorIndex(
   return col * rows + row;
 }
 
+/** Pose-convention id embedded in Task 03.11+ exports. */
+export const POSE_CONVENTION_VERSION =
+  "yxz_v1_mediapipe_tasks_vision_0.10.21" as const;
+
+/** After positive uniform-scale normalization, require proper rotation det≈1. */
+export const MIN_ROTATION_DET = 0.5;
+export const MIN_COLUMN_NORM = 0.5;
+export const MAX_COLUMN_DOT = 0.35;
+/** Max relative spread among column norms before scale strip (unequal scale). */
+export const MAX_COLUMN_NORM_RATIO = 1.35;
+
+function columnNorm(r: number[][], col: number): number {
+  return Math.hypot(r[0]![col]!, r[1]![col]!, r[2]![col]!);
+}
+
+function columnDot(r: number[][], a: number, b: number): number {
+  return (
+    r[0]![a]! * r[0]![b]! + r[1]![a]! * r[1]![b]! + r[2]![a]! * r[2]![b]!
+  );
+}
+
+function det3(r: number[][]): number {
+  return (
+    r[0]![0]! * (r[1]![1]! * r[2]![2]! - r[1]![2]! * r[2]![1]!) -
+    r[0]![1]! * (r[1]![0]! * r[2]![2]! - r[1]![2]! * r[2]![0]!) +
+    r[0]![2]! * (r[1]![0]! * r[2]![1]! - r[1]![1]! * r[2]![0]!)
+  );
+}
+
+/**
+ * Reject degenerate / reflected / unequally-scaled 3×3 blocks.
+ * Positive uniform scale is stripped before orthogonality / det tests;
+ * reflections (det ≤ 0 after normalize) are rejected.
+ */
+export function isUsableRotation3x3(r: number[][]): boolean {
+  if (r.length !== 3 || r.some((row) => row.length !== 3)) return false;
+  for (const row of r) {
+    for (const v of row) {
+      if (!Number.isFinite(v)) return false;
+    }
+  }
+  const n0 = columnNorm(r, 0);
+  const n1 = columnNorm(r, 1);
+  const n2 = columnNorm(r, 2);
+  if (!(n0 >= MIN_COLUMN_NORM && n1 >= MIN_COLUMN_NORM && n2 >= MIN_COLUMN_NORM)) {
+    return false;
+  }
+  const nMax = Math.max(n0, n1, n2);
+  const nMin = Math.min(n0, n1, n2);
+  if (!(nMax / nMin <= MAX_COLUMN_NORM_RATIO)) return false;
+
+  const scale = (n0 + n1 + n2) / 3;
+  if (!(scale > 0) || !Number.isFinite(scale)) return false;
+  const n: number[][] = [
+    [r[0]![0]! / scale, r[0]![1]! / scale, r[0]![2]! / scale],
+    [r[1]![0]! / scale, r[1]![1]! / scale, r[1]![2]! / scale],
+    [r[2]![0]! / scale, r[2]![1]! / scale, r[2]![2]! / scale],
+  ];
+  // Proper rotation only — reject reflections (det ≤ 0).
+  const d = det3(n);
+  if (!(d >= MIN_ROTATION_DET)) return false;
+  if (Math.abs(columnDot(n, 0, 1)) > MAX_COLUMN_DOT) return false;
+  if (Math.abs(columnDot(n, 0, 2)) > MAX_COLUMN_DOT) return false;
+  if (Math.abs(columnDot(n, 1, 2)) > MAX_COLUMN_DOT) return false;
+  return true;
+}
+
 /**
  * Read the 3×3 rotation from a MediaPipe facial transformation matrix.
- * Returns null when dimensions/data are missing or non-finite.
+ * Requires a proper 4×4 column-major payload; returns null when dimensions/data
+ * are missing, non-finite, reflected, unequally scaled, or otherwise degenerate.
  */
 export function readRotation3x3(
   matrix: FacialTransformMatrix | null | undefined,
@@ -54,8 +123,8 @@ export function readRotation3x3(
   if (!matrix?.data) return null;
   const rows = matrix.rows ?? 4;
   const cols = matrix.columns ?? 4;
-  if (rows < 3 || cols < 3 || matrix.data.length < rows * cols) return null;
-  if (matrix.data.length < 16 && rows === 4 && cols === 4) return null;
+  // Enforce facial transform as 4×4 with 16 finite entries.
+  if (rows !== 4 || cols !== 4 || matrix.data.length !== 16) return null;
 
   const r: number[][] = [
     [0, 0, 0],
@@ -69,6 +138,7 @@ export function readRotation3x3(
       r[row]![col] = v;
     }
   }
+  if (!isUsableRotation3x3(r)) return null;
   return r;
 }
 

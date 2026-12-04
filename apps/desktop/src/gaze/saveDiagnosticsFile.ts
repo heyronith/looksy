@@ -25,6 +25,13 @@ import {
   type HeadPoseExportV1,
 } from "./headPoseExport";
 import type { HeadPoseBundle } from "./headPoseTypes";
+import {
+  buildFullScreenFeasibilityExport,
+  defaultFullScreenFeasibilityFilename,
+  fullScreenFeasibilityExportJson,
+  type FullScreenFeasibilityExportV1,
+} from "./fullScreenFeasibilityExport";
+import type { FullScreenFeasibilityBundle } from "./fullScreenFeasibilityTypes";
 import type { AccuracyReport, DiagnosticBundle } from "./types";
 
 export type SaveDiagnosticsResult =
@@ -44,6 +51,11 @@ export type SaveStableGazeResult =
 
 export type SaveHeadPoseResult =
   | { status: "saved"; path: string; payload: HeadPoseExportV1 }
+  | { status: "cancelled" }
+  | { status: "error"; message: string };
+
+export type SaveFullScreenFeasibilityResult =
+  | { status: "saved"; path: string; payload: FullScreenFeasibilityExportV1 }
   | { status: "cancelled" }
   | { status: "error"; message: string };
 
@@ -279,6 +291,62 @@ export async function exportHeadPoseToNativeFile(options: {
         : typeof err === "string"
           ? err
           : "Could not save head-pose file.";
+    return { status: "error", message };
+  }
+}
+
+/**
+ * Export Task 03.11 fullscreen feasibility aggregates via the native Save dialog.
+ */
+export async function exportFullScreenFeasibilityToNativeFile(options: {
+  bundle: FullScreenFeasibilityBundle;
+  nowMs?: number;
+  saveFn?: (
+    contents: string,
+    defaultFilename: string,
+  ) => Promise<string | null>;
+}): Promise<SaveFullScreenFeasibilityResult> {
+  const payload = buildFullScreenFeasibilityExport({
+    bundle: options.bundle,
+    nowMs: options.nowMs,
+  });
+  const contents = fullScreenFeasibilityExportJson(payload);
+  const defaultFilename = defaultFullScreenFeasibilityFilename(
+    payload.exported_at_ms,
+  );
+
+  const forbidden = [
+    '"face_landmarks"',
+    '"predictions"',
+    '"betaX"',
+    '"featureNorm"',
+    '"featNorm"',
+    '"uvNorm"',
+    '"left_iris"',
+    '"right_iris"',
+  ];
+  for (const needle of forbidden) {
+    if (contents.includes(needle)) {
+      return {
+        status: "error",
+        message: `Refusing export: biometric/model field ${needle} must not appear.`,
+      };
+    }
+  }
+
+  try {
+    const path = await nativeSave(contents, defaultFilename, options.saveFn);
+    if (path == null || path === "") {
+      return { status: "cancelled" };
+    }
+    return { status: "saved", path, payload };
+  } catch (err) {
+    const message =
+      err instanceof Error
+        ? err.message
+        : typeof err === "string"
+          ? err
+          : "Could not save fullscreen-feasibility file.";
     return { status: "error", message };
   }
 }
