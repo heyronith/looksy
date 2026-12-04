@@ -1,3 +1,4 @@
+import { buildDiagnosticBundle } from "./buildDiagnostics";
 import { monotonicNow } from "./clock";
 import { extractGazeFeatures, isUsableForCalibration } from "./extractFeatures";
 import { buildAccuracyReport } from "./evaluateCalibration";
@@ -8,6 +9,7 @@ import type {
   CalibrationModelV1,
   CalibrationTarget,
   CollectedSample,
+  DiagnosticBundle,
   FaceFeaturesV1,
   PlaneBounds,
 } from "./types";
@@ -36,6 +38,7 @@ export type SessionSnapshot = {
   message: string | null;
   model: CalibrationModelV1 | null;
   report: AccuracyReport | null;
+  diagnostics: DiagnosticBundle | null;
   progress: number;
   /** Plane frozen at session start; null when idle. */
   frozenPlane: PlaneBounds | null;
@@ -108,6 +111,7 @@ export class CalibrationSession {
   private message: string | null = null;
   private model: CalibrationModelV1 | null = null;
   private report: AccuracyReport | null = null;
+  private diagnostics: DiagnosticBundle | null = null;
   private plane: PlaneBounds = { left: 0, top: 0, width: 800, height: 450 };
   private frozenPlane: PlaneBounds | null = null;
   private planeDriftWarning = false;
@@ -214,6 +218,7 @@ export class CalibrationSession {
       message: this.message,
       model: this.model,
       report: this.report,
+      diagnostics: this.diagnostics,
       progress: this.targets.length ? donePoints / this.targets.length : 0,
       frozenPlane: this.frozenPlane ? { ...this.frozenPlane } : null,
       planeDriftWarning: this.planeDriftWarning,
@@ -231,6 +236,7 @@ export class CalibrationSession {
     this.message = null;
     this.model = null;
     this.report = null;
+    this.diagnostics = null;
     this.planeDriftWarning = false;
     this.frozenPlane = { ...this.plane };
     this.beginPoint();
@@ -417,6 +423,14 @@ export class CalibrationSession {
       model = withValidationQuality(model, report.validation.medianNorm);
       this.model = model;
       this.report = report;
+      this.diagnostics = buildDiagnosticBundle({
+        model,
+        trainSamples,
+        validationSamples,
+        calibrationPlane: planeForReport,
+        meanKeyWidthPx: this.accuracyExtras.meanKeyWidthPx ?? null,
+        dataSource: "session_held_out",
+      });
       this.phase = "complete";
       this.pointShownAtMs = null;
       this.message =

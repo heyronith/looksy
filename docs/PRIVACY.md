@@ -12,6 +12,9 @@ Looksy is designed to keep sensing and inference on the user’s machine.
 - Camera access is **user-initiated** (Start tracking). Capture stops on Stop / dispose.
 - **No default persistence** of biometric landmarks or video.
 - Calibration coefficients may be stored in **local** browser storage **only** after an explicit Save action. Clearing is user-initiated. No upload of video, landmarks, or calibration blobs.
+- Opt-in **diagnostics export** contains numerical calibration statistics only
+  (errors, biases, model-compare rows). It does **not** include video frames,
+  raw landmark streams, or feature vectors by default.
 - Microphone access is **never** requested.
 
 ## Training vs production

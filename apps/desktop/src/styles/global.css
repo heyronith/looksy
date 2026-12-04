@@ -698,6 +698,63 @@ select {
   font-size: 0.86rem;
 }
 
+.diagnostics-panel {
+  margin-top: 1.1rem;
+  padding-top: 0.35rem;
+  border-top: 1px solid var(--line);
+}
+
+.diag-heading {
+  margin: 0.85rem 0 0.35rem;
+  font-size: 0.92rem;
+  font-family: var(--font-display);
+  color: var(--ink);
+}
+
+.diag-list {
+  margin: 0.35rem 0 0;
+  padding-left: 1.1rem;
+  color: var(--ink-muted);
+  font-size: 0.84rem;
+  line-height: 1.45;
+}
+
+.error-scatter {
+  display: block;
+  width: min(100%, 360px);
+  aspect-ratio: 1;
+  margin: 0.4rem 0 0.2rem;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: rgba(12, 12, 16, 0.55);
+}
+
+.error-scatter-bg {
+  fill: transparent;
+}
+
+.error-scatter-target {
+  fill: none;
+  stroke: rgba(236, 232, 244, 0.85);
+  stroke-width: 0.6;
+}
+
+.error-scatter-pred {
+  fill: var(--accent);
+  opacity: 0.85;
+}
+
+.error-scatter-link {
+  stroke: rgba(183, 166, 227, 0.45);
+  stroke-width: 0.35;
+}
+
+.fine-print {
+  margin: 0.2rem 0 0.35rem;
+  font-size: 0.78rem;
+  color: var(--ink-muted);
+}
+
 .settings-keyboard-plane {
   margin-top: 0.75rem;
 }

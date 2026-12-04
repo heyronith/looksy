@@ -32,6 +32,7 @@ function model(): CalibrationModelV1 {
     schema_version: 1,
     created_at_ms: 1,
     ridgeLambda: 0.1,
+    basisKind: "affine",
     basisNames: ["bias"],
     betaX: [0.5],
     betaY: [0.5],

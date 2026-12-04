@@ -191,6 +191,9 @@ describe("CalibrationSession plane freeze", () => {
     }
     expect(fast.getSnapshot().phase).toBe("complete");
     expect(fast.getSnapshot().planeDriftWarning).toBe(false);
+    expect(fast.getSnapshot().diagnostics).not.toBeNull();
+    expect(fast.getSnapshot().diagnostics?.dataSource).toBe("session_held_out");
+    expect(fast.getSnapshot().diagnostics?.perTarget.length).toBeGreaterThan(0);
     fast.setPlane({ left: 0, top: 50, width: 640, height: 360 });
     expect(fast.getSnapshot().planeDriftWarning).toBe(true);
     expect(fast.getSnapshot().message).toMatch(/moved after fitting/i);

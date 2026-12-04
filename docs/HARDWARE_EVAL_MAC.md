@@ -1,20 +1,22 @@
-# Mac hardware evaluation checklist (Task 03)
+# Mac hardware evaluation checklist (Task 03 / 03.5)
 
 Repeatable manual protocol. CI uses synthetic fixtures only — this checklist is
 required before claiming real-webcam feasibility. **Do not invent numbers.**
+Keep **synthetic** and **real-webcam** results in separate rows / reports.
 
-## Setup
+## Setup (lock seating and lighting)
 
 1. Single display (no extended desktop).
 2. From repo root: `cd apps/desktop && npm run tauri -- dev`
 3. Sit ~50–70 cm from the camera; face lit from the front.
-4. **Start tracking**; grant camera; confirm live video + landmarks.
+4. Note chair height, desk distance, and lamp position — **reuse for Run B**.
+5. **Start tracking**; grant camera; confirm live video + landmarks.
 
-## Calibration (settling-aware)
+## Run A — baseline calibration (current default model)
 
 1. Scroll so the calibration plane and Settings keyboard are both visible, then
    **do not move/resize** the window or panel during the run.
-2. Start **9-point calibration**.
+2. Start **9-point calibration** (default polynomial ridge).
 3. For each target: wait for **Settle …s** (~0.6s), then hold fixation until
    `Fixate · n/needed` completes. Do not rush during settle. If the plane moves,
    the session should invalidate — restart after keeping layout still.
@@ -26,8 +28,28 @@ required before claiming real-webcam feasibility. **Do not invent numbers.**
    - Key-width line (`unavailable` or numeric)
    - Baseline center median
    - Inference FPS / latency
-6. Optional: enable **Extra fit points**, recalibrate, note differences.
-7. **Save locally** only if desired; confirm **Clear saved** works.
+6. In **Accuracy diagnostics**, record:
+   - Per-target bias / dispersion highlights
+   - Best geometry hypothesis (if any Δ < −5 px)
+   - Model-compare table (affine + λ sweep medians)
+   - Smoothing probe: raw vs smoothed median + added latency
+7. Optional: **Export diagnostics JSON** (numerical only). Do not attach video.
+8. Optional: enable **Extra fit points**, recalibrate, note differences.
+9. **Save locally** only if desired; confirm **Clear saved** works.
+
+## Run B — second Mac evaluation (same conditions)
+
+Purpose: compare baseline vs any **improved** calibration choice (e.g. affine or
+alternate λ suggested by Run A diagnostics) under **identical** lighting and
+seating. Do not change room lights, chair, or camera angle between runs.
+
+1. Keep the same machine, display, distance (~50–70 cm), and lamp setup as Run A.
+2. Clear or overwrite the previous local model if needed so results are not mixed.
+3. Recalibrate with the candidate configuration suggested by diagnostics
+   (document which: affine / λ / other).
+4. Complete the same validation protocol; fill a **second** record table.
+5. Compare Run A vs Run B median / p90 / key-width / baseline — report only
+   measured deltas. If nothing improved on real webcam, say so explicitly.
 
 ## Mapping sanity (same-window only)
 
@@ -46,17 +68,36 @@ required before claiming real-webcam feasibility. **Do not invent numbers.**
 
 1. **Stop** tracking; confirm OS camera indicator clears.
 2. No video/landmark upload expected.
+3. Diagnostics export must remain statistics-only (no frames / landmarks).
 
-## Record table (fill only with measured values)
+## Record table — Run A (fill only with measured values)
 
 | Metric | Value |
 |--------|-------|
 | Date / machine | |
 | Camera | |
+| Seating / lighting notes | |
 | Validation n / rejected | |
 | Median (plane / px / keys) | |
 | p90 (plane / px / keys) | |
 | Baseline center median | |
 | Inference FPS / latency | |
+| Best geometry hypothesis / Δ px | |
+| Best model-compare row | |
+| Smoothing raw → smoothed / latency | |
 | Head-move note | |
 | Quality label | |
+
+## Record table — Run B (same conditions; improved candidate)
+
+| Metric | Value |
+|--------|-------|
+| Date / machine | |
+| Candidate config (affine / λ / …) | |
+| Validation n / rejected | |
+| Median (plane / px / keys) | |
+| p90 (plane / px / keys) | |
+| Baseline center median | |
+| Δ median vs Run A (px / keys) | |
+| Inference FPS / latency | |
+| Notes | |

@@ -1,6 +1,6 @@
 # Roadmap
 
-High-level phases. Task 03 (calibration) is the current feature branch.
+High-level phases. Task 03.5 (accuracy diagnostics) is the current feature branch.
 
 ## Task 01 — Foundation (merged)
 
@@ -14,12 +14,21 @@ High-level phases. Task 03 (calibration) is the current feature branch.
 - Offline webcam capture and MediaPipe Face Landmarker diagnostics
 - Bundled WASM/model assets; no runtime CDN
 
-## Task 03 — Gaze calibration (this work)
+## Task 03 — Gaze calibration (merged)
 
 - Feature extraction from `FaceFeaturesV1`
 - Guided 9-point (+ optional) calibration with held-out validation
 - Ridge / polynomial mapping → calibration plane → keyboard-plane `GazeSampleV1`
 - Live diagnostic preview; local opt-in save; Mac hardware checklist
+
+## Task 03.5 — Real-world accuracy diagnostics (this work)
+
+- Per-target H/V bias / dispersion; intended-vs-predicted scatter (no video)
+- Geometry / feature-sign hypothesis probes
+- Affine vs polynomial + λ sweep on the same held-out protocol
+- Optional temporal smoothing probe + latency documentation
+- Opt-in statistics-only diagnostic export; second Mac eval protocol
+- **Do not** start Task 04 / neural training until real-webcam calibration improves
 
 ## Task 04+ (not started)
 

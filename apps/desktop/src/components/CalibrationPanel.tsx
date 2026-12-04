@@ -1,4 +1,5 @@
 import { useEffect, useEffectEvent, useRef, useState } from "react";
+import { DiagnosticsPanel } from "./DiagnosticsPanel";
 import { GazePreview } from "./GazePreview";
 import {
   CalibrationSession,
@@ -44,6 +45,7 @@ const emptySession: SessionSnapshot = {
   message: null,
   model: null,
   report: null,
+  diagnostics: null,
   progress: 0,
   frozenPlane: null,
   planeDriftWarning: false,
@@ -371,6 +373,13 @@ export function CalibrationPanel({
           {"\n"}
           {session.report.headMovementNote}
         </pre>
+      ) : null}
+
+      {session.diagnostics ? (
+        <DiagnosticsPanel
+          diagnostics={session.diagnostics}
+          accuracy={session.report}
+        />
       ) : null}
 
       <div className="button-row">

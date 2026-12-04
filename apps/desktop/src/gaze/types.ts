@@ -81,12 +81,16 @@ export type CollectedSample = {
   target: Point2;
 };
 
+export type BasisKind = "affine" | "polynomial";
+
 export type CalibrationModelV1 = {
   schema_version: 1;
   created_at_ms: number;
   /** Ridge regularization strength used at fit time. */
   ridgeLambda: number;
-  /** Expanded feature names (bias + polynomial basis). */
+  /** Which feature expansion was used to fit beta. */
+  basisKind: BasisKind;
+  /** Expanded feature names (bias + basis). */
   basisNames: string[];
   /** Coefficients for screen/calibration-plane x and y. */
   betaX: number[];
@@ -172,6 +176,76 @@ export type AccuracyReport = {
     fps: number | null;
     latencyMs: number | null;
   };
+};
+
+/** Per held-out target residual summary (Task 03.5 diagnostics). */
+export type PerTargetErrorSummary = {
+  targetId: string;
+  target: Point2;
+  n: number;
+  /** Mean predicted point for this target. */
+  meanPred: Point2;
+  medianErrorNorm: number | null;
+  medianErrorPx: number | null;
+  /** Signed mean residual (pred − target); +x right, +y down. */
+  biasNorm: Point2;
+  biasPx: Point2;
+  /** Sample dispersion of predictions (std of x/y). */
+  dispersionNorm: Point2;
+  /** Individual prediction points for scatter plots (no video). */
+  predictions: Point2[];
+};
+
+export type GeometryHypothesisId =
+  | "identity"
+  | "swap_xy"
+  | "mirror_x"
+  | "mirror_y"
+  | "mirror_xy"
+  | "negate_iris_u"
+  | "negate_iris_v"
+  | "swap_eyes";
+
+export type GeometryHypothesisResult = {
+  id: GeometryHypothesisId;
+  label: string;
+  medianErrorNorm: number | null;
+  medianErrorPx: number | null;
+  /** Relative to identity hypothesis (negative = better). */
+  deltaMedianPx: number | null;
+  note: string;
+};
+
+export type ModelCompareRow = {
+  id: string;
+  basisKind: BasisKind;
+  ridgeLambda: number;
+  validationMedianPx: number | null;
+  validationP90Px: number | null;
+  trainRmse: number;
+  note: string;
+};
+
+export type SmoothingProbe = {
+  windowMs: number;
+  /** Extra latency introduced by the smoother (≈ window/2 for moving average). */
+  addedLatencyMs: number;
+  rawMedianPx: number | null;
+  smoothedMedianPx: number | null;
+  note: string;
+};
+
+export type DiagnosticBundle = {
+  schema_version: 1;
+  created_at_ms: number;
+  /** Explicitly marks that numbers may be synthetic or real — set by caller. */
+  dataSource: "synthetic_fixture" | "session_held_out";
+  perTarget: PerTargetErrorSummary[];
+  geometryHypotheses: GeometryHypothesisResult[];
+  modelCompare: ModelCompareRow[];
+  smoothing: SmoothingProbe | null;
+  primaryMedianPx: number | null;
+  notes: string[];
 };
 
 export type ErrorStats = {

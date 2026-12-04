@@ -48,6 +48,7 @@ describe("fitCalibrationModel", () => {
       }
     }
     const model = fitCalibrationModel(train, { ridgeLambda: 0.05 });
+    expect(model.basisKind).toBe("polynomial");
     expect(model.basisNames[0]).toBe("bias");
     expect(model.basisNames.length).toBeGreaterThan(FEATURE_NAMES.length + 1);
     expect(expandBasis(train[0]!.features.vector!).values).toHaveLength(
