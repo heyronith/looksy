@@ -1,0 +1,9 @@
+[[permission]]
+identifier = "allow-save-diagnostics-json"
+description = "Allow the Settings window to open a native Save dialog and write aggregate diagnostics JSON."
+commands.allow = ["save_diagnostics_json"]
+
+[[permission]]
+identifier = "deny-save-diagnostics-json"
+description = "Deny diagnostics JSON export."
+commands.deny = ["save_diagnostics_json"]

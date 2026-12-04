@@ -2,6 +2,9 @@
 //!
 //! Camera permission is granted only to the trusted **main** Settings webview.
 //! The floating keyboard webview is denied camera (and all other media) by default.
+//! Diagnostics file export is also Settings-only (capability + command label guard).
+
+mod diagnostics_export;
 
 use looksy_core::{qwerty_us_v1, AppInfo, KeyboardLayoutV1};
 use tauri::{
@@ -120,6 +123,7 @@ fn create_windows(app: &AppHandle) -> tauri::Result<()> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             create_windows(app.handle())?;
             Ok(())
@@ -131,6 +135,7 @@ pub fn run() {
             hide_keyboard_window,
             toggle_keyboard_window,
             keyboard_window_visible,
+            diagnostics_export::save_diagnostics_json,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Looksy");
