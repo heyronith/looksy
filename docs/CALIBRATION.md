@@ -1,0 +1,77 @@
+# Gaze calibration (Task 03)
+
+## What this is
+
+Per-user **personalization** that maps MediaPipe-derived eye/face geometry to a
+normalized **calibration plane**, then optionally into the Settings-window
+keyboard plane.
+
+It uses **ridge regression with a polynomial feature basis** on the CPU. That is
+routine numerical fitting — **not** neural-network training, and not an excuse to
+claim production gaze typing from a cursor demo.
+
+## Sampling protocol
+
+Timing uses a **single monotonic clock** (`performance.now` / `monotonicNow`).
+Never mix with `Date.now()`.
+
+For every fit and validation target:
+
+1. Target becomes visible → `notifyTargetDisplayed` (UI after paint).
+2. **Settling interval** (default 600 ms) — no samples accepted; snapshots report
+   remaining settle time from the same clock.
+3. Collect **unique**, timestamp-ordered observations with **minimum spacing**.
+4. Reject blinks / missing face / missing iris / **stale frames** /
+   **pre-settle capture timestamps** / **unstable** iris motion.
+5. Retry resets settle; cancel clears the session without a model.
+
+## Calibration-plane freeze
+
+At session start the calibration-plane CSS bounds are **frozen**. Meaningful
+move/resize during collection **invalidates** the run. After fitting, a later
+plane drift only sets a warning — refreshing `getBoundingClientRect` does **not**
+preserve physical gaze calibration. Recalibrate after moving the panel.
+
+## Observed vs inferred measurements
+
+| Signal | Kind | Notes |
+|--------|------|-------|
+| Face / eye / iris landmark positions | Observed | From bundled Face Landmarker |
+| Inter-ocular distance (image plane) | Observed | Scale proxy; not metric depth |
+| Eye openness | Heuristic | `1 - eyeBlink*` blendshapes |
+| Iris position inside eye corners (`u,v`) | Inferred geometry | Ratio along the eye segment — not an optical axis |
+| Head pose yaw/pitch/roll | Inferred / experimental | From facial transform matrix |
+| Predicted screen gaze | Inferred | Output of the fitted mapping |
+| Heuristic quality score | Heuristic | Derived from validation error bands — **not** a calibrated probability |
+| `GazeSampleV1.uncertainty` | Reserved | **null** until held-out axis-wise estimates exist (train RMSE is not used) |
+
+## Coordinate frames
+
+| Frame | Status |
+|-------|--------|
+| Settings-window-local (viewport CSS / `getBoundingClientRect`) | Supported for research mapping |
+| Desktop-global display pixels | **Unsupported** |
+| Floating keyboard Tauri webview | **Unsupported** — Settings rects do not locate that window |
+
+Keyboard geometry must use the active **`.keyboard-plane`** element (not a wrapper).
+Bounds refresh on resize **and** scroll.
+
+## Accuracy reporting
+
+- Pixel errors: Δx/Δy in **calibration-plane CSS pixels** (norm × plane width/height).
+- Key-width errors: pixel error ÷ **mean key width in Settings CSS pixels**
+  (`mean(key.width) * keyboardPlane.width`). If that measurement is missing →
+  **unavailable** (never invent a nominal normalized key width).
+
+## Protocol targets
+
+1. **Fit:** 9-point grid (optional 4 extras).
+2. **Validation:** 4 held-out `val-*` points — not used for fitting.
+3. Compare against a **constant-center** baseline on the same validation samples.
+4. Local save is **opt-in**; video/landmarks are never uploaded.
+
+## Limitations
+
+- Webcam iris geometry is weakly related to true optical gaze.
+- Real Mac webcam accuracy is **not** established by synthetic CI tests.
+- A visually pleasing cursor is **not** evidence of usable swipe typing.

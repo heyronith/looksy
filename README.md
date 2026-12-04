@@ -4,7 +4,7 @@
 
 Type by moving your eyes across an on-screen keyboard using an ordinary webcam. All webcam processing and inference run locally after installation. There is no web app and no browser extension.
 
-> **Status:** Task 02 adds offline webcam capture and MediaPipe face/eye landmark diagnostics. Calibrated screen-gaze, AI decoding, and systemwide typing are **not** implemented yet.
+> **Status:** Task 03 adds optional webcam gaze calibration and held-out accuracy reporting. AI swipe decoding and systemwide typing are **not** implemented. A calibration cursor is not proof of usable gaze typing.
 
 ## Features (planned)
 

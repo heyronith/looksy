@@ -1,0 +1,210 @@
+/**
+ * Gaze calibration / estimation types (Task 03).
+ *
+ * Screen gaze is distinct from raw FaceFeaturesV1 landmarks.
+ * Keyboard-plane GazeSampleV1 may leave [0, 1] (overshoot) — never clamp into a key.
+ */
+
+import type { FaceFeaturesV1 } from "../tracking/types";
+
+/** MediaPipe mesh indices used when the full 478+ landmark set is present. */
+export const MESH = {
+  LEFT_EYE_OUTER: 33,
+  LEFT_EYE_INNER: 133,
+  RIGHT_EYE_INNER: 362,
+  RIGHT_EYE_OUTER: 263,
+  LEFT_IRIS_CENTER: 468,
+  RIGHT_IRIS_CENTER: 473,
+} as const;
+
+export type Point2 = { x: number; y: number };
+
+export type GazeFeatureValidity =
+  | "valid"
+  | "no_face"
+  | "blink"
+  | "missing_iris"
+  | "low_openness"
+  | "degenerate_eye";
+
+/**
+ * Per-frame feature vector for calibration / estimation.
+ *
+ * Observed: iris centers, eye corners, facial scale (IOD), openness, face center.
+ * Inferred / heuristic: head-pose terms (from MediaPipe matrix), normalized iris
+ * position inside the eye box (ratio geometry — not a true optical axis).
+ */
+export type GazeFeatureSample = {
+  timestamp_ms: number;
+  validity: GazeFeatureValidity;
+  /** Fixed-length design vector (see FEATURE_NAMES). Null when invalid. */
+  vector: number[] | null;
+  /** Observed iris centers in image-normalized coords, when available. */
+  leftIris: Point2 | null;
+  rightIris: Point2 | null;
+  /** Notes for diagnostics / docs. */
+  notes: string[];
+};
+
+export const FEATURE_NAMES = [
+  "left_iris_u",
+  "left_iris_v",
+  "right_iris_u",
+  "right_iris_v",
+  "mean_iris_u",
+  "mean_iris_v",
+  "iod",
+  "face_cx",
+  "face_cy",
+  "yaw_norm",
+  "pitch_norm",
+  "roll_norm",
+  "eye_open",
+  "iris_coverage",
+] as const;
+
+export type FeatureName = (typeof FEATURE_NAMES)[number];
+
+export type CalibrationTarget = {
+  id: string;
+  /** Normalized position in the calibration plane [0,1]² (top-left origin). */
+  x: number;
+  y: number;
+  /** When true, samples are held out of the fit and used only for evaluation. */
+  validationOnly?: boolean;
+};
+
+export type CollectedSample = {
+  targetId: string;
+  features: GazeFeatureSample;
+  /** Target location in calibration-plane normalized coords. */
+  target: Point2;
+};
+
+export type CalibrationModelV1 = {
+  schema_version: 1;
+  created_at_ms: number;
+  /** Ridge regularization strength used at fit time. */
+  ridgeLambda: number;
+  /** Expanded feature names (bias + polynomial basis). */
+  basisNames: string[];
+  /** Coefficients for screen/calibration-plane x and y. */
+  betaX: number[];
+  betaY: number[];
+  featureNames: readonly string[];
+  trainPointCount: number;
+  trainSampleCount: number;
+  rejectedSampleCount: number;
+  /** Residual RMSE on training targets (normalized plane units) — descriptive, not CV. */
+  trainRmse: number;
+  /** Heuristic quality label derived from validation error when available. */
+  quality: CalibrationQuality;
+};
+
+export type CalibrationQuality =
+  | "untested"
+  | "insufficient"
+  | "marginal"
+  | "usable_research";
+
+/**
+ * Heuristic quality — NOT a statistically calibrated confidence.
+ * Thresholds are in normalized calibration-plane units (~fraction of plane width).
+ */
+export const QUALITY_THRESHOLDS = {
+  /** median error below this → usable_research */
+  usableMedian: 0.08,
+  /** median error below this → marginal */
+  marginalMedian: 0.14,
+} as const;
+
+export type GazeEstimate = {
+  /** Predicted point in calibration-plane normalized coords (may leave [0,1]). */
+  calibration: Point2;
+  /** Same point mapped to keyboard-plane coords when mapping is available. */
+  keyboard: Point2 | null;
+  /** Screen CSS pixels (viewport-relative) when plane bounds are known. */
+  screenCss: Point2 | null;
+  valid: boolean;
+  /** Heuristic quality score in [0,1] — not a calibrated probability. */
+  heuristicQuality: number;
+  /**
+   * Positional uncertainty in the output frame.
+   * Always null in Task 03 until held-out axis-wise estimates exist —
+   * training RMSE must not be copied here.
+   */
+  uncertainty: { sigma_x: number; sigma_y: number } | null;
+  reason: string | null;
+  /** Same-window Settings mapping only; never floating-keyboard/global. */
+  mappingFrame: "settings_window_local" | "none";
+  sourceFeatures: GazeFeatureSample;
+};
+
+export type GazeSampleV1 = {
+  schema_version: 1;
+  timestamp_ms: number;
+  x: number;
+  y: number;
+  confidence: number;
+  uncertainty?: { sigma_x: number; sigma_y: number } | null;
+  fixation?: { is_fixation: boolean; duration_ms?: number | null } | null;
+};
+
+export type AccuracyReport = {
+  /** Samples used for fitting (not for accuracy claims). */
+  train: ErrorStats;
+  /** Held-out / validation points — primary accuracy numbers. */
+  validation: ErrorStats;
+  baselineCenter: ErrorStats;
+  keyWidthUnits: {
+    /**
+     * Mean key width in Settings-local CSS pixels (normalized key width ×
+     * measured `.keyboard-plane` width). Null → report unavailable.
+     */
+    meanKeyWidthPx: number | null;
+    available: boolean;
+    validationMedianKeys: number | null;
+    validationP90Keys: number | null;
+    note: string;
+  };
+  headMovementNote: string;
+  inference: {
+    fps: number | null;
+    latencyMs: number | null;
+  };
+};
+
+export type ErrorStats = {
+  n: number;
+  rejected: number;
+  medianPx: number | null;
+  p90Px: number | null;
+  medianNorm: number | null;
+  p90Norm: number | null;
+  /** Plane pixel size used to convert norm → px (calibration plane). */
+  planeWidthPx: number;
+  planeHeightPx: number;
+};
+
+export type DisplayPolicy = {
+  supported: boolean;
+  reason: string | null;
+  /** True when the environment looks like a single usable display. */
+  singleDisplay: boolean;
+};
+
+export type PlaneBounds = {
+  /** getBoundingClientRect-style CSS pixels relative to the viewport. */
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+};
+
+export type StoredCalibration = {
+  model: CalibrationModelV1;
+  /** Optional human note; never includes video frames. */
+  label?: string;
+};
+
+export type { FaceFeaturesV1 };

@@ -30,9 +30,10 @@ const initialSnapshot: TrackingSnapshot = {
 
 type Props = {
   onStateChange?: (state: TrackingState) => void;
+  onSnapshot?: (snapshot: TrackingSnapshot) => void;
 };
 
-export function TrackingPanel({ onStateChange }: Props) {
+export function TrackingPanel({ onStateChange, onSnapshot }: Props) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const previewRef = useRef<HTMLDivElement>(null);
   const controllerRef = useRef<TrackingController | null>(null);
@@ -42,12 +43,16 @@ export function TrackingPanel({ onStateChange }: Props) {
   const emitState = useEffectEvent((state: TrackingState) => {
     onStateChange?.(state);
   });
+  const emitSnapshot = useEffectEvent((snapshot: TrackingSnapshot) => {
+    onSnapshot?.(snapshot);
+  });
 
   useEffect(() => {
     const controller = new TrackingController({
       onUpdate: (next) => {
         setSnap(next);
         emitState(next.state);
+        emitSnapshot(next);
       },
     });
     controllerRef.current = controller;
@@ -102,8 +107,8 @@ export function TrackingPanel({ onStateChange }: Props) {
       <h2 id="tracking-heading">Tracking</h2>
       <p className="panel-copy">
         Local webcam + MediaPipe Face Landmarker. Landmarks are observed facial
-        features — <strong>not</strong> calibrated screen gaze. Calibration comes
-        in a later task.
+        features. Use the calibration panel below for screen-gaze personalization —
+        iris dots here remain raw image landmarks, not predicted gaze.
       </p>
 
       <div className="tracking-layout">

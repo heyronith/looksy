@@ -1,0 +1,405 @@
+import { useEffect, useEffectEvent, useRef, useState } from "react";
+import { GazePreview } from "./GazePreview";
+import {
+  CalibrationSession,
+  type SessionSnapshot,
+} from "../gaze/calibrationSession";
+import { estimateGaze } from "../gaze/gazeEstimator";
+import {
+  assessDisplayPolicy,
+  boundsFromDomRect,
+  meanKeyWidthPx,
+  resolveKeyboardPlaneElement,
+} from "../gaze/screenMapping";
+import {
+  clearCalibrationLocally,
+  loadCalibrationLocally,
+  saveCalibrationLocally,
+} from "../gaze/storage";
+import { formatAccuracySummary } from "../gaze/evaluateCalibration";
+import type { CalibrationModelV1, PlaneBounds } from "../gaze/types";
+import type { KeyboardLayout } from "../lib/types";
+import type { FaceFeaturesV1, TrackingMetrics, TrackingState } from "../tracking/types";
+
+type Props = {
+  features: FaceFeaturesV1 | null;
+  trackingState: TrackingState;
+  metrics: TrackingMetrics;
+  /** Wrapper that contains VisualKeyboard; the active `.keyboard-plane` is resolved inside. */
+  keyboardHostEl: HTMLElement | null;
+  layout: KeyboardLayout | null;
+  onModelChange?: (model: CalibrationModelV1 | null) => void;
+};
+
+const emptySession: SessionSnapshot = {
+  phase: "idle",
+  targets: [],
+  index: 0,
+  current: null,
+  collected: 0,
+  needed: 8,
+  rejectedForPoint: 0,
+  settleRemainingMs: 0,
+  awaitingDisplay: false,
+  message: null,
+  model: null,
+  report: null,
+  progress: 0,
+  frozenPlane: null,
+  planeDriftWarning: false,
+};
+
+function observeBounds(
+  el: Element,
+  onBounds: (b: PlaneBounds) => void,
+): () => void {
+  const update = () => {
+    onBounds(boundsFromDomRect(el.getBoundingClientRect()));
+  };
+  update();
+  const ro = new ResizeObserver(update);
+  ro.observe(el);
+  window.addEventListener("scroll", update, true);
+  window.addEventListener("resize", update);
+  return () => {
+    ro.disconnect();
+    window.removeEventListener("scroll", update, true);
+    window.removeEventListener("resize", update);
+  };
+}
+
+export function CalibrationPanel({
+  features,
+  trackingState,
+  metrics,
+  keyboardHostEl,
+  layout,
+  onModelChange,
+}: Props) {
+  const planeRef = useRef<HTMLDivElement>(null);
+  const sessionRef = useRef(
+    new CalibrationSession({
+      samplesPerPoint: 8,
+      settleMs: 600,
+      minSampleSpacingMs: 80,
+    }),
+  );
+  const [session, setSession] = useState<SessionSnapshot>(emptySession);
+  const [model, setModel] = useState<CalibrationModelV1 | null>(
+    () => loadCalibrationLocally()?.model ?? null,
+  );
+  const [includeExtras, setIncludeExtras] = useState(false);
+  const [displayNote] = useState<string | null>(() => {
+    const policy = assessDisplayPolicy();
+    return policy.supported ? null : policy.reason;
+  });
+  const [saveNote, setSaveNote] = useState<string | null>(() => {
+    const stored = loadCalibrationLocally();
+    return stored?.model
+      ? `Loaded local calibration (${stored.model.quality}).`
+      : null;
+  });
+  const [calibrationPlane, setCalibrationPlane] = useState<PlaneBounds | null>(
+    null,
+  );
+  const [keyboardPlane, setKeyboardPlane] = useState<PlaneBounds | null>(null);
+
+  const notifyModel = useEffectEvent((m: CalibrationModelV1 | null) => {
+    onModelChange?.(m);
+  });
+
+  useEffect(() => {
+    notifyModel(model);
+  }, [model]);
+
+  useEffect(() => {
+    const el = planeRef.current;
+    if (!el) return;
+    return observeBounds(el, (bounds) => {
+      setCalibrationPlane(bounds);
+      sessionRef.current.setPlane(bounds);
+    });
+  }, []);
+
+  useEffect(() => {
+    const planeEl = resolveKeyboardPlaneElement(keyboardHostEl);
+    if (!planeEl) return;
+    return observeBounds(planeEl, setKeyboardPlane);
+  }, [keyboardHostEl, layout]);
+
+  useEffect(() => {
+    const keyPx = meanKeyWidthPx(layout?.keys ?? [], keyboardPlane);
+    sessionRef.current.setAccuracyExtras({
+      meanKeyWidthPx: keyPx,
+      inferenceFps: metrics.inferenceFps || null,
+      inferenceLatencyMs: metrics.latencyMs || null,
+    });
+  }, [layout, keyboardPlane, metrics.inferenceFps, metrics.latencyMs]);
+
+  const awaitingDisplay = session.awaitingDisplay;
+  const currentTargetId = session.current?.id ?? null;
+
+  // Mark target displayed after paint; settling uses the session monotonic clock.
+  useEffect(() => {
+    if (!awaitingDisplay || !currentTargetId) return;
+    const id = requestAnimationFrame(() => {
+      const clock = sessionRef.current.clock();
+      sessionRef.current.notifyTargetDisplayed(clock());
+      setSession(sessionRef.current.getSnapshot());
+    });
+    return () => cancelAnimationFrame(id);
+  }, [awaitingDisplay, currentTargetId]);
+
+  // Tick settle countdown while settling (same clock as notify/ingest).
+  useEffect(() => {
+    if (session.phase !== "settling") return;
+    const id = window.setInterval(() => {
+      setSession(sessionRef.current.getSnapshot());
+    }, 50);
+    return () => window.clearInterval(id);
+  }, [session.phase]);
+
+  const ingestFrame = useEffectEvent((frame: FaceFeaturesV1 | null) => {
+    const phase = sessionRef.current.getSnapshot().phase;
+    if (phase !== "point_collecting" && phase !== "settling") return;
+    const clock = sessionRef.current.clock();
+    const next = sessionRef.current.ingestFeatures(frame, clock());
+    setSession(next);
+    if (next.phase === "complete" && next.model) {
+      setModel(next.model);
+      setSaveNote(null);
+    }
+  });
+
+  useEffect(() => {
+    ingestFrame(features);
+  }, [features]);
+
+  const trackingLive =
+    trackingState === "tracking" || trackingState === "no_face";
+
+  const estimate = estimateGaze({
+    features,
+    model,
+    calibrationPlane,
+    keyboardPlane,
+    crossWindow: false,
+  });
+
+  function refreshSession() {
+    setSession(sessionRef.current.getSnapshot());
+  }
+
+  function onStart() {
+    if (!trackingLive) {
+      setSaveNote("Start landmark tracking before calibration.");
+      return;
+    }
+    const policy = assessDisplayPolicy();
+    if (!policy.supported) {
+      setSaveNote(policy.reason);
+      return;
+    }
+    sessionRef.current.start({ includeExtras });
+    setSaveNote(null);
+    refreshSession();
+  }
+
+  function onCancel() {
+    sessionRef.current.cancel();
+    refreshSession();
+  }
+
+  function onRetry() {
+    sessionRef.current.retryPoint();
+    refreshSession();
+  }
+
+  function onSave() {
+    if (!model) return;
+    saveCalibrationLocally(model, "user-saved");
+    setSaveNote("Calibration saved locally on this device only.");
+  }
+
+  function onClear() {
+    clearCalibrationLocally();
+    setModel(null);
+    setSaveNote("Local calibration cleared.");
+  }
+
+  const active =
+    session.phase === "settling" ||
+    session.phase === "point_collecting" ||
+    session.phase === "point_failed" ||
+    session.phase === "fitting";
+
+  return (
+    <section className="panel calibration-panel" aria-labelledby="calibration-heading">
+      <h2 id="calibration-heading">Gaze calibration</h2>
+      <p className="panel-copy">
+        Guided 9-point personalization with settling time, spaced samples, and
+        fixation stability checks. Mapping is <strong>same-window Settings research
+        only</strong> — floating-keyboard / desktop-global mapping is unsupported.
+        Keep the calibration plane still during a run; moving it after fitting can
+        invalidate physical alignment. Heuristic quality ≠ calibrated confidence;
+        uncertainty stays null.
+      </p>
+
+      {displayNote ? (
+        <p className="error-text" role="alert">
+          {displayNote}
+        </p>
+      ) : (
+        <p className="fine-print">
+          Single-display · Settings-local CSS coords · not the floating keyboard window
+        </p>
+      )}
+
+      <div
+        ref={planeRef}
+        className={`calibration-plane${active ? " calibration-plane--active" : ""}`}
+        aria-label="Calibration fixation plane"
+      >
+        {session.targets.map((t) => {
+          const isCurrent = session.current?.id === t.id && active;
+          const done =
+            session.targets.findIndex((x) => x.id === t.id) < session.index;
+          return (
+            <span
+              key={t.id}
+              className={`calibration-target${isCurrent ? " is-current" : ""}${done ? " is-done" : ""}${t.validationOnly ? " is-validation" : ""}`}
+              style={{ left: `${t.x * 100}%`, top: `${t.y * 100}%` }}
+              aria-hidden={!isCurrent}
+            >
+              <span className="calibration-target-dot" />
+              {isCurrent ? (
+                <span className="calibration-target-label">
+                  {session.phase === "settling"
+                    ? `Settle ${(session.settleRemainingMs / 1000).toFixed(1)}s`
+                    : `Fixate · ${session.collected}/${session.needed}`}
+                </span>
+              ) : null}
+            </span>
+          );
+        })}
+        {!active && estimate.valid ? (
+          <span
+            className="gaze-marker gaze-marker--estimate"
+            style={{
+              left: `${estimate.calibration.x * 100}%`,
+              top: `${estimate.calibration.y * 100}%`,
+            }}
+          />
+        ) : null}
+      </div>
+
+      <div
+        className="calibration-progress"
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={Math.round(session.progress * 100)}
+        role="progressbar"
+      >
+        <div
+          className="calibration-progress-bar"
+          style={{ width: `${session.progress * 100}%` }}
+        />
+      </div>
+
+      <div className="button-row">
+        <button
+          type="button"
+          className="primary-btn"
+          onClick={onStart}
+          disabled={active || !trackingLive}
+        >
+          {active ? "Calibrating…" : model ? "Recalibrate" : "Start calibration"}
+        </button>
+        <button type="button" className="ghost-btn" onClick={onCancel} disabled={!active}>
+          Cancel
+        </button>
+        <button
+          type="button"
+          className="ghost-btn"
+          onClick={onRetry}
+          disabled={session.phase !== "point_failed"}
+        >
+          Retry point
+        </button>
+        <label className="inline-check">
+          <input
+            type="checkbox"
+            checked={includeExtras}
+            disabled={active}
+            onChange={(e) => setIncludeExtras(e.target.checked)}
+          />
+          Extra fit points
+        </label>
+      </div>
+
+      {session.message ? (
+        <p
+          className={
+            session.phase === "point_failed" || session.planeDriftWarning
+              ? "error-text"
+              : "fine-print"
+          }
+          role="status"
+        >
+          {session.message}
+          {session.phase === "point_collecting" && session.current
+            ? ` · rejected this point: ${session.rejectedForPoint}`
+            : null}
+        </p>
+      ) : null}
+      {session.planeDriftWarning && !session.message ? (
+        <p className="warn-text" role="status">
+          Calibration plane moved after fitting. Recalibrate before trusting gaze
+          alignment — refreshing CSS bounds does not preserve physical calibration.
+        </p>
+      ) : null}
+
+      {session.report ? (
+        <pre className="accuracy-report" aria-label="Accuracy report">
+          {formatAccuracySummary(session.report)}
+          {"\n"}
+          Train median norm (fit data, not held-out):{" "}
+          {session.report.train.medianNorm?.toFixed(3) ?? "—"}
+          {"\n"}
+          Inference FPS {metrics.inferenceFps || "—"} · latency{" "}
+          {metrics.latencyMs || "—"} ms
+          {"\n"}
+          {session.report.headMovementNote}
+        </pre>
+      ) : null}
+
+      <div className="button-row">
+        <button type="button" className="ghost-btn" onClick={onSave} disabled={!model}>
+          Save locally
+        </button>
+        <button type="button" className="ghost-btn" onClick={onClear}>
+          Clear saved
+        </button>
+      </div>
+      {saveNote ? (
+        <p className="fine-print" role="status">
+          {saveNote}
+        </p>
+      ) : (
+        <p className="fine-print">
+          Nothing is saved until you click Save. Video and landmarks are never uploaded.
+        </p>
+      )}
+
+      <h3 className="subheading">Live preview (same-window)</h3>
+      <GazePreview
+        estimate={estimate}
+        model={model}
+        features={features}
+        keyboardPoint={
+          estimate.mappingFrame === "settings_window_local" ? estimate.keyboard : null
+        }
+      />
+    </section>
+  );
+}

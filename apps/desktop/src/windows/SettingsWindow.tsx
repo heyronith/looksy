@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { CalibrationPanel } from "../components/CalibrationPanel";
 import { StatusIndicators } from "../components/StatusIndicators";
 import { TrackingPanel } from "../components/TrackingPanel";
 import { VisualKeyboard } from "../components/VisualKeyboard";
@@ -11,7 +12,12 @@ import {
   showKeyboardWindow,
   toggleKeyboardWindow,
 } from "../lib/tauri";
-import type { TrackingState } from "../tracking/types";
+import type { CalibrationModelV1 } from "../gaze/types";
+import {
+  EMPTY_METRICS,
+  type TrackingSnapshot,
+  type TrackingState,
+} from "../tracking/types";
 import type { AppInfo, KeyboardLayout, StatusSnapshot, SubsystemState } from "../lib/types";
 
 function cameraStatusFromTracking(state: TrackingState): SubsystemState {
@@ -31,6 +37,12 @@ function cameraStatusFromTracking(state: TrackingState): SubsystemState {
   }
 }
 
+function calibrationStatus(model: CalibrationModelV1 | null): SubsystemState {
+  if (!model) return "idle";
+  if (model.quality === "insufficient") return "error";
+  return "ready";
+}
+
 export function SettingsWindow() {
   const [info, setInfo] = useState<AppInfo | null>(null);
   const [layout, setLayout] = useState<KeyboardLayout | null>(null);
@@ -38,10 +50,25 @@ export function SettingsWindow() {
   const [keyboardVisible, setKeyboardVisible] = useState(false);
   const [ipcError, setIpcError] = useState<string | null>(null);
   const [trackingState, setTrackingState] = useState<TrackingState>("idle");
+  const [trackingSnap, setTrackingSnap] = useState<TrackingSnapshot>({
+    state: "idle",
+    error: null,
+    metrics: { ...EMPTY_METRICS },
+    features: null,
+    devices: [],
+    selectedDeviceId: null,
+    previewHidden: false,
+  });
+  const [calibrationModel, setCalibrationModel] = useState<CalibrationModelV1 | null>(
+    null,
+  );
+  const [keyboardHostEl, setKeyboardHostEl] = useState<HTMLDivElement | null>(
+    null,
+  );
 
   const status: StatusSnapshot = {
     camera: cameraStatusFromTracking(trackingState),
-    calibration: "unavailable",
+    calibration: calibrationStatus(calibrationModel),
     decoder: "unavailable",
   };
 
@@ -113,15 +140,27 @@ export function SettingsWindow() {
       </header>
 
       <section className="hero-note" aria-live="polite">
-        <h1>Local face &amp; eye landmark tracking</h1>
+        <h1>Looksy</h1>
         <p>
-          Webcam capture and MediaPipe Face Landmarker run fully offline. This is{" "}
-          <strong>not</strong> calibrated screen-gaze estimation yet — Task 03 will
-          add calibration. AI swipe decoding and systemwide typing remain unimplemented.
+          Offline webcam landmarks plus optional per-user gaze calibration. AI swipe
+          decoding and systemwide typing are not implemented. Accuracy numbers come
+          from held-out validation points — not from a decorative cursor alone.
         </p>
       </section>
 
-      <TrackingPanel onStateChange={setTrackingState} />
+      <TrackingPanel
+        onStateChange={setTrackingState}
+        onSnapshot={setTrackingSnap}
+      />
+
+      <CalibrationPanel
+        features={trackingSnap.features}
+        trackingState={trackingState}
+        metrics={trackingSnap.metrics}
+        keyboardHostEl={keyboardHostEl}
+        layout={layout}
+        onModelChange={setCalibrationModel}
+      />
 
       <div className="content-grid">
         <section className="panel" aria-labelledby="preview-heading">
@@ -142,13 +181,15 @@ export function SettingsWindow() {
             placeholder="Type with your keyboard or click the on-screen keys…"
             rows={4}
           />
-          {layout ? (
-            <VisualKeyboard layout={layout} onKey={appendKey} />
-          ) : (
-            <p className="fine-print" role="status">
-              Loading keyboard layout…
-            </p>
-          )}
+          <div ref={setKeyboardHostEl} className="settings-keyboard-plane">
+            {layout ? (
+              <VisualKeyboard layout={layout} onKey={appendKey} />
+            ) : (
+              <p className="fine-print" role="status">
+                Loading keyboard layout…
+              </p>
+            )}
+          </div>
         </section>
 
         <aside className="side-column">
@@ -156,16 +197,16 @@ export function SettingsWindow() {
             <h2 id="status-heading">Status</h2>
             <StatusIndicators status={status} />
             <p className="fine-print">
-              Camera reflects landmark tracking. Calibration and AI decoder stay
-              unavailable until later tasks.
+              Calibration becomes ready after a successful fit. AI decoder remains
+              unavailable.
             </p>
           </section>
 
           <section className="panel" aria-labelledby="windows-heading">
             <h2 id="windows-heading">Floating keyboard window</h2>
             <p className="panel-copy">
-              Demonstration shell only. Live landmark overlay in the floating
-              window is not required for Task 02.
+              Demonstration shell. Gaze mapping uses the Settings keyboard plane
+              bounds when present.
             </p>
             <div className="button-row">
               <button type="button" className="primary-btn" onClick={onToggleKeyboard}>
