@@ -82,6 +82,11 @@ export type CalibrationTarget = {
   y: number;
   /** When true, samples are held out of the fit and used only for evaluation. */
   validationOnly?: boolean;
+  /**
+   * When set, this presentation revisits the named fit target (same x,y).
+   * Revisit observations must never enter fitting or featureNorm.
+   */
+  revisitOf?: string;
 };
 
 export type CollectedSample = {

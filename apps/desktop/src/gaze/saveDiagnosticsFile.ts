@@ -4,6 +4,13 @@ import {
   diagnosticExportJson,
   type DiagnosticExportV1,
 } from "./diagnosticExport";
+import {
+  buildSignalAuditExport,
+  defaultSignalAuditFilename,
+  signalAuditExportJson,
+  type SignalAuditExportV1,
+} from "./signalAuditExport";
+import type { SignalAuditBundle } from "./signalAuditTypes";
 import type { AccuracyReport, DiagnosticBundle } from "./types";
 
 export type SaveDiagnosticsResult =
@@ -11,9 +18,35 @@ export type SaveDiagnosticsResult =
   | { status: "cancelled" }
   | { status: "error"; message: string };
 
+export type SaveSignalAuditResult =
+  | { status: "saved"; path: string; payload: SignalAuditExportV1 }
+  | { status: "cancelled" }
+  | { status: "error"; message: string };
+
 const isTauri = () =>
   typeof window !== "undefined" &&
   ("__TAURI_INTERNALS__" in window || "__TAURI__" in window);
+
+async function nativeSave(
+  contents: string,
+  defaultFilename: string,
+  saveFn?: (contents: string, defaultFilename: string) => Promise<string | null>,
+): Promise<string | null> {
+  const fn =
+    saveFn ??
+    (async (text: string, name: string) => {
+      if (!isTauri()) {
+        throw new Error(
+          "Native export requires the Looksy desktop app (Tauri Save dialog).",
+        );
+      }
+      return invoke<string | null>("save_diagnostics_json", {
+        contents: text,
+        defaultFilename: name,
+      });
+    });
+  return fn(contents, defaultFilename);
+}
 
 export function defaultDiagnosticsFilename(exportedAtMs: number): string {
   return `looksy-calibration-diagnostics-${exportedAtMs}.json`;
@@ -51,21 +84,7 @@ export async function exportDiagnosticsToNativeFile(options: {
   }
 
   try {
-    const saveFn =
-      options.saveFn ??
-      (async (text: string, name: string) => {
-        if (!isTauri()) {
-          throw new Error(
-            "Native export requires the Looksy desktop app (Tauri Save dialog).",
-          );
-        }
-        return invoke<string | null>("save_diagnostics_json", {
-          contents: text,
-          defaultFilename: name,
-        });
-      });
-
-    const path = await saveFn(contents, defaultFilename);
+    const path = await nativeSave(contents, defaultFilename, options.saveFn);
     if (path == null || path === "") {
       return { status: "cancelled" };
     }
@@ -77,6 +96,58 @@ export async function exportDiagnosticsToNativeFile(options: {
         : typeof err === "string"
           ? err
           : "Could not save diagnostics file.";
+    return { status: "error", message };
+  }
+}
+
+/**
+ * Export Task 03.7 signal-audit aggregates via the native Save dialog.
+ */
+export async function exportSignalAuditToNativeFile(options: {
+  audit: SignalAuditBundle;
+  nowMs?: number;
+  saveFn?: (
+    contents: string,
+    defaultFilename: string,
+  ) => Promise<string | null>;
+}): Promise<SaveSignalAuditResult> {
+  const payload = buildSignalAuditExport({
+    audit: options.audit,
+    nowMs: options.nowMs,
+  });
+  const contents = signalAuditExportJson(payload);
+  const defaultFilename = defaultSignalAuditFilename(payload.exported_at_ms);
+
+  const forbidden = [
+    '"face_landmarks"',
+    '"predictions"',
+    '"betaX"',
+    '"featureNorm"',
+    '"left_iris"',
+    '"right_iris"',
+  ];
+  for (const needle of forbidden) {
+    if (contents.includes(needle)) {
+      return {
+        status: "error",
+        message: `Refusing export: biometric/model field ${needle} must not appear.`,
+      };
+    }
+  }
+
+  try {
+    const path = await nativeSave(contents, defaultFilename, options.saveFn);
+    if (path == null || path === "") {
+      return { status: "cancelled" };
+    }
+    return { status: "saved", path, payload };
+  } catch (err) {
+    const message =
+      err instanceof Error
+        ? err.message
+        : typeof err === "string"
+          ? err
+          : "Could not save signal audit file.";
     return { status: "error", message };
   }
 }

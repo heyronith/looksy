@@ -1,4 +1,8 @@
-import { applyModel, fitCalibrationModel } from "./fitCalibration";
+import {
+  applyModel,
+  fitCalibrationModel,
+  isFitEligibleTargetId,
+} from "./fitCalibration";
 import type { FeatureSubset } from "./featureMasks";
 import { median, percentile } from "./linalg";
 import type {
@@ -14,7 +18,7 @@ function usable(samples: CollectedSample[]): CollectedSample[] {
 
 /**
  * Leave-one-target-out CV over **fit** targets only.
- * Final held-out `val-*` observations must not enter these folds.
+ * Final held-out `val-*` / `revisit-*` observations must not enter these folds.
  * Normalization is fit inside each fold via `fitCalibrationModel`.
  */
 export function targetGroupedCrossValidate(options: {
@@ -25,7 +29,7 @@ export function targetGroupedCrossValidate(options: {
   featureSubset?: FeatureSubset;
 }): TargetGroupedCvSummary {
   const train = usable(
-    options.trainSamples.filter((s) => !s.targetId.startsWith("val-")),
+    options.trainSamples.filter((s) => isFitEligibleTargetId(s.targetId)),
   );
   const byTarget = new Map<string, CollectedSample[]>();
   for (const s of train) {

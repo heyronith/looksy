@@ -63,6 +63,22 @@ Bounds refresh on resize **and** scroll.
   (`mean(key.width) * keyboardPlane.width`). If that measurement is missing →
   **unavailable** (never invent a nominal normalized key width).
 
+## Task 03.7 — Gaze signal audit
+
+After Task 03.6 failed real-webcam feasibility, use **Start signal audit** (not
+another λ sweep):
+
+1. Start tracking so camera WxH is known — audit **freezes** that frame size.
+2. Complete the interleaved randomized plan (fit + revisits + validation).
+3. Review estimator rows: legacy v1 pipeline, v1-vs-v2 under the same regression,
+   minimal iris (eyelid vs eye-width vertical), constant-center baseline,
+   median/P90 in px and key widths, signed H/V bias.
+4. Export aggregate signal-audit JSON (no biometrics). Raw FaceFeatures stay
+   volatile and are cleared after analysis/cancel/fail.
+5. Use defect-hypothesis notes to separate protocol defects from landmark limits.
+
+`revisit-*` and `val-*` never enter fitting or featureNorm.
+
 ## Task 03.6 — Gaze feature correction
 
 - **Gaze-centric iris u/v:** both eyes use image-relative axes (+u right, +v down)

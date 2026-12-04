@@ -1,6 +1,6 @@
 # Roadmap
 
-High-level phases. Task 03.6 (gaze feature correction) is the current feature branch.
+High-level phases. Task 03.7 (gaze signal audit) is the current feature branch.
 
 ## Task 01 — Foundation (merged)
 
@@ -29,13 +29,23 @@ High-level phases. Task 03.6 (gaze feature correction) is the current feature br
 - Optional temporal smoothing probe + latency documentation
 - Opt-in statistics-only diagnostic export; second Mac eval protocol
 
-## Task 03.6 — Gaze feature correction (this work)
+## Task 03.6 — Gaze feature correction (merged)
 
 - Gaze-centric binocular iris u/v (+ eyelid aspect scaling)
 - Train-only basis standardization with persisted norms
 - Iris / head / combined ablation + target-grouped CV (val held out)
 - Feature schema v2 invalidates incompatible saves; fix rejection accounting
-- **Do not** start Task 04 / neural training until real-webcam calibration improves
+- Real-Mac feasibility **failed** — do not λ-sweep again; run signal audit
+
+## Task 03.7 — Gaze signal audit (this work)
+
+- Protocol / mapping / timestamp audit with frozen camera geometry
+- Legacy v1 vs v2 features under identical regression; full v1 pipeline reproduction
+- Minimal binocular iris affine (eyelid-v vs eye-width-v)
+- Randomized interleaved revisits (incl. after validation) for drift
+- Frame-level and per-fixation H/V correlations; signed bias; baseline center
+- Aggregate-only export; volatile raw FaceFeatures cleared after analysis
+- **Do not** start Task 04 / neural training / paid GPU
 
 ## Task 04+ (not started)
 

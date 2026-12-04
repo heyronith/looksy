@@ -575,6 +575,11 @@ select {
   border-style: dashed;
 }
 
+.calibration-target.is-revisit .calibration-target-dot {
+  border-style: dotted;
+  background: rgba(166, 200, 227, 0.35);
+}
+
 .calibration-target.is-current .calibration-target-dot {
   width: 22px;
   height: 22px;
