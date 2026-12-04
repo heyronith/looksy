@@ -8,21 +8,24 @@ import {
   type TrackingSnapshot,
   type TrackingState,
 } from "./types";
+import { VideoFrameSource } from "./videoFrameSource";
 
 export type TrackingControllerOptions = {
-  /** Target landmark inference cadence (ms). */
+  /** Minimum ms between MediaPipe inferences (default ~15 Hz). */
   inferenceIntervalMs?: number;
   onUpdate?: (snapshot: TrackingSnapshot) => void;
 };
 
 /**
  * Orchestrates camera capture + local landmark inference.
- * Lives independently of window visibility so floating-keyboard-only
- * modes can reuse it later without requiring Settings to stay open.
+ *
+ * Start/stop use a monotonically increasing `runId` so late model init,
+ * getUserMedia, or device enumeration cannot resume tracking after Stop/Dispose.
  */
 export class TrackingController {
   private readonly camera = new CameraService();
   private readonly landmarker = new FaceLandmarkerService();
+  private readonly frames = new VideoFrameSource();
   private readonly inferenceIntervalMs: number;
   private readonly onUpdate?: (snapshot: TrackingSnapshot) => void;
 
@@ -34,13 +37,14 @@ export class TrackingController {
   private selectedDeviceId: string | null = null;
   private previewHidden = false;
   private video: HTMLVideoElement | null = null;
-  private rafId: number | null = null;
   private lastInferAt = 0;
   private inferTimestamps: number[] = [];
-  private running = false;
+  /** Active session id; 0 means idle / cancelled. */
+  private runId = 0;
+  private disposed = false;
 
   constructor(options: TrackingControllerOptions = {}) {
-    this.inferenceIntervalMs = options.inferenceIntervalMs ?? 66; // ~15 Hz
+    this.inferenceIntervalMs = options.inferenceIntervalMs ?? 66;
     this.onUpdate = options.onUpdate;
   }
 
@@ -54,6 +58,11 @@ export class TrackingController {
       selectedDeviceId: this.selectedDeviceId,
       previewHidden: this.previewHidden,
     };
+  }
+
+  /** Test helper: current run generation. */
+  getRunId(): number {
+    return this.runId;
   }
 
   setPreviewHidden(hidden: boolean): void {
@@ -76,10 +85,17 @@ export class TrackingController {
     return this.devices;
   }
 
+  private isCurrent(runId: number): boolean {
+    return !this.disposed && this.runId === runId;
+  }
+
   async start(video: HTMLVideoElement): Promise<void> {
-    if (this.running) return;
+    if (this.disposed) return;
+    // Cancel any prior in-flight start before beginning a new one.
+    await this.stopInternal({ emitIdle: false });
+
+    const runId = ++this.runId;
     this.video = video;
-    this.running = true;
     this.error = null;
     this.setState("loading");
 
@@ -87,37 +103,53 @@ export class TrackingController {
       if (!this.landmarker.isReady()) {
         await this.landmarker.init();
       }
+      if (!this.isCurrent(runId)) return;
       this.setState("ready");
 
       const { width, height } = await this.camera.start(video, {
         deviceId: this.selectedDeviceId,
+        isCurrent: () => this.isCurrent(runId),
       });
+      if (!this.isCurrent(runId)) {
+        await this.camera.stop();
+        return;
+      }
+
       this.metrics = {
-        ...this.metrics,
+        ...EMPTY_METRICS,
         cameraWidth: width,
         cameraHeight: height,
-        cameraFps: 0,
-        inferenceFps: 0,
-        latencyMs: 0,
-        faceDetected: false,
-        faceConfidence: null,
       };
 
-      // Labels often appear only after permission grant.
       await this.refreshDevices();
+      if (!this.isCurrent(runId)) {
+        await this.camera.stop();
+        return;
+      }
+
       const track = this.camera.getStream()?.getVideoTracks()[0];
       const settingsId = track?.getSettings().deviceId;
       if (settingsId) this.selectedDeviceId = settingsId;
 
       this.setState("tracking");
-      this.loop();
+      this.frames.start(video, (tick) => this.onDeliveredFrame(runId, tick.now));
     } catch (err) {
-      await this.cleanupResources();
-      this.running = false;
       const name =
         err && typeof err === "object" && "name" in err
           ? String((err as { name: string }).name)
           : "";
+      if (name === "cancelled" || !this.isCurrent(runId)) {
+        // Stop/dispose won the race — stay idle / leave state to stop().
+        if (this.isCurrent(runId)) {
+          this.runId = 0;
+          this.setState("idle");
+        }
+        return;
+      }
+      await this.camera.stop();
+      this.frames.stop();
+      if (!this.isCurrent(runId)) return;
+      this.runId = 0;
       if (name === "permission_denied") {
         this.error = err instanceof Error ? err.message : "Camera permission denied";
         this.setState("permission_denied");
@@ -132,43 +164,44 @@ export class TrackingController {
   }
 
   async stop(): Promise<void> {
-    this.running = false;
-    if (this.rafId !== null) {
-      cancelAnimationFrame(this.rafId);
-      this.rafId = null;
-    }
-    await this.cleanupResources();
-    this.features = null;
-    this.metrics = { ...EMPTY_METRICS };
-    this.error = null;
-    this.setState("idle");
+    await this.stopInternal({ emitIdle: true });
   }
 
-  private async cleanupResources(): Promise<void> {
+  private async stopInternal(opts: { emitIdle: boolean }): Promise<void> {
+    // Invalidate all in-flight start work.
+    this.runId += 1;
+    this.frames.stop();
     await this.camera.stop();
-    // Keep landmarker warm after first load unless closing the controller.
+    this.video = null;
+    this.features = null;
+    this.metrics = { ...EMPTY_METRICS };
+    this.inferTimestamps = [];
+    this.lastInferAt = 0;
+    if (opts.emitIdle) {
+      this.error = null;
+      this.setState("idle");
+    }
   }
 
   async dispose(): Promise<void> {
-    await this.stop();
+    this.disposed = true;
+    await this.stopInternal({ emitIdle: true });
     await this.landmarker.close();
   }
 
-  private loop = (): void => {
-    if (!this.running) return;
-    this.rafId = requestAnimationFrame(this.loop);
-
+  private onDeliveredFrame(runId: number, now: number): void {
+    if (!this.isCurrent(runId)) return;
     const video = this.video;
     if (!video) return;
 
     if (!this.camera.isLive()) {
-      void this.handleDisconnect();
+      void this.handleDisconnect(runId);
       return;
     }
 
-    const now = performance.now();
-    this.metrics.cameraFps = this.camera.noteFrame(now);
+    this.metrics.cameraFps = this.frames.getCameraFps(now);
 
+    // Throttle inference; still skip if same frame was already handled via RVFC.
     if (now - this.lastInferAt < this.inferenceIntervalMs) {
       this.emit();
       return;
@@ -178,6 +211,7 @@ export class TrackingController {
     const t0 = performance.now();
     try {
       const features = this.landmarker.detect(video, now);
+      if (!this.isCurrent(runId)) return;
       const latency = performance.now() - t0;
       this.metrics.latencyMs = Math.round(latency * 10) / 10;
       this.inferTimestamps.push(now);
@@ -199,19 +233,19 @@ export class TrackingController {
         else this.emit();
       }
     } catch (err) {
+      if (!this.isCurrent(runId)) return;
       this.error = err instanceof Error ? err.message : String(err);
-      this.setState("model_error");
-      this.running = false;
+      this.runId = 0;
+      this.frames.stop();
       void this.camera.stop();
+      this.setState("model_error");
     }
-  };
+  }
 
-  private async handleDisconnect(): Promise<void> {
-    this.running = false;
-    if (this.rafId !== null) {
-      cancelAnimationFrame(this.rafId);
-      this.rafId = null;
-    }
+  private async handleDisconnect(runId: number): Promise<void> {
+    if (!this.isCurrent(runId)) return;
+    this.runId = 0;
+    this.frames.stop();
     await this.camera.stop();
     this.features = null;
     this.error = "Camera disconnected";

@@ -483,6 +483,7 @@ select {
   width: 100%;
   height: 100%;
   pointer-events: none;
+  /* Sized explicitly in JS to match the preview box; keep cover-aligned. */
 }
 
 .tracking-preview--hidden-video .tracking-video {

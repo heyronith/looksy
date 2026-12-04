@@ -51,7 +51,8 @@ describe("CameraService", () => {
 
     const camera = new CameraService();
     const size = await camera.start(video, { deviceId: "cam-1" });
-    expect(size).toEqual({ width: 640, height: 360 });
+    expect(size.width).toBe(640);
+    expect(size.height).toBe(360);
     expect(getUserMedia).toHaveBeenCalledWith(
       expect.objectContaining({ audio: false }),
     );
@@ -77,6 +78,38 @@ describe("CameraService", () => {
     } as unknown as HTMLVideoElement;
     const camera = new CameraService();
     await expect(camera.start(video)).rejects.toMatchObject({ name: "permission_denied" });
+  });
+
+  it("releases late streams when start is cancelled mid getUserMedia", async () => {
+    const track = mockTrack();
+    const stream = mockStream([track]);
+    let resolveGum!: (s: MediaStream) => void;
+    const gumPromise = new Promise<MediaStream>((resolve) => {
+      resolveGum = resolve;
+    });
+    vi.stubGlobal("navigator", {
+      mediaDevices: {
+        getUserMedia: vi.fn().mockReturnValue(gumPromise),
+      },
+    });
+
+    const video = {
+      srcObject: null as MediaStream | null,
+      muted: false,
+      playsInline: false,
+      videoWidth: 640,
+      videoHeight: 360,
+      play: vi.fn().mockResolvedValue(undefined),
+      pause: vi.fn(),
+    } as unknown as HTMLVideoElement;
+
+    const camera = new CameraService();
+    const startPromise = camera.start(video);
+    await camera.stop();
+    resolveGum(stream);
+    await expect(startPromise).rejects.toMatchObject({ name: "cancelled" });
+    expect(track.stop).toHaveBeenCalled();
+    expect(camera.getStream()).toBeNull();
   });
 
   it("lists videoinput devices only", async () => {

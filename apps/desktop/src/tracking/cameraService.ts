@@ -5,12 +5,25 @@ export type CameraStartOptions = {
   /** Prefer 1280x720 when the device supports it. */
   width?: number;
   height?: number;
+  /**
+   * Optional generation token from TrackingController.
+   * If the token is stale when getUserMedia resolves, the stream is stopped immediately.
+   */
+  isCurrent?: () => boolean;
 };
+
+function stopStream(stream: MediaStream | null | undefined): void {
+  if (!stream) return;
+  for (const track of stream.getTracks()) {
+    track.stop();
+  }
+}
 
 export class CameraService {
   private stream: MediaStream | null = null;
   private video: HTMLVideoElement | null = null;
-  private frameTimestamps: number[] = [];
+  /** Bumped by start (claim) and stop (cancel). */
+  private startEpoch = 0;
 
   getStream(): MediaStream | null {
     return this.stream;
@@ -18,6 +31,10 @@ export class CameraService {
 
   getVideoElement(): HTMLVideoElement | null {
     return this.video;
+  }
+
+  getStartEpoch(): number {
+    return this.startEpoch;
   }
 
   async listDevices(): Promise<CameraDeviceInfo[]> {
@@ -35,18 +52,25 @@ export class CameraService {
 
   /**
    * Start webcam video only — never requests microphone audio.
+   * Late-arriving streams after stop/dispose are released immediately.
    */
   async start(
     video: HTMLVideoElement,
     options: CameraStartOptions = {},
-  ): Promise<{ width: number; height: number }> {
+  ): Promise<{ width: number; height: number; epoch: number }> {
     if (!navigator.mediaDevices?.getUserMedia) {
       throw Object.assign(new Error("getUserMedia is unavailable"), {
         name: "NotSupportedError",
       });
     }
 
-    await this.stop();
+    // Invalidate any prior in-flight start, then claim this generation.
+    this.startEpoch += 1;
+    const epoch = this.startEpoch;
+    await this.teardownMedia();
+
+    const stillCurrent = () =>
+      this.startEpoch === epoch && (options.isCurrent ? options.isCurrent() : true);
 
     const constraints: MediaStreamConstraints = {
       audio: false,
@@ -62,6 +86,11 @@ export class CameraService {
     try {
       stream = await navigator.mediaDevices.getUserMedia(constraints);
     } catch (err) {
+      if (!stillCurrent()) {
+        throw Object.assign(new Error("Camera start cancelled"), {
+          name: "cancelled",
+        });
+      }
       const name =
         err instanceof DOMException || err instanceof Error ? err.name : "";
       if (name === "NotAllowedError" || name === "PermissionDeniedError") {
@@ -85,23 +114,25 @@ export class CameraService {
       );
     }
 
-    // Drop any accidental audio tracks (should never be requested).
     for (const track of stream.getAudioTracks()) {
       track.stop();
       stream.removeTrack(track);
     }
 
+    if (!stillCurrent()) {
+      stopStream(stream);
+      throw Object.assign(new Error("Camera start cancelled"), {
+        name: "cancelled",
+      });
+    }
+
     const videoTrack = stream.getVideoTracks()[0];
     if (!videoTrack) {
-      stream.getTracks().forEach((t) => t.stop());
+      stopStream(stream);
       throw Object.assign(new Error("Camera stream has no video track"), {
         name: "device_error",
       });
     }
-
-    videoTrack.addEventListener("ended", () => {
-      // Disconnection is surfaced on the next poll via track.readyState.
-    });
 
     this.stream = stream;
     this.video = video;
@@ -110,18 +141,16 @@ export class CameraService {
     video.playsInline = true;
     await video.play();
 
+    if (!stillCurrent()) {
+      await this.teardownMedia();
+      throw Object.assign(new Error("Camera start cancelled"), {
+        name: "cancelled",
+      });
+    }
+
     const width = video.videoWidth || videoTrack.getSettings().width || 0;
     const height = video.videoHeight || videoTrack.getSettings().height || 0;
-    this.frameTimestamps = [];
-    return { width, height };
-  }
-
-  /** Call once per displayed/processed frame to estimate camera FPS. */
-  noteFrame(now = performance.now()): number {
-    this.frameTimestamps.push(now);
-    const cutoff = now - 1000;
-    this.frameTimestamps = this.frameTimestamps.filter((t) => t >= cutoff);
-    return this.frameTimestamps.length;
+    return { width, height, epoch };
   }
 
   isLive(): boolean {
@@ -130,17 +159,19 @@ export class CameraService {
   }
 
   async stop(): Promise<void> {
+    this.startEpoch += 1;
+    await this.teardownMedia();
+  }
+
+  private async teardownMedia(): Promise<void> {
     if (this.video) {
       this.video.pause();
       this.video.srcObject = null;
       this.video = null;
     }
     if (this.stream) {
-      for (const track of this.stream.getTracks()) {
-        track.stop();
-      }
+      stopStream(this.stream);
       this.stream = null;
     }
-    this.frameTimestamps = [];
   }
 }

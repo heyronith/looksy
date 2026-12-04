@@ -34,8 +34,10 @@ type Props = {
 
 export function TrackingPanel({ onStateChange }: Props) {
   const videoRef = useRef<HTMLVideoElement>(null);
+  const previewRef = useRef<HTMLDivElement>(null);
   const controllerRef = useRef<TrackingController | null>(null);
   const [snap, setSnap] = useState<TrackingSnapshot>(initialSnapshot);
+  const [displaySize, setDisplaySize] = useState({ width: 640, height: 360 });
 
   const emitState = useEffectEvent((state: TrackingState) => {
     onStateChange?.(state);
@@ -56,6 +58,22 @@ export function TrackingPanel({ onStateChange }: Props) {
     };
   }, []);
 
+  useEffect(() => {
+    const el = previewRef.current;
+    if (!el) return;
+    const update = () => {
+      const rect = el.getBoundingClientRect();
+      setDisplaySize({
+        width: Math.max(1, Math.round(rect.width)),
+        height: Math.max(1, Math.round(rect.height)),
+      });
+    };
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
   const active =
     snap.state === "loading" ||
     snap.state === "ready" ||
@@ -74,6 +92,10 @@ export function TrackingPanel({ onStateChange }: Props) {
   }
 
   const { metrics } = snap;
+  const videoSize = {
+    width: metrics.cameraWidth || 640,
+    height: metrics.cameraHeight || 360,
+  };
 
   return (
     <section className="panel tracking-panel" aria-labelledby="tracking-heading">
@@ -87,6 +109,7 @@ export function TrackingPanel({ onStateChange }: Props) {
       <div className="tracking-layout">
         <div className="tracking-preview-wrap">
           <div
+            ref={previewRef}
             className={`tracking-preview${snap.previewHidden ? " tracking-preview--hidden-video" : ""}`}
           >
             <video
@@ -97,8 +120,8 @@ export function TrackingPanel({ onStateChange }: Props) {
               aria-label="Webcam preview"
             />
             <LandmarkOverlay
-              width={metrics.cameraWidth || 640}
-              height={metrics.cameraHeight || 360}
+              videoSize={videoSize}
+              displaySize={displaySize}
               features={snap.features}
             />
             {snap.previewHidden ? (
@@ -108,7 +131,8 @@ export function TrackingPanel({ onStateChange }: Props) {
             ) : null}
           </div>
           <p className="fine-print tracking-legend">
-            Mesh = face · Lavender = eye contours · Bright = iris (when available)
+            Mesh = face · Lavender = eye contours · Bright = iris (when available).
+            Overlay uses the same cover-fit + mirror transform as the video.
           </p>
         </div>
 
@@ -181,7 +205,7 @@ export function TrackingPanel({ onStateChange }: Props) {
               <dd>{active ? metrics.inferenceFps.toFixed(0) : "—"}</dd>
             </div>
             <div>
-              <dt>Latency</dt>
+              <dt>Inference latency</dt>
               <dd>{active ? `${metrics.latencyMs.toFixed(1)} ms` : "—"}</dd>
             </div>
             <div>
@@ -198,7 +222,7 @@ export function TrackingPanel({ onStateChange }: Props) {
               </dd>
             </div>
             <div>
-              <dt>Head pose</dt>
+              <dt>Head pose (experimental)</dt>
               <dd>
                 {snap.features?.head_pose
                   ? `y ${snap.features.head_pose.yaw.toFixed(0)}° · p ${snap.features.head_pose.pitch.toFixed(0)}° · r ${snap.features.head_pose.roll.toFixed(0)}°`
@@ -206,6 +230,10 @@ export function TrackingPanel({ onStateChange }: Props) {
               </dd>
             </div>
           </dl>
+          <p className="fine-print">
+            Camera FPS counts delivered media frames (not UI rAF). Head-pose Euler
+            angles are heuristic/experimental — not calibrated.
+          </p>
 
           {snap.error ? (
             <p className="error-text" role="alert">

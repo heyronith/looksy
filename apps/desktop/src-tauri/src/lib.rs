@@ -1,7 +1,7 @@
 //! Looksy desktop shell — window management, camera permission policy, core IPC.
 //!
-//! Camera access is requested only from the trusted app webview origin via
-//! getUserMedia (video only). Microphone and other media permissions are denied.
+//! Camera permission is granted only to the trusted **main** Settings webview.
+//! The floating keyboard webview is denied camera (and all other media) by default.
 
 use looksy_core::{qwerty_us_v1, AppInfo, KeyboardLayoutV1};
 use tauri::{
@@ -61,18 +61,29 @@ fn keyboard_window(app: &AppHandle) -> Result<tauri::WebviewWindow, String> {
         .ok_or_else(|| "keyboard window not found".to_string())
 }
 
-fn camera_only_permission(_webview: tauri::Webview, kind: PermissionKind) -> PermissionResponse {
+/// Allow camera only for the Settings (`main`) webview label.
+///
+/// Platform notes:
+/// - Handlers are registered per-window at creation; keyboard uses a deny-all handler.
+/// - `webview.label()` is an additional guard if a request is routed unexpectedly.
+/// - This is **not** a full URL/origin ACL: Tauri loads the trusted app bundle.
+///   Untrusted remote navigation is not enabled. If a future task allows external
+///   URLs, add explicit origin checks before granting Camera.
+fn main_camera_permission(webview: tauri::Webview, kind: PermissionKind) -> PermissionResponse {
+    if webview.label() != MAIN_LABEL {
+        return PermissionResponse::Deny;
+    }
     match kind {
         PermissionKind::Camera => PermissionResponse::Allow,
-        // Never grant microphone or other capture capabilities.
-        PermissionKind::Microphone
-        | PermissionKind::DisplayCapture
-        | PermissionKind::Geolocation
-        | PermissionKind::Notifications
-        | PermissionKind::ClipboardRead
-        | PermissionKind::Other => PermissionResponse::Deny,
         _ => PermissionResponse::Deny,
     }
+}
+
+fn deny_all_media_permission(
+    _webview: tauri::Webview,
+    _kind: PermissionKind,
+) -> PermissionResponse {
+    PermissionResponse::Deny
 }
 
 fn create_windows(app: &AppHandle) -> tauri::Result<()> {
@@ -83,7 +94,7 @@ fn create_windows(app: &AppHandle) -> tauri::Result<()> {
         .resizable(true)
         .focused(true)
         .visible(true)
-        .on_permission_request(camera_only_permission)
+        .on_permission_request(main_camera_permission)
         .build()?;
 
     WebviewWindowBuilder::new(
@@ -99,7 +110,8 @@ fn create_windows(app: &AppHandle) -> tauri::Result<()> {
     .skip_taskbar(true)
     .focused(false)
     .visible(false)
-    .on_permission_request(camera_only_permission)
+    // Floating keyboard must not receive camera (or other media) permission.
+    .on_permission_request(deny_all_media_permission)
     .build()?;
 
     Ok(())
