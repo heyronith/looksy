@@ -28,6 +28,7 @@ export type HeadPoseExportV1 = {
     rejectionCoverage: HeadPoseBundle["rejectionCoverage"];
     poseBlockStats: HeadPoseBundle["poseBlockStats"];
     trainPoseCoverage: HeadPoseBundle["trainPoseCoverage"];
+    fixationPoseAchievements: HeadPoseBundle["fixationPoseAchievements"];
     estimators: HeadPoseBundle["estimators"];
     blockAccuracy: HeadPoseBundle["blockAccuracy"];
     matchedPoseShifts: HeadPoseBundle["matchedPoseShifts"];
@@ -65,6 +66,9 @@ export function allowlistHeadPose(
     rejectionCoverage: cloneAggregate(bundle.rejectionCoverage),
     poseBlockStats: cloneAggregate(bundle.poseBlockStats),
     trainPoseCoverage: cloneAggregate(bundle.trainPoseCoverage),
+    fixationPoseAchievements: cloneAggregate(
+      bundle.fixationPoseAchievements,
+    ),
     estimators: cloneAggregate(bundle.estimators),
     blockAccuracy: cloneAggregate(bundle.blockAccuracy),
     matchedPoseShifts: cloneAggregate(bundle.matchedPoseShifts),
@@ -94,7 +98,7 @@ export function buildHeadPoseExport(options: {
       includes_sample_predictions: false,
       includes_face_features: false,
       note:
-        "Aggregate protocol, pose-coverage, estimator, matched-shift, repeatability, and sensitivity summaries only. Raw FaceFeatures, landmarks, norms, and coefficients are never exported.",
+        "Aggregate protocol, pose-coverage, per-fixation pose achievement, estimator, matched-shift, repeatability, and sensitivity summaries only. Raw FaceFeatures, landmarks, norms, and coefficients are never exported.",
     },
     experiment: allowlistHeadPose(options.bundle),
   };

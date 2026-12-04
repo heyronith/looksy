@@ -47,7 +47,9 @@ export * from "./headPoseAffine";
 export * from "./headPoseTypes";
 export {
   analyzeHeadPoseCompensation,
+  assessTrainDesignConditioning,
   fitPrimaryHeadPoseModels,
+  MIN_DESIGN_SINGULAR_RATIO,
   MIN_TRAIN_POSE_SPAN_DEG,
   type RawHeadPoseObservation,
 } from "./headPoseCompensation";

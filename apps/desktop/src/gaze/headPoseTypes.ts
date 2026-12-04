@@ -44,9 +44,41 @@ export type PoseBlockStats = {
   deltaPitchVsNeutralTrain: number | null;
 };
 
+/** Per-fixation achieved head orientation (aggregate means only). */
+export type FixationPoseAchievement = {
+  targetId: string;
+  blockId: string;
+  role: PoseBlockStats["role"];
+  headCue: string | null;
+  observationCount: number;
+  meanYaw: number | null;
+  meanPitch: number | null;
+  /** Matched neutral_train target id at the same screen location, when known. */
+  matchedNeutralTargetId: string | null;
+  deltaYawVsMatchedNeutral: number | null;
+  deltaPitchVsMatchedNeutral: number | null;
+};
+
+/** Unregularized standardized design condition on eligible shared train rows. */
+export type TrainDesignConditioning = {
+  featureNames: readonly ["u", "v", "yaw", "pitch"];
+  sampleCount: number;
+  /** Singular values of column-standardized [u,v,yaw,pitch], descending. */
+  singularValues: number[];
+  /** σ_min / σ_max of the standardized design (null if undefined). */
+  minSingularRatio: number | null;
+  minSingularRatioThreshold: number;
+  numericalRank: number;
+  expectedRank: 4;
+  wellConditioned: boolean;
+  note: string;
+};
+
 export type TrainPoseCoverage = {
   /** Experimental proxy: measured head yaw/pitch, not optical gaze. */
   poseIsExperimentalProxy: true;
+  /** Same explicit membership as primary fit (cal-/train- ids in train blocks). */
+  trainSampleCount: number;
   trainFixationCount: number;
   yawMin: number | null;
   yawMax: number | null;
@@ -55,6 +87,12 @@ export type TrainPoseCoverage = {
   yawSpan: number | null;
   pitchSpan: number | null;
   minSpanDegrees: number;
+  design: TrainDesignConditioning;
+  /** Independent head-test fixation yaw/pitch span (achieved, not cues). */
+  testFixationCount: number;
+  testYawSpan: number | null;
+  testPitchSpan: number | null;
+  testPoseSufficient: boolean;
   sufficient: boolean;
   unavailableReason: string | null;
   notes: string[];
@@ -123,6 +161,8 @@ export type HeadRepeatabilitySummary = {
 export type HeadPoseSensitivity = {
   estimatorId: HeadPoseEstimatorId;
   available: boolean;
+  /** Both head-test and late-neutral errors use fixation-level means. */
+  errorAggregation: "fixation_mean";
   /** Fixation-level exploratory: mean signed dy vs mean pitch on head TEST fixations. */
   signedDyVsPitchCorr: number | null;
   signedDyVsPitchFixationCount: number;
@@ -150,6 +190,7 @@ export type HeadPoseBundle = {
   rejectionCoverage: RejectionCoverageCompare[];
   poseBlockStats: PoseBlockStats[];
   trainPoseCoverage: TrainPoseCoverage;
+  fixationPoseAchievements: FixationPoseAchievement[];
   estimators: HeadPoseEstimatorRow[];
   blockAccuracy: HeadBlockAccuracyRow[];
   matchedPoseShifts: MatchedPoseShiftRow[];

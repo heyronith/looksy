@@ -2,10 +2,13 @@ import { describe, expect, it } from "vitest";
 import { isFitEligibleTargetId } from "./fitCalibration";
 import {
   analyzeHeadPoseCompensation,
+  assessTrainDesignConditioning,
   fitPrimaryHeadPoseModels,
+  MIN_DESIGN_SINGULAR_RATIO,
   MIN_TRAIN_POSE_SPAN_DEG,
   type RawHeadPoseObservation,
 } from "./headPoseCompensation";
+import type { HeadPoseFeatures } from "./headPoseAffine";
 import {
   allowlistHeadPose,
   buildHeadPoseExport,
@@ -88,7 +91,7 @@ function poseForBlock(
 /** UV corrupted by known independent yaw/pitch nuisance (recovery fixture). */
 function makeRecoveryRaw(
   seed = 309,
-  options?: { degeneratePose?: boolean },
+  options?: { degeneratePose?: boolean; collinearYawPitch?: boolean },
 ): {
   raw: RawHeadPoseObservation[];
   targets: ReturnType<typeof headPosePlan>;
@@ -102,9 +105,15 @@ function makeRecoveryRaw(
     const displayed = t;
     const settleEnds = displayed + 600;
     t = settleEnds + 100;
-    const pose = options?.degeneratePose
+    let pose = options?.degeneratePose
       ? { yaw: 0, pitch: 0 }
       : poseForBlock(target.blockId);
+    if (options?.collinearYawPitch && !options.degeneratePose) {
+      // Non-constant but collinear: pitch := yaw (both spans large).
+      const amp =
+        pose.yaw !== 0 ? pose.yaw : pose.pitch !== 0 ? pose.pitch : 0;
+      pose = { yaw: amp, pitch: amp };
+    }
     for (let k = 0; k < 3; k += 1) {
       // True gaze UV from target; observed UV += known pose nuisance.
       const uTrue = target.x - 0.5;
@@ -209,11 +218,24 @@ describe("Task 03.9 head-pose compensation", () => {
         .trainSampleCount!,
     );
     expect(bundle.trainPoseCoverage.sufficient).toBe(true);
+    expect(bundle.trainPoseCoverage.design.wellConditioned).toBe(true);
+    expect(bundle.trainPoseCoverage.trainSampleCount).toBe(
+      primary[0]!.trainSampleCount,
+    );
     expect(bundle.trainPoseCoverage.yawSpan!).toBeGreaterThanOrEqual(
       MIN_TRAIN_POSE_SPAN_DEG,
     );
     expect(bundle.trainPoseCoverage.pitchSpan!).toBeGreaterThanOrEqual(
       MIN_TRAIN_POSE_SPAN_DEG,
+    );
+    expect(bundle.trainPoseCoverage.testPoseSufficient).toBe(true);
+    expect(bundle.fixationPoseAchievements.length).toBeGreaterThan(20);
+    const poseTestFix = bundle.fixationPoseAchievements.find((f) =>
+      f.blockId.startsWith("test_pitch"),
+    )!;
+    expect(poseTestFix.matchedNeutralTargetId).toBeTruthy();
+    expect(Math.abs(poseTestFix.deltaPitchVsMatchedNeutral!)).toBeGreaterThan(
+      5,
     );
     expect(bundle.protocol.totalRejected).toBe(1);
     expect(bundle.matchedPoseShiftSummaries.length).toBe(3);
@@ -221,7 +243,11 @@ describe("Task 03.9 head-pose compensation", () => {
     expect(
       bundle.headPoseSensitivity
         .filter((s) => s.available)
-        .every((s) => s.signedDyVsPitchFixationCount > 0),
+        .every(
+          (s) =>
+            s.errorAggregation === "fixation_mean" &&
+            s.signedDyVsPitchFixationCount > 0,
+        ),
     ).toBe(true);
     expect(bundle.notes.some((n) => n.includes("no λ sweep"))).toBe(true);
   });
@@ -276,6 +302,93 @@ describe("Task 03.9 head-pose compensation", () => {
         .filter((e) => e.trainSet === "pose_diverse")
         .every((e) => e.available === false),
     ).toBe(true);
+  });
+
+  it("flags non-constant collinear yaw/pitch as ill-conditioned design", () => {
+    const { raw, targets } = makeRecoveryRaw(19, { collinearYawPitch: true });
+    const bundle = analyzeHeadPoseCompensation({
+      raw,
+      targets,
+      frozenPlane: { left: 0, top: 0, width: 800, height: 450 },
+      frozenCameraFrame: { widthPx: 1280, heightPx: 720 },
+      experimentSeed: 19,
+      dataSource: "synthetic_fixture",
+    });
+    // Spans can still clear the 8° gate while columns remain collinear.
+    expect(bundle.trainPoseCoverage.yawSpan!).toBeGreaterThanOrEqual(
+      MIN_TRAIN_POSE_SPAN_DEG,
+    );
+    expect(bundle.trainPoseCoverage.pitchSpan!).toBeGreaterThanOrEqual(
+      MIN_TRAIN_POSE_SPAN_DEG,
+    );
+    expect(bundle.trainPoseCoverage.design.wellConditioned).toBe(false);
+    expect(bundle.trainPoseCoverage.design.minSingularRatio!).toBeLessThan(
+      MIN_DESIGN_SINGULAR_RATIO,
+    );
+    expect(bundle.trainPoseCoverage.sufficient).toBe(false);
+    expect(bundle.trainPoseCoverage.unavailableReason).toMatch(
+      /nonidentifiable|Ill-conditioned|rank/i,
+    );
+    expect(
+      bundle.estimators
+        .filter((e) => e.trainSet === "pose_diverse")
+        .every((e) => e.available === false),
+    ).toBe(true);
+
+    const collinearFeats: HeadPoseFeatures[] = Array.from(
+      { length: 20 },
+      (_, i) => {
+        const a = (i - 10) * 2;
+        return {
+          u: (i % 5) * 0.1,
+          v: (i % 3) * 0.05,
+          yaw: a,
+          pitch: a,
+          note: "collinear",
+        };
+      },
+    );
+    const diag = assessTrainDesignConditioning(collinearFeats);
+    expect(diag.wellConditioned).toBe(false);
+    expect(diag.numericalRank).toBeLessThan(4);
+  });
+
+  it("aggregates head-test and late-neutral errors at fixation level", () => {
+    const { raw, targets } = makeRaw(21);
+    // Duplicate late-neutral frames with one large outlier frame per fixation —
+    // frame-level median would be pulled differently than fixation-mean median.
+    const late = raw.filter((o) => o.blockId === "test_neutral_late");
+    for (const o of late) {
+      raw.push({
+        ...o,
+        face: meshForGaze(2.5, 2.5, o.featureTimestampMs + 1, {
+          yaw: 0,
+          pitch: 0,
+        }),
+        acceptedAtMs: o.acceptedAtMs + 1,
+        featureTimestampMs: o.featureTimestampMs + 1,
+      });
+    }
+    const bundle = analyzeHeadPoseCompensation({
+      raw,
+      targets,
+      frozenPlane: { left: 0, top: 0, width: 800, height: 450 },
+      frozenCameraFrame: { widthPx: 1280, heightPx: 720 },
+      experimentSeed: 21,
+      dataSource: "synthetic_fixture",
+    });
+    for (const s of bundle.headPoseSensitivity.filter((x) => x.available)) {
+      expect(s.errorAggregation).toBe("fixation_mean");
+      expect(s.notes.some((n) => n.includes("fixation-level mean"))).toBe(
+        true,
+      );
+      expect(s.headTestMedianPx).not.toBeNull();
+      expect(s.lateNeutralMedianPx).not.toBeNull();
+      expect(s.headMinusLateNeutralMedianPx).toBeCloseTo(
+        s.headTestMedianPx! - s.lateNeutralMedianPx!,
+        6,
+      );
+    }
   });
 
   it("keeps coefficients/norm unchanged when test and val features are perturbed", () => {
@@ -352,6 +465,7 @@ describe("Task 03.9 head-pose compensation", () => {
     );
     const allowed = allowlistHeadPose(bundle);
     expect(Object.keys(allowed)).toContain("trainPoseCoverage");
+    expect(Object.keys(allowed)).toContain("fixationPoseAchievements");
     expect(Object.keys(allowed)).toContain("matchedPoseShifts");
     expect(Object.keys(allowed)).not.toContain("raw");
     expect(json).not.toMatch(/face_landmarks/);
@@ -359,6 +473,8 @@ describe("Task 03.9 head-pose compensation", () => {
     expect(json).not.toMatch(/betaX/);
     expect(json).toMatch(/"headPoseSensitivity"/);
     expect(json).toMatch(/"trainPoseCoverage"/);
+    expect(json).toMatch(/"fixationPoseAchievements"/);
+    expect(json).toMatch(/"minSingularRatio"/);
     expect(json).toMatch(/"protocol"/);
   });
 

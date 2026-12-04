@@ -56,7 +56,9 @@ export function HeadPosePanel({ bundle }: Props) {
 
       <h4 className="diag-heading">Train pose coverage (experimental proxy)</h4>
       <pre className="accuracy-report" aria-label="Train pose coverage">
-        {`sufficient ${cov.sufficient ? "Y" : "N"} · yawSpan ${fmt(cov.yawSpan)}° · pitchSpan ${fmt(cov.pitchSpan)}° · min ${cov.minSpanDegrees}° · fixations ${cov.trainFixationCount}${
+        {`sufficient ${cov.sufficient ? "Y" : "N"} · yawSpan ${fmt(cov.yawSpan)}° · pitchSpan ${fmt(cov.pitchSpan)}° · min ${cov.minSpanDegrees}° · trainFix ${cov.trainFixationCount} · rows ${cov.trainSampleCount}
+design σmin/σmax ${cov.design.minSingularRatio == null ? "—" : cov.design.minSingularRatio.toExponential(2)} · rank ${cov.design.numericalRank}/${cov.design.expectedRank} · wellCond ${cov.design.wellConditioned ? "Y" : "N"}
+testPose ok ${cov.testPoseSufficient ? "Y" : "N"} · testYawSpan ${fmt(cov.testYawSpan)}° · testPitchSpan ${fmt(cov.testPitchSpan)}° · fixations exported ${bundle.fixationPoseAchievements.length}${
           cov.unavailableReason ? `\n${cov.unavailableReason}` : ""
         }`}
       </pre>
