@@ -36,12 +36,13 @@ function usable(samples: CollectedSample[]): CollectedSample[] {
   return samples.filter((s) => s.features.validity === "valid" && s.features.vector);
 }
 
-/** Fit/norm must never see held-out validation or revisit probes. */
+/** Fit/norm must never see held-out validation, revisit, late, or test probes. */
 export function isFitEligibleTargetId(targetId: string): boolean {
   return (
     !targetId.startsWith("val-") &&
     !targetId.startsWith("revisit-") &&
-    !targetId.startsWith("late-")
+    !targetId.startsWith("late-") &&
+    !targetId.startsWith("test-")
   );
 }
 

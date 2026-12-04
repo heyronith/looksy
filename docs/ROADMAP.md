@@ -1,6 +1,6 @@
 # Roadmap
 
-High-level phases. Task 03.8 (stable gaze estimator) is the current feature branch.
+High-level phases. Task 03.9 (head-pose compensation) is under research-lead review.
 
 ## Task 01 — Foundation (merged)
 
@@ -46,7 +46,7 @@ High-level phases. Task 03.8 (stable gaze estimator) is the current feature bran
 - Frame-level and per-fixation H/V correlations; signed bias; baseline center
 - Aggregate-only export; volatile raw FaceFeatures cleared after analysis
 
-## Task 03.8 — Stable gaze estimator (this work)
+## Task 03.8 — Stable gaze estimator (merged)
 
 - Retain legacy v1 pipeline as control
 - Eye-width-normalized binocular iris + train-only UV standardization
@@ -56,6 +56,14 @@ High-level phases. Task 03.8 (stable gaze estimator) is the current feature bran
 - Head-pose and eyelid openness as drift covariates (aggregates only)
 - Untouched `val-*` evaluation; late/revisit never enter fit or norm
 - Aggregate-only export; offline; volatile raw cleared after analysis
+
+## Task 03.9 — Head-pose compensation
+
+- Primary control/candidate: UV-only vs UV+yaw/pitch on identical pose-diverse train
+- Pose-diverse `train-*` blocks + independent `test-*` + late neutral + untouched `val-*`
+- Measure achieved yaw/pitch coverage; flag insufficient train span as uninterpretable
+- Matched neutral→pose shifts vs within-visit dispersion; fixation-level sensitivity
+- Preserve Task 03.7 protocol diagnostics; aggregate-only export
 - **Do not** start Task 04 / neural training / paid GPU
 
 ## Task 04+ (not started)

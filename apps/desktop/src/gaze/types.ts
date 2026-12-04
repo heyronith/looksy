@@ -88,10 +88,15 @@ export type CalibrationTarget = {
    */
   revisitOf?: string;
   /**
-   * Optional time-separated fixation block id (Task 03.8).
-   * Late-block / revisit observations must never enter fitting or featureNorm.
+   * Optional time-separated fixation block id (Task 03.8 / 03.9).
+   * Late-block / revisit / test observations must never enter fitting or featureNorm.
    */
   blockId?: string;
+  /**
+   * Operator cue for controlled head orientation during presentation (Task 03.9).
+   * Descriptive only — never used as a fit label or adaptive correction target.
+   */
+  headCue?: string;
 };
 
 export type CollectedSample = {
