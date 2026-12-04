@@ -2,6 +2,7 @@ import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { DiagnosticsPanel } from "./DiagnosticsPanel";
 import { GazePreview } from "./GazePreview";
 import { SignalAuditPanel } from "./SignalAuditPanel";
+import { StableGazePanel } from "./StableGazePanel";
 import {
   CalibrationSession,
   type SessionSnapshot,
@@ -10,6 +11,10 @@ import {
   SignalAuditSession,
   type AuditSessionSnapshot,
 } from "../gaze/signalAuditSession";
+import {
+  StableGazeSession,
+  type StableGazeSessionSnapshot,
+} from "../gaze/stableGazeSession";
 import { measureTargetAgainstFrozenPlane } from "../gaze/signalAudit";
 import { estimateGaze } from "../gaze/gazeEstimator";
 import {
@@ -87,6 +92,39 @@ const emptyAudit: AuditSessionSnapshot = {
   requiresRestart: false,
 };
 
+const emptyStable: StableGazeSessionSnapshot = {
+  phase: "idle",
+  mode: "stable_gaze",
+  targets: [],
+  index: 0,
+  current: null,
+  collected: 0,
+  needed: 8,
+  rejectedForPoint: 0,
+  settleRemainingMs: 0,
+  awaitingDisplay: false,
+  message: null,
+  bundle: null,
+  progress: 0,
+  frozenPlane: null,
+  frozenCameraFrame: null,
+  experimentSeed: 0,
+  rawObservationCount: 0,
+  requiresRestart: false,
+};
+
+type RunMode = "calibration" | "audit" | "stable";
+
+function isCollectingPhase(phase: string): boolean {
+  return (
+    phase === "settling" ||
+    phase === "point_collecting" ||
+    phase === "point_failed" ||
+    phase === "analyzing" ||
+    phase === "fitting"
+  );
+}
+
 function observeBounds(
   el: Element,
   onBounds: (b: PlaneBounds) => void,
@@ -129,10 +167,19 @@ export function CalibrationPanel({
       minSampleSpacingMs: 80,
     }),
   );
+  const stableRef = useRef(
+    new StableGazeSession({
+      samplesPerPoint: 8,
+      settleMs: 600,
+      minSampleSpacingMs: 80,
+    }),
+  );
   const [session, setSession] = useState<SessionSnapshot>(emptySession);
   const [auditSession, setAuditSession] =
     useState<AuditSessionSnapshot>(emptyAudit);
-  const [runMode, setRunMode] = useState<"calibration" | "audit">("calibration");
+  const [stableSession, setStableSession] =
+    useState<StableGazeSessionSnapshot>(emptyStable);
+  const [runMode, setRunMode] = useState<RunMode>("calibration");
   const [model, setModel] = useState<CalibrationModelV1 | null>(
     () => loadCalibrationLocally()?.model ?? null,
   );
@@ -172,6 +219,7 @@ export function CalibrationPanel({
       setCalibrationPlane(bounds);
       sessionRef.current.setPlane(bounds);
       setAuditSession(auditRef.current.setPlane(bounds));
+      setStableSession(stableRef.current.setPlane(bounds));
     });
   }, []);
 
@@ -181,6 +229,7 @@ export function CalibrationPanel({
     return observeBounds(planeEl, (bounds) => {
       setKeyboardPlane(bounds);
       auditRef.current.setKeyboardPlane(bounds);
+      stableRef.current.setKeyboardPlane(bounds);
     });
   }, [keyboardHostEl, layout]);
 
@@ -192,6 +241,7 @@ export function CalibrationPanel({
       inferenceLatencyMs: metrics.latencyMs || null,
     });
     auditRef.current.setMeanKeyWidthPx(keyPx);
+    stableRef.current.setMeanKeyWidthPx(keyPx);
   }, [layout, keyboardPlane, metrics.inferenceFps, metrics.latencyMs]);
 
   useEffect(() => {
@@ -200,43 +250,53 @@ export function CalibrationPanel({
     const frame = w > 1 && h > 1 ? { widthPx: w, heightPx: h } : null;
     sessionRef.current.setCameraFrame(frame);
     setAuditSession(auditRef.current.setCameraFrame(frame));
+    setStableSession(stableRef.current.setCameraFrame(frame));
   }, [metrics.cameraWidth, metrics.cameraHeight]);
 
-  // Cancel audit and clear volatile raw if tracking stops.
+  // Cancel experiment collectors and clear volatile raw if tracking stops.
   useEffect(() => {
     if (trackingState === "tracking" || trackingState === "no_face") return;
-    if (runMode !== "audit") return;
-    const phase = auditRef.current.getSnapshot().phase;
-    if (
-      phase === "settling" ||
-      phase === "point_collecting" ||
-      phase === "point_failed" ||
-      phase === "analyzing"
-    ) {
-      setAuditSession(auditRef.current.dispose());
+    if (runMode === "audit") {
+      const phase = auditRef.current.getSnapshot().phase;
+      if (isCollectingPhase(phase)) {
+        setAuditSession(auditRef.current.dispose());
+      }
+    } else if (runMode === "stable") {
+      const phase = stableRef.current.getSnapshot().phase;
+      if (isCollectingPhase(phase)) {
+        setStableSession(stableRef.current.dispose());
+      }
     }
   }, [trackingState, runMode]);
 
   useEffect(() => {
     const audit = auditRef.current;
+    const stable = stableRef.current;
     return () => {
       audit.dispose();
+      stable.dispose();
     };
   }, []);
 
   const activeUi =
-    runMode === "audit" ? auditSession : session;
+    runMode === "audit"
+      ? auditSession
+      : runMode === "stable"
+        ? stableSession
+        : session;
   const awaitingDisplay = activeUi.awaitingDisplay;
   const currentTargetId = activeUi.current?.id ?? null;
 
   // Mark target displayed after paint; settling uses the session monotonic clock.
-  // Audit measures DOM center vs frozen plane (rAF ack ≠ physical presentation).
+  // Audit/stable measure DOM center vs frozen plane (rAF ack ≠ physical presentation).
   useEffect(() => {
     if (!awaitingDisplay || !currentTargetId) return;
     const id = requestAnimationFrame(() => {
-      if (runMode === "audit") {
-        const clock = auditRef.current.clock();
-        const frozen = auditRef.current.getSnapshot().frozenPlane;
+      if (runMode === "audit" || runMode === "stable") {
+        const collector =
+          runMode === "audit" ? auditRef.current : stableRef.current;
+        const clock = collector.clock();
+        const frozen = collector.getSnapshot().frozenPlane;
         const planeEl = planeRef.current;
         const targetEl = planeEl?.querySelector(
           ".calibration-target.is-current",
@@ -263,9 +323,9 @@ export function CalibrationPanel({
               : null,
           });
         }
-        setAuditSession(
-          auditRef.current.notifyTargetDisplayed(clock(), measurement),
-        );
+        const next = collector.notifyTargetDisplayed(clock(), measurement);
+        if (runMode === "audit") setAuditSession(next as AuditSessionSnapshot);
+        else setStableSession(next as StableGazeSessionSnapshot);
       } else {
         const clock = sessionRef.current.clock();
         sessionRef.current.notifyTargetDisplayed(clock());
@@ -281,6 +341,8 @@ export function CalibrationPanel({
     const id = window.setInterval(() => {
       if (runMode === "audit") {
         setAuditSession(auditRef.current.getSnapshot());
+      } else if (runMode === "stable") {
+        setStableSession(stableRef.current.getSnapshot());
       } else {
         setSession(sessionRef.current.getSnapshot());
       }
@@ -294,6 +356,13 @@ export function CalibrationPanel({
       if (phase !== "point_collecting" && phase !== "settling") return;
       const clock = auditRef.current.clock();
       setAuditSession(auditRef.current.ingestFeatures(frame, clock()));
+      return;
+    }
+    if (runMode === "stable") {
+      const phase = stableRef.current.getSnapshot().phase;
+      if (phase !== "point_collecting" && phase !== "settling") return;
+      const clock = stableRef.current.clock();
+      setStableSession(stableRef.current.ingestFeatures(frame, clock()));
       return;
     }
     const phase = sessionRef.current.getSnapshot().phase;
@@ -331,6 +400,7 @@ export function CalibrationPanel({
   function refreshSession() {
     setSession(sessionRef.current.getSnapshot());
     setAuditSession(auditRef.current.getSnapshot());
+    setStableSession(stableRef.current.getSnapshot());
   }
 
   function selectedFitConfig(): CalibrationFitConfig {
@@ -352,6 +422,7 @@ export function CalibrationPanel({
       return;
     }
     auditRef.current.cancel();
+    stableRef.current.cancel();
     setRunMode("calibration");
     const fitConfig = selectedFitConfig();
     sessionRef.current.start({ includeExtras, fitConfig });
@@ -370,8 +441,27 @@ export function CalibrationPanel({
       return;
     }
     sessionRef.current.cancel();
+    stableRef.current.cancel();
     setRunMode("audit");
     auditRef.current.start();
+    setSaveNote(null);
+    refreshSession();
+  }
+
+  function onStartStable() {
+    if (!trackingLive) {
+      setSaveNote("Start landmark tracking before stable-gaze experiment.");
+      return;
+    }
+    const policy = assessDisplayPolicy();
+    if (!policy.supported) {
+      setSaveNote(policy.reason);
+      return;
+    }
+    sessionRef.current.cancel();
+    auditRef.current.cancel();
+    setRunMode("stable");
+    stableRef.current.start();
     setSaveNote(null);
     refreshSession();
   }
@@ -379,6 +469,8 @@ export function CalibrationPanel({
   function onCancel() {
     if (runMode === "audit") {
       auditRef.current.cancel();
+    } else if (runMode === "stable") {
+      stableRef.current.cancel();
     } else {
       sessionRef.current.cancel();
     }
@@ -388,6 +480,8 @@ export function CalibrationPanel({
   function onRetry() {
     if (runMode === "audit") {
       auditRef.current.retryPoint();
+    } else if (runMode === "stable") {
+      stableRef.current.retryPoint();
     } else {
       sessionRef.current.retryPoint();
     }
@@ -408,40 +502,41 @@ export function CalibrationPanel({
 
   const active =
     runMode === "audit"
-      ? auditSession.phase === "settling" ||
-        auditSession.phase === "point_collecting" ||
-        auditSession.phase === "point_failed" ||
-        auditSession.phase === "analyzing"
-      : session.phase === "settling" ||
-        session.phase === "point_collecting" ||
-        session.phase === "point_failed" ||
-        session.phase === "fitting";
+      ? isCollectingPhase(auditSession.phase)
+      : runMode === "stable"
+        ? isCollectingPhase(stableSession.phase)
+        : isCollectingPhase(session.phase);
 
-  const auditNeedsRestart = auditSession.phase === "invalidated";
+  const experimentNeedsRestart =
+    (runMode === "audit" && auditSession.phase === "invalidated") ||
+    (runMode === "stable" && stableSession.phase === "invalidated");
+
+  const experimentUi =
+    runMode === "audit"
+      ? auditSession
+      : runMode === "stable"
+        ? stableSession
+        : null;
 
   const planeTargets =
-    runMode === "audit" && (active || auditSession.targets.length)
-      ? auditSession.targets
+    experimentUi && (active || experimentUi.targets.length)
+      ? experimentUi.targets
       : session.targets;
-  const planeIndex = runMode === "audit" ? auditSession.index : session.index;
-  const planeCurrent =
-    runMode === "audit" ? auditSession.current : session.current;
-  const planeCollected =
-    runMode === "audit" ? auditSession.collected : session.collected;
-  const planeNeeded = runMode === "audit" ? auditSession.needed : session.needed;
-  const planeSettle =
-    runMode === "audit"
-      ? auditSession.settleRemainingMs
-      : session.settleRemainingMs;
-  const planePhase = runMode === "audit" ? auditSession.phase : session.phase;
-  const planeProgress =
-    runMode === "audit" ? auditSession.progress : session.progress;
-  const planeMessage =
-    runMode === "audit" ? auditSession.message : session.message;
-  const planeRejects =
-    runMode === "audit"
-      ? auditSession.rejectedForPoint
-      : session.rejectedForPoint;
+  const planeIndex = experimentUi ? experimentUi.index : session.index;
+  const planeCurrent = experimentUi ? experimentUi.current : session.current;
+  const planeCollected = experimentUi
+    ? experimentUi.collected
+    : session.collected;
+  const planeNeeded = experimentUi ? experimentUi.needed : session.needed;
+  const planeSettle = experimentUi
+    ? experimentUi.settleRemainingMs
+    : session.settleRemainingMs;
+  const planePhase = experimentUi ? experimentUi.phase : session.phase;
+  const planeProgress = experimentUi ? experimentUi.progress : session.progress;
+  const planeMessage = experimentUi ? experimentUi.message : session.message;
+  const planeRejects = experimentUi
+    ? experimentUi.rejectedForPoint
+    : session.rejectedForPoint;
 
   return (
     <section className="panel calibration-panel" aria-labelledby="calibration-heading">
@@ -595,6 +690,16 @@ export function CalibrationPanel({
         >
           {active && runMode === "audit" ? "Auditing…" : "Start signal audit"}
         </button>
+        <button
+          type="button"
+          className="ghost-btn"
+          onClick={onStartStable}
+          disabled={active || !trackingLive}
+        >
+          {active && runMode === "stable"
+            ? "Stable gaze…"
+            : "Start stable gaze"}
+        </button>
         <button type="button" className="ghost-btn" onClick={onCancel} disabled={!active}>
           Cancel
         </button>
@@ -605,7 +710,9 @@ export function CalibrationPanel({
           disabled={
             runMode === "audit"
               ? auditSession.phase !== "point_failed"
-              : session.phase !== "point_failed"
+              : runMode === "stable"
+                ? stableSession.phase !== "point_failed"
+                : session.phase !== "point_failed"
           }
         >
           Retry point
@@ -614,21 +721,25 @@ export function CalibrationPanel({
           <input
             type="checkbox"
             checked={includeExtras}
-            disabled={active || runMode === "audit"}
+            disabled={active || runMode === "audit" || runMode === "stable"}
             onChange={(e) => setIncludeExtras(e.target.checked)}
           />
           Extra fit points
         </label>
       </div>
       <p className="fine-print">
-        Signal audit freezes camera geometry, randomizes/revisits targets
-        (seed recorded), and compares v1 vs v2 under the same regression — no λ
-        sweep. Geometry invalidation requires a full restart.
+        Signal audit compares v1 vs v2 under one regression. Stable gaze keeps
+        legacy as control, uses eye-width UV + train-only standardization, and
+        compares independent-axis linear vs minimal affine across early/late
+        blocks — no poly expansion or λ sweep. Geometry invalidation requires a
+        full restart.
       </p>
-      {auditNeedsRestart ? (
+      {experimentNeedsRestart ? (
         <p className="error-text" role="alert">
-          {auditSession.message ??
-            "Signal audit invalidated — click Start signal audit to restart."}
+          {planeMessage ??
+            (runMode === "stable"
+              ? "Stable gaze invalidated — click Start stable gaze to restart."
+              : "Signal audit invalidated — click Start signal audit to restart.")}
         </p>
       ) : null}
 
@@ -680,6 +791,10 @@ export function CalibrationPanel({
 
       {auditSession.audit ? (
         <SignalAuditPanel audit={auditSession.audit} />
+      ) : null}
+
+      {stableSession.bundle ? (
+        <StableGazePanel bundle={stableSession.bundle} />
       ) : null}
 
       <div className="button-row">

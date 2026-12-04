@@ -79,6 +79,21 @@ another λ sweep):
 
 `revisit-*` and `val-*` never enter fitting or featureNorm.
 
+## Task 03.8 — Stable gaze estimator
+
+After Task 03.7 (strong iris correlations; large V2 / revisit errors), use
+**Start stable gaze**:
+
+1. Start tracking so camera WxH is known — session freezes that frame size.
+2. Complete early fit block → mid revisits → late block (same locations, later)
+   → untouched `val-*`.
+3. Compare: legacy v1 control vs eye-width UV + train-only z-score with
+   independent-axis linear and standardized minimal affine (no poly / λ sweep).
+4. Review early→late repeatability and head/eyelid drift covariates.
+5. Export aggregate stable-gaze JSON only. Raw FaceFeatures cleared after analysis.
+
+`late-*`, `revisit-*`, and `val-*` never enter fitting or UV standardization.
+
 ## Task 03.6 — Gaze feature correction
 
 - **Gaze-centric iris u/v:** both eyes use image-relative axes (+u right, +v down)

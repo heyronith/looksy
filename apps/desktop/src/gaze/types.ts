@@ -87,6 +87,11 @@ export type CalibrationTarget = {
    * Revisit observations must never enter fitting or featureNorm.
    */
   revisitOf?: string;
+  /**
+   * Optional time-separated fixation block id (Task 03.8).
+   * Late-block / revisit observations must never enter fitting or featureNorm.
+   */
+  blockId?: string;
 };
 
 export type CollectedSample = {

@@ -242,7 +242,11 @@ function correlationsFor(
   };
 }
 
-function buildProtocol(options: {
+/**
+ * Aggregate protocol diagnostics (render/timing/rejects). Shared by Task 03.7
+ * audit and Task 03.8 stable-gaze so collection regressions stay visible.
+ */
+export function buildProtocolAudit(options: {
   raw: RawAuditObservation[];
   targets: CalibrationTarget[];
   frozenPlane: PlaneBounds;
@@ -855,7 +859,7 @@ export function analyzeSignalAudit(options: {
   }
 
   const visitOrder = visitOrderMap(options.targets);
-  const protocol = buildProtocol({
+  const protocol = buildProtocolAudit({
     raw: options.raw,
     targets: options.targets,
     frozenPlane: options.frozenPlane,
