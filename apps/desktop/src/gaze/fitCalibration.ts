@@ -38,7 +38,11 @@ function usable(samples: CollectedSample[]): CollectedSample[] {
 
 /** Fit/norm must never see held-out validation or revisit probes. */
 export function isFitEligibleTargetId(targetId: string): boolean {
-  return !targetId.startsWith("val-") && !targetId.startsWith("revisit-");
+  return (
+    !targetId.startsWith("val-") &&
+    !targetId.startsWith("revisit-") &&
+    !targetId.startsWith("late-")
+  );
 }
 
 export function qualityFromMedianNorm(medianNorm: number | null): CalibrationQuality {

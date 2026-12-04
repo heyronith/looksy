@@ -33,3 +33,12 @@ export * from "./signalAuditTypes";
 export * from "./signalAudit";
 export * from "./signalAuditSession";
 export * from "./signalAuditExport";
+export * from "./stableGazeTargets";
+export * from "./independentAxisLinear";
+export * from "./stableGazeTypes";
+export {
+  analyzeStableGaze,
+  type RawStableObservation,
+} from "./stableGaze";
+export * from "./stableGazeSession";
+export * from "./stableGazeExport";

@@ -11,6 +11,13 @@ import {
   type SignalAuditExportV1,
 } from "./signalAuditExport";
 import type { SignalAuditBundle } from "./signalAuditTypes";
+import {
+  buildStableGazeExport,
+  defaultStableGazeFilename,
+  stableGazeExportJson,
+  type StableGazeExportV1,
+} from "./stableGazeExport";
+import type { StableGazeBundle } from "./stableGazeTypes";
 import type { AccuracyReport, DiagnosticBundle } from "./types";
 
 export type SaveDiagnosticsResult =
@@ -20,6 +27,11 @@ export type SaveDiagnosticsResult =
 
 export type SaveSignalAuditResult =
   | { status: "saved"; path: string; payload: SignalAuditExportV1 }
+  | { status: "cancelled" }
+  | { status: "error"; message: string };
+
+export type SaveStableGazeResult =
+  | { status: "saved"; path: string; payload: StableGazeExportV1 }
   | { status: "cancelled" }
   | { status: "error"; message: string };
 
@@ -148,6 +160,59 @@ export async function exportSignalAuditToNativeFile(options: {
         : typeof err === "string"
           ? err
           : "Could not save signal audit file.";
+    return { status: "error", message };
+  }
+}
+
+/**
+ * Export Task 03.8 stable-gaze aggregates via the native Save dialog.
+ */
+export async function exportStableGazeToNativeFile(options: {
+  bundle: StableGazeBundle;
+  nowMs?: number;
+  saveFn?: (
+    contents: string,
+    defaultFilename: string,
+  ) => Promise<string | null>;
+}): Promise<SaveStableGazeResult> {
+  const payload = buildStableGazeExport({
+    bundle: options.bundle,
+    nowMs: options.nowMs,
+  });
+  const contents = stableGazeExportJson(payload);
+  const defaultFilename = defaultStableGazeFilename(payload.exported_at_ms);
+
+  const forbidden = [
+    '"face_landmarks"',
+    '"predictions"',
+    '"betaX"',
+    '"featureNorm"',
+    '"uvNorm"',
+    '"left_iris"',
+    '"right_iris"',
+  ];
+  for (const needle of forbidden) {
+    if (contents.includes(needle)) {
+      return {
+        status: "error",
+        message: `Refusing export: biometric/model field ${needle} must not appear.`,
+      };
+    }
+  }
+
+  try {
+    const path = await nativeSave(contents, defaultFilename, options.saveFn);
+    if (path == null || path === "") {
+      return { status: "cancelled" };
+    }
+    return { status: "saved", path, payload };
+  } catch (err) {
+    const message =
+      err instanceof Error
+        ? err.message
+        : typeof err === "string"
+          ? err
+          : "Could not save stable-gaze file.";
     return { status: "error", message };
   }
 }

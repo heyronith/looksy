@@ -61,6 +61,16 @@ Do **not** pick a new λ from model-compare. Instead:
 5. Note weak-axis / defect-hypothesis lines.
 6. **Export signal audit JSON** (aggregate only).
 
+## Task 03.8 — Stable gaze (after 03.7 findings)
+
+1. Start tracking; confirm camera WxH is shown.
+2. Click **Start stable gaze** (same seating/lighting lock).
+3. Complete early block, mid revisits, late block, then validation.
+4. Record held-out medians for legacy control, eye-width independent-axis, and
+   eye-width standardized affine; note early→late prediction deltas and
+   head/eyelid covariate correlations.
+5. **Export stable-gaze JSON** (aggregate only). Do not start Task 04 / NN / cloud.
+
 ## Run B — second Mac evaluation (same conditions)
 
 Purpose: compare baseline vs a **candidate** basis/λ chosen from Run A’s
