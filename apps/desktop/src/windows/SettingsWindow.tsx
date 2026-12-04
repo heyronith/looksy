@@ -1,0 +1,239 @@
+import { useEffect, useState } from "react";
+import { StatusIndicators } from "../components/StatusIndicators";
+import { VisualKeyboard } from "../components/VisualKeyboard";
+import { loadCanonicalQwertyLayout } from "../lib/keyboardLayout";
+import {
+  getAppInfo,
+  getDefaultLayout,
+  hideKeyboardWindow,
+  keyboardWindowVisible,
+  showKeyboardWindow,
+  toggleKeyboardWindow,
+} from "../lib/tauri";
+import type { AppInfo, KeyboardLayout, StatusSnapshot } from "../lib/types";
+
+const DEMO_STATUS: StatusSnapshot = {
+  camera: "unavailable",
+  calibration: "unavailable",
+  decoder: "unavailable",
+};
+
+export function SettingsWindow() {
+  const [info, setInfo] = useState<AppInfo | null>(null);
+  const [layout, setLayout] = useState<KeyboardLayout | null>(null);
+  const [preview, setPreview] = useState("");
+  const [keyboardVisible, setKeyboardVisible] = useState(false);
+  const [ipcError, setIpcError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const [appInfo, defaultLayout, visible] = await Promise.all([
+          getAppInfo(),
+          getDefaultLayout(),
+          keyboardWindowVisible(),
+        ]);
+        if (cancelled) return;
+        setInfo(appInfo);
+        setLayout(defaultLayout);
+        setKeyboardVisible(visible);
+      } catch (err) {
+        if (!cancelled) {
+          setIpcError(err instanceof Error ? err.message : String(err));
+          setInfo({
+            name: "Looksy",
+            version: "0.1.0",
+            core_version: "0.1.0",
+            mode: "development/demo",
+            offline_runtime: true,
+          });
+          try {
+            setLayout(loadCanonicalQwertyLayout());
+          } catch (layoutErr) {
+            setIpcError(
+              layoutErr instanceof Error ? layoutErr.message : String(layoutErr),
+            );
+          }
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  function appendKey(value: string) {
+    setPreview((prev) => prev + value);
+  }
+
+  async function onToggleKeyboard() {
+    try {
+      const visible = await toggleKeyboardWindow();
+      setKeyboardVisible(visible);
+      setIpcError(null);
+    } catch (err) {
+      setIpcError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  return (
+    <div className="app-shell">
+      <header className="top-bar">
+        <div className="brand-block">
+          <img src="/looksy.svg" alt="" width={40} height={40} />
+          <div>
+            <p className="brand-name">Looksy</p>
+            <p className="brand-tag">Offline gaze-swipe keyboard</p>
+          </div>
+        </div>
+        <span className="mode-badge" role="status">
+          Development / demo
+        </span>
+      </header>
+
+      <section className="hero-note" aria-live="polite">
+        <h1>Desktop foundation shell</h1>
+        <p>
+          Eye tracking, AI decoding, and systemwide typing are{" "}
+          <strong>not implemented yet</strong>. This screen is for layout,
+          status, and window plumbing only. Manual key clicks update the preview
+          for UI testing.
+        </p>
+      </section>
+
+      <div className="content-grid">
+        <section className="panel" aria-labelledby="preview-heading">
+          <div className="panel-header">
+            <h2 id="preview-heading">Text preview</h2>
+            <button type="button" className="ghost-btn" onClick={() => setPreview("")}>
+              Clear
+            </button>
+          </div>
+          <label className="sr-only" htmlFor="preview-input">
+            Editable text preview
+          </label>
+          <textarea
+            id="preview-input"
+            className="preview-input"
+            value={preview}
+            onChange={(e) => setPreview(e.target.value)}
+            placeholder="Type with your keyboard or click the on-screen keys…"
+            rows={4}
+          />
+          {layout ? (
+            <VisualKeyboard layout={layout} onKey={appendKey} />
+          ) : (
+            <p className="fine-print" role="status">
+              Loading keyboard layout…
+            </p>
+          )}
+        </section>
+
+        <aside className="side-column">
+          <section className="panel" aria-labelledby="status-heading">
+            <h2 id="status-heading">Status</h2>
+            <StatusIndicators status={DEMO_STATUS} />
+            <p className="fine-print">
+              Camera, calibration, and decoder remain unavailable until later
+              tasks. No webcam access is requested in Task 01.
+            </p>
+          </section>
+
+          <section className="panel" aria-labelledby="windows-heading">
+            <h2 id="windows-heading">Floating keyboard window</h2>
+            <p className="panel-copy">
+              Separate always-on-top window for the gaze keyboard shell. Caret
+              docking and text injection are deferred.
+            </p>
+            <div className="button-row">
+              <button type="button" className="primary-btn" onClick={onToggleKeyboard}>
+                {keyboardVisible ? "Hide keyboard window" : "Show keyboard window"}
+              </button>
+              <button
+                type="button"
+                className="ghost-btn"
+                onClick={async () => {
+                  await showKeyboardWindow();
+                  setKeyboardVisible(true);
+                }}
+              >
+                Show
+              </button>
+              <button
+                type="button"
+                className="ghost-btn"
+                onClick={async () => {
+                  await hideKeyboardWindow();
+                  setKeyboardVisible(false);
+                }}
+              >
+                Hide
+              </button>
+            </div>
+          </section>
+
+          <section className="panel" aria-labelledby="settings-heading">
+            <h2 id="settings-heading">Settings (prepared)</h2>
+            <form className="settings-form" onSubmit={(e) => e.preventDefault()}>
+              <label>
+                Activation shortcut (planned)
+                <input
+                  type="text"
+                  defaultValue="Ctrl+Shift+L"
+                  disabled
+                  aria-describedby="shortcut-help"
+                />
+              </label>
+              <p id="shortcut-help" className="fine-print">
+                Global shortcut registration lands with native adapters later.
+              </p>
+              <label>
+                Key size preference
+                <select defaultValue="standard" disabled>
+                  <option value="standard">Standard</option>
+                  <option value="large">Large (low webcam accuracy)</option>
+                </select>
+              </label>
+              <label>
+                Layout
+                <select defaultValue="qwerty_us" disabled>
+                  <option value="qwerty_us">QWERTY US</option>
+                </select>
+              </label>
+            </form>
+          </section>
+
+          <section className="panel" aria-labelledby="about-heading">
+            <h2 id="about-heading">Runtime</h2>
+            <dl className="meta-list">
+              <div>
+                <dt>App</dt>
+                <dd>
+                  {info?.name ?? "Looksy"} v{info?.version ?? "…"}
+                </dd>
+              </div>
+              <div>
+                <dt>Core</dt>
+                <dd>v{info?.core_version ?? "…"}</dd>
+              </div>
+              <div>
+                <dt>Mode</dt>
+                <dd>{info?.mode ?? "development/demo"}</dd>
+              </div>
+              <div>
+                <dt>Offline runtime</dt>
+                <dd>{info?.offline_runtime ? "Yes" : "No"}</dd>
+              </div>
+            </dl>
+            {ipcError ? (
+              <p className="error-text" role="alert">
+                IPC: {ipcError}
+              </p>
+            ) : null}
+          </section>
+        </aside>
+      </div>
+    </div>
+  );
+}

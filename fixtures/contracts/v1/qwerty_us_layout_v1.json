@@ -1,0 +1,260 @@
+{
+  "schema_version": 1,
+  "layout_id": "qwerty_us",
+  "layout_version": 1,
+  "coordinate_system": {
+    "space": "normalized_top_left",
+    "min": 0.0,
+    "max": 1.0
+  },
+  "keys": [
+    {
+      "id": "key_q",
+      "label": "Q",
+      "x": 0.085,
+      "y": 0.16,
+      "width": 0.07,
+      "height": 0.14
+    },
+    {
+      "id": "key_w",
+      "label": "W",
+      "x": 0.171,
+      "y": 0.16,
+      "width": 0.07,
+      "height": 0.14
+    },
+    {
+      "id": "key_e",
+      "label": "E",
+      "x": 0.257,
+      "y": 0.16,
+      "width": 0.07,
+      "height": 0.14
+    },
+    {
+      "id": "key_r",
+      "label": "R",
+      "x": 0.343,
+      "y": 0.16,
+      "width": 0.07,
+      "height": 0.14
+    },
+    {
+      "id": "key_t",
+      "label": "T",
+      "x": 0.429,
+      "y": 0.16,
+      "width": 0.07,
+      "height": 0.14
+    },
+    {
+      "id": "key_y",
+      "label": "Y",
+      "x": 0.515,
+      "y": 0.16,
+      "width": 0.07,
+      "height": 0.14
+    },
+    {
+      "id": "key_u",
+      "label": "U",
+      "x": 0.601,
+      "y": 0.16,
+      "width": 0.07,
+      "height": 0.14
+    },
+    {
+      "id": "key_i",
+      "label": "I",
+      "x": 0.687,
+      "y": 0.16,
+      "width": 0.07,
+      "height": 0.14
+    },
+    {
+      "id": "key_o",
+      "label": "O",
+      "x": 0.773,
+      "y": 0.16,
+      "width": 0.07,
+      "height": 0.14
+    },
+    {
+      "id": "key_p",
+      "label": "P",
+      "x": 0.859,
+      "y": 0.16,
+      "width": 0.07,
+      "height": 0.14
+    },
+    {
+      "id": "key_a",
+      "label": "A",
+      "x": 0.12,
+      "y": 0.38,
+      "width": 0.07,
+      "height": 0.14
+    },
+    {
+      "id": "key_s",
+      "label": "S",
+      "x": 0.206,
+      "y": 0.38,
+      "width": 0.07,
+      "height": 0.14
+    },
+    {
+      "id": "key_d",
+      "label": "D",
+      "x": 0.292,
+      "y": 0.38,
+      "width": 0.07,
+      "height": 0.14
+    },
+    {
+      "id": "key_f",
+      "label": "F",
+      "x": 0.378,
+      "y": 0.38,
+      "width": 0.07,
+      "height": 0.14
+    },
+    {
+      "id": "key_g",
+      "label": "G",
+      "x": 0.464,
+      "y": 0.38,
+      "width": 0.07,
+      "height": 0.14
+    },
+    {
+      "id": "key_h",
+      "label": "H",
+      "x": 0.55,
+      "y": 0.38,
+      "width": 0.07,
+      "height": 0.14
+    },
+    {
+      "id": "key_j",
+      "label": "J",
+      "x": 0.636,
+      "y": 0.38,
+      "width": 0.07,
+      "height": 0.14
+    },
+    {
+      "id": "key_k",
+      "label": "K",
+      "x": 0.722,
+      "y": 0.38,
+      "width": 0.07,
+      "height": 0.14
+    },
+    {
+      "id": "key_l",
+      "label": "L",
+      "x": 0.808,
+      "y": 0.38,
+      "width": 0.07,
+      "height": 0.14
+    },
+    {
+      "id": "key_semicolon",
+      "label": ";",
+      "x": 0.894,
+      "y": 0.38,
+      "width": 0.07,
+      "height": 0.14
+    },
+    {
+      "id": "key_z",
+      "label": "Z",
+      "x": 0.155,
+      "y": 0.6,
+      "width": 0.07,
+      "height": 0.14
+    },
+    {
+      "id": "key_x",
+      "label": "X",
+      "x": 0.241,
+      "y": 0.6,
+      "width": 0.07,
+      "height": 0.14
+    },
+    {
+      "id": "key_c",
+      "label": "C",
+      "x": 0.327,
+      "y": 0.6,
+      "width": 0.07,
+      "height": 0.14
+    },
+    {
+      "id": "key_v",
+      "label": "V",
+      "x": 0.413,
+      "y": 0.6,
+      "width": 0.07,
+      "height": 0.14
+    },
+    {
+      "id": "key_b",
+      "label": "B",
+      "x": 0.499,
+      "y": 0.6,
+      "width": 0.07,
+      "height": 0.14
+    },
+    {
+      "id": "key_n",
+      "label": "N",
+      "x": 0.585,
+      "y": 0.6,
+      "width": 0.07,
+      "height": 0.14
+    },
+    {
+      "id": "key_m",
+      "label": "M",
+      "x": 0.671,
+      "y": 0.6,
+      "width": 0.07,
+      "height": 0.14
+    },
+    {
+      "id": "key_comma",
+      "label": ",",
+      "x": 0.757,
+      "y": 0.6,
+      "width": 0.07,
+      "height": 0.14
+    },
+    {
+      "id": "key_period",
+      "label": ".",
+      "x": 0.843,
+      "y": 0.6,
+      "width": 0.07,
+      "height": 0.14
+    },
+    {
+      "id": "key_slash",
+      "label": "/",
+      "x": 0.929,
+      "y": 0.6,
+      "width": 0.07,
+      "height": 0.14
+    },
+    {
+      "id": "key_space",
+      "label": "\u2423",
+      "x": 0.5,
+      "y": 0.88,
+      "width": 0.4,
+      "height": 0.12
+    }
+  ]
+}
