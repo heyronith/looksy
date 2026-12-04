@@ -11,6 +11,7 @@ Looksy is designed to keep sensing and inference on the user’s machine.
 - Webcam frames and landmarks are processed **locally** with bundled MediaPipe assets.
 - Camera access is **user-initiated** (Start tracking). Capture stops on Stop / dispose.
 - **No default persistence** of biometric landmarks or video.
+- Calibration coefficients may be stored in **local** browser storage **only** after an explicit Save action. Clearing is user-initiated. No upload of video, landmarks, or calibration blobs.
 - Microphone access is **never** requested.
 
 ## Training vs production

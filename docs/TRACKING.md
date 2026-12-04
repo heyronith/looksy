@@ -78,6 +78,7 @@ Unexpected webcam loss is detected via the video track’s `ended` event (not on
 
 `TrackingController` owns camera + landmarker lifecycle and can later run while only the floating keyboard is visible. Settings hosts diagnostics; it is not a permanent runtime dependency for capture. The keyboard window still must not receive camera permission by default.
 
-## Future calibration hook
+## Calibration hook (Task 03)
 
-Raw `FaceFeaturesV1` (image-normalized landmarks) will feed Task 03 calibration, which produces keyboard-plane `GazeSampleV1` estimates. Do not treat iris centers as screen gaze.
+Raw `FaceFeaturesV1` feeds `extractGazeFeatures` → ridge calibration → keyboard-plane
+`GazeSampleV1` (see `docs/CALIBRATION.md`). Do not treat raw iris centers as screen gaze.
