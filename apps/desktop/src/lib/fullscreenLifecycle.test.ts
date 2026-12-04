@@ -318,3 +318,60 @@ describe("session invalidation / idempotent teardown", () => {
     expect(controller.isBusy()).toBe(false);
   });
 });
+
+describe("deferred-promise: concurrent teardown coalesces", () => {
+  it("joins simultaneous teardowns during pending restore; B waits; one restore", async () => {
+    const restores: Array<WindowGeometrySnapshot | null> = [];
+    let resolveRestore!: () => void;
+    const restoreGate = new Promise<void>((r) => {
+      resolveRestore = r;
+    });
+    let restoreStarted = false;
+
+    const controller = new FullscreenTransitionController({
+      enterFullscreen: async () => ({
+        ok: true,
+        prior: priorWindow,
+        confirmed: fullscreenWindow,
+      }),
+      restore: async (prior) => {
+        restoreStarted = true;
+        restores.push(prior ? { ...prior } : null);
+        await restoreGate;
+      },
+      readGeometry: async () => fullscreenWindow,
+      readPlane: () => ({ left: 0, top: 0, width: 1440, height: 900 }),
+      getDpr: () => 2,
+      sleep: async () => undefined,
+      maxSettleAttempts: 2,
+    });
+
+    const committed = await controller.runEntry();
+    expect(committed.status).toBe("committed");
+
+    const teardownA = controller.teardown();
+    for (let i = 0; i < 10 && !restoreStarted; i += 1) {
+      await Promise.resolve();
+    }
+    expect(restoreStarted).toBe(true);
+    expect(controller.isBusy()).toBe(true);
+
+    // Second teardown joins the shared in-flight promise — must not release lock.
+    const teardownB = controller.teardown();
+    expect(controller.isBusy()).toBe(true);
+
+    const entryWhileTeardown = await controller.runEntry();
+    expect(entryWhileTeardown.status).toBe("failed");
+    if (entryWhileTeardown.status === "failed") {
+      expect(entryWhileTeardown.error).toMatch(/already in progress/i);
+    }
+
+    resolveRestore();
+    await Promise.all([teardownA, teardownB]);
+    expect(controller.isBusy()).toBe(false);
+    expect(restores).toEqual([priorWindow]);
+
+    const entryAfter = await controller.runEntry();
+    expect(entryAfter.status).toBe("committed");
+  });
+});

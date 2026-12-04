@@ -114,6 +114,11 @@ export class FullscreenTransitionController {
   /** In-flight runEntry promise. */
   private entryPromise: Promise<FullscreenEntryOutcome> | null = null;
   /**
+   * Shared in-flight teardown. Concurrent teardown() callers join this promise;
+   * only its owner clears the lock in finally.
+   */
+  private teardownPromise: Promise<void> | null = null;
+  /**
    * Teardown is waiting on in-flight entry and/or performing committed restore.
    * While set, entry's finally must not release the lock.
    */
@@ -155,29 +160,41 @@ export class FullscreenTransitionController {
 
   /**
    * Cancel in-flight entry (if any) and restore committed session prior.
-   * While an entry is awaiting native enter, only bumps generation and waits
-   * for that entry to own restoration — does not clear its attempt-local prior
-   * or release the lock early.
+   * Concurrent callers share one in-flight promise; only that owner releases
+   * the lock. While an entry is awaiting native enter, only bumps generation
+   * and waits for that entry to own restoration — does not steal its prior.
    */
   async teardown(): Promise<void> {
+    if (this.teardownPromise) {
+      return this.teardownPromise;
+    }
+
     this.gen += 1;
     this.teardownHoldingLock = true;
     this.busy = true;
-    try {
-      if (this.entryPromise) {
-        // In-flight entry keeps attempt-local prior and performs its restore.
-        await this.entryPromise;
-      }
 
-      if (this.sessionPrior) {
-        const prior = this.sessionPrior;
-        this.sessionPrior = null;
-        await this.restorePrior(prior);
+    const op = (async () => {
+      try {
+        if (this.entryPromise) {
+          // In-flight entry keeps attempt-local prior and performs its restore.
+          await this.entryPromise;
+        }
+
+        if (this.sessionPrior) {
+          const prior = this.sessionPrior;
+          this.sessionPrior = null;
+          await this.restorePrior(prior);
+        }
+      } finally {
+        // Only the coalesced-owner clears the lock / shared promise.
+        this.teardownHoldingLock = false;
+        this.busy = false;
+        this.teardownPromise = null;
       }
-    } finally {
-      this.teardownHoldingLock = false;
-      this.busy = false;
-    }
+    })();
+
+    this.teardownPromise = op;
+    return op;
   }
 
   /**
@@ -185,7 +202,12 @@ export class FullscreenTransitionController {
    * Holds busy through enter + any cancel/fail restoration.
    */
   async runEntry(): Promise<FullscreenEntryOutcome> {
-    if (this.busy || this.entryPromise || this.teardownHoldingLock) {
+    if (
+      this.busy ||
+      this.entryPromise ||
+      this.teardownPromise ||
+      this.teardownHoldingLock
+    ) {
       return {
         status: "failed",
         error:
