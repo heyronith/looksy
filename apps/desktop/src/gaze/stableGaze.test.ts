@@ -155,7 +155,7 @@ describe("Task 03.8 stable gaze", () => {
     expect(Math.abs(left.x - right.x)).toBeGreaterThan(0.05);
   });
 
-  it("evaluates shared estimators without putting val/late into fit", () => {
+  it("evaluates shared estimators with per-model repeatability and protocol", () => {
     const { raw, targets } = makeRaw(42);
     const bundle = analyzeStableGaze({
       raw,
@@ -164,6 +164,13 @@ describe("Task 03.8 stable gaze", () => {
       frozenCameraFrame: { widthPx: 1280, heightPx: 720 },
       experimentSeed: 42,
       meanKeyWidthPx: 70,
+      rejectTallies: [
+        {
+          targetId: targets[0]!.id,
+          reasons: { unstable_fixation: 2 },
+          rejectCount: 2,
+        },
+      ],
       dataSource: "synthetic_fixture",
       nowMs: 1,
     });
@@ -172,20 +179,146 @@ describe("Task 03.8 stable gaze", () => {
       "eye_width_indep_axis",
       "eye_width_std_affine",
     ]);
+    expect(bundle.estimators.every((e) => e.available)).toBe(true);
     const ns = new Set(bundle.estimators.map((e) => e.sharedObservationCount));
     expect(ns.size).toBe(1);
-    expect(bundle.blockRepeatability.length).toBe(9);
+    // 9 late locations × 3 estimators
+    expect(bundle.blockRepeatability.length).toBe(27);
+    expect(bundle.repeatabilitySummaries).toHaveLength(3);
     expect(
-      bundle.blockRepeatability.every((r) => (r.gapMs ?? 0) > 0),
+      bundle.repeatabilitySummaries.every(
+        (s) => s.available && s.validLocationCount === 9,
+      ),
     ).toBe(true);
+    expect(
+      bundle.blockRepeatability.every(
+        (r) => r.available && (r.gapMs ?? 0) > 0 && r.lateAbsErrorPx != null,
+      ),
+    ).toBe(true);
+    expect(bundle.protocol.totalRejected).toBe(2);
+    expect(bundle.rejectionCoverage.length).toBeGreaterThanOrEqual(2);
+    expect(bundle.meanKeyWidthPx).toBe(70);
+    expect(bundle.midRevisitNote.toLowerCase()).toContain("unused");
     expect(bundle.notes.some((n) => n.includes("no λ sweep"))).toBe(true);
-    // Sanity: eye-width UV extracts on fixture.
     expect(
       extractMinimalIris(raw[0]!.face, "eye_width_v", {
         widthPx: 1280,
         heightPx: 720,
       }),
     ).not.toBeNull();
+  });
+
+  it("marks failed estimators unavailable without center substitute", () => {
+    const { raw, targets } = makeRaw(5);
+    // Keep only one early target's observations → UV models cannot fit (≥6 needed).
+    const earlyId = targets.find((t) => t.blockId === "early")!.id;
+    const filtered = raw.filter((o) => {
+      const t = targets.find((x) => x.id === o.targetId)!;
+      if (t.blockId !== "early") return true;
+      return o.targetId === earlyId;
+    });
+    const bundle = analyzeStableGaze({
+      raw: filtered,
+      targets,
+      frozenPlane: { left: 0, top: 0, width: 800, height: 450 },
+      frozenCameraFrame: { widthPx: 1280, heightPx: 720 },
+      experimentSeed: 5,
+      dataSource: "synthetic_fixture",
+    });
+    const indep = bundle.estimators.find((e) => e.id === "eye_width_indep_axis")!;
+    const aff = bundle.estimators.find((e) => e.id === "eye_width_std_affine")!;
+    expect(indep.available).toBe(false);
+    expect(aff.available).toBe(false);
+    expect(
+      bundle.blockRepeatability
+        .filter((r) => r.estimatorId === "eye_width_indep_axis")
+        .every((r) => !r.available && r.predDeltaPx == null),
+    ).toBe(true);
+    expect(
+      bundle.repeatabilitySummaries.find(
+        (s) => s.estimatorId === "eye_width_indep_axis",
+      )!.note,
+    ).toMatch(/unavailable|failed/i);
+  });
+
+  it("handles missing head-pose and eyelid openness with real pair counts", () => {
+    const { raw, targets } = makeRaw(9);
+    for (const o of raw) {
+      if (o.blockId === "early") {
+        o.face.head_pose = null;
+        o.face.left_eye_openness = null as unknown as number;
+        o.face.right_eye_openness = null as unknown as number;
+      }
+      if (o.blockId === "late") {
+        // late keeps pose/openness so pairs still missing headΔ (need both sides)
+        o.face.left_eye_openness = null as unknown as number;
+        o.face.right_eye_openness = 0.8;
+      }
+    }
+    const bundle = analyzeStableGaze({
+      raw,
+      targets,
+      frozenPlane: { left: 0, top: 0, width: 800, height: 450 },
+      frozenCameraFrame: { widthPx: 1280, heightPx: 720 },
+      experimentSeed: 9,
+      dataSource: "synthetic_fixture",
+    });
+    expect(
+      bundle.blockPairCovariates.every((c) => c.headDelta == null),
+    ).toBe(true);
+    expect(bundle.driftCovariates.predDeltaVsHeadPairCount).toBe(0);
+    expect(bundle.driftCovariates.locationPairCount).toBe(9);
+    // Late-only openness cannot form eyelidΔ without early openness.
+    expect(
+      bundle.blockPairCovariates.every((c) => c.eyelidOpenDelta == null),
+    ).toBe(true);
+    expect(bundle.driftCovariates.predDeltaVsEyelidPairCount).toBe(0);
+    expect(
+      bundle.driftCovariates.notes.some((n) => n.includes("exploratory")),
+    ).toBe(true);
+  });
+
+  it("keeps fit/norm unchanged when val and late features are perturbed", () => {
+    const base = makeRaw(13);
+    const pert = makeRaw(13);
+    for (const o of pert.raw) {
+      const t = pert.targets.find((x) => x.id === o.targetId)!;
+      if (t.blockId === "late" || t.blockId === "validation") {
+        // Large bogus bias — must not affect train-only UV norm / betas.
+        o.face = meshForGaze(2, 2, o.featureTimestampMs);
+      }
+    }
+    const a = analyzeStableGaze({
+      raw: base.raw,
+      targets: base.targets,
+      frozenPlane: { left: 0, top: 0, width: 800, height: 450 },
+      frozenCameraFrame: { widthPx: 1280, heightPx: 720 },
+      experimentSeed: 13,
+      dataSource: "synthetic_fixture",
+    });
+    const b = analyzeStableGaze({
+      raw: pert.raw,
+      targets: pert.targets,
+      frozenPlane: { left: 0, top: 0, width: 800, height: 450 },
+      frozenCameraFrame: { widthPx: 1280, heightPx: 720 },
+      experimentSeed: 13,
+      dataSource: "synthetic_fixture",
+    });
+    // Held-out val medians may change, but train sample counts stay equal.
+    expect(
+      a.estimators.map((e) => e.trainSampleCount),
+    ).toEqual(b.estimators.map((e) => e.trainSampleCount));
+    // Early→late displacement should differ after late perturbation.
+    const aIndep = a.repeatabilitySummaries.find(
+      (s) => s.estimatorId === "eye_width_indep_axis",
+    )!;
+    const bIndep = b.repeatabilitySummaries.find(
+      (s) => s.estimatorId === "eye_width_indep_axis",
+    )!;
+    expect(aIndep.medianPredDeltaMagPx).not.toBeCloseTo(
+      bIndep.medianPredDeltaMagPx ?? -1,
+      3,
+    );
   });
 
   it("export allowlist excludes raw face / coefficients", () => {
@@ -214,6 +347,8 @@ describe("Task 03.8 stable gaze", () => {
     expect(json).not.toMatch(/betaX/);
     expect(json).toMatch(/"experimentSeed"/);
     expect(json).toMatch(/"blockRepeatability"/);
+    expect(json).toMatch(/"protocol"/);
+    expect(json).toMatch(/"repeatabilitySummaries"/);
   });
 
   it("session clears raw faces after complete", () => {
@@ -239,6 +374,7 @@ describe("Task 03.8 stable gaze", () => {
     }
     expect(session.getSnapshot().phase).toBe("complete");
     expect(session.getSnapshot().bundle?.experimentSeed).toBe(11);
+    expect(session.getSnapshot().bundle?.protocol).toBeTruthy();
     expect(session.hasRawObservations()).toBe(false);
   });
 });

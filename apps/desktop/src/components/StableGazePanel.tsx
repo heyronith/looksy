@@ -55,42 +55,59 @@ export function StableGazePanel({ bundle }: Props) {
         standardization; independent-axis vs minimal affine. Source:{" "}
         <strong>{bundle.dataSource}</strong> · seed{" "}
         <strong>{bundle.experimentSeed}</strong> · camera freeze:{" "}
-        {bundle.cameraFreezeEnforced ? "yes" : "no"}. No poly expansion / λ
-        sweep.
+        {bundle.cameraFreezeEnforced ? "yes" : "no"} · key width:{" "}
+        {bundle.meanKeyWidthPx == null
+          ? "—"
+          : `${bundle.meanKeyWidthPx.toFixed(1)} px`}
+        . No poly expansion / λ sweep.
       </p>
+      <p className="fine-print">{bundle.midRevisitNote}</p>
 
       <h4 className="diag-heading">Estimator comparison (held-out val-*)</h4>
       <pre className="accuracy-report" aria-label="Stable gaze estimators">
         {[
-          "id                        med_px  p90_px  |dx|  |dy|  bias_x  bias_y",
+          "id                        ok  med_px  p90_px  |dx|  |dy|",
           ...bundle.estimators.map(
             (e) =>
-              `${e.id.padEnd(25)} ${fmt(e.heldOut.medianPx).padStart(6)}  ${fmt(e.heldOut.p90Px).padStart(6)}  ${fmt(e.heldOut.medianAbsDxPx).padStart(4)}  ${fmt(e.heldOut.medianAbsDyPx).padStart(4)}  ${fmt(e.heldOut.signedBiasDxPx).padStart(6)}  ${fmt(e.heldOut.signedBiasDyPx).padStart(6)}`,
+              `${e.id.padEnd(25)} ${e.available ? "Y" : "N"}  ${fmt(e.heldOut.medianPx).padStart(6)}  ${fmt(e.heldOut.p90Px).padStart(6)}  ${fmt(e.heldOut.medianAbsDxPx).padStart(4)}  ${fmt(e.heldOut.medianAbsDyPx).padStart(4)}`,
           ),
         ].join("\n")}
       </pre>
 
-      <h4 className="diag-heading">Block repeatability (early → late)</h4>
-      <pre className="accuracy-report" aria-label="Block repeatability">
+      <h4 className="diag-heading">
+        Early→late repeatability (per estimator, shared obs)
+      </h4>
+      <pre className="accuracy-report" aria-label="Repeatability summaries">
         {[
-          "location     gap_ms  dpx_x  dpx_y  du     dv     d_head  d_lid",
-          ...bundle.blockRepeatability.map((r) => {
-            const head = r.headDelta
-              ? Math.hypot(r.headDelta.yaw, r.headDelta.pitch, r.headDelta.roll)
-              : null;
-            return `${r.locationKey.padEnd(12)} ${fmt(r.gapMs, 0).padStart(6)}  ${fmt(r.predDeltaPx?.x).padStart(5)}  ${fmt(r.predDeltaPx?.y).padStart(5)}  ${fmt(r.featureDeltaUv?.u, 3).padStart(5)}  ${fmt(r.featureDeltaUv?.v, 3).padStart(5)}  ${fmt(head, 2).padStart(6)}  ${fmt(r.eyelidOpenDelta, 3).padStart(5)}`;
-          }),
+          "estimator                 ok  n_ok  med_dpx  p90_dpx  late_err",
+          ...bundle.repeatabilitySummaries.map(
+            (s) =>
+              `${s.estimatorId.padEnd(25)} ${s.available ? "Y" : "N"}  ${String(s.validLocationCount).padStart(4)}  ${fmt(s.medianPredDeltaMagPx).padStart(7)}  ${fmt(s.p90PredDeltaMagPx).padStart(7)}  ${fmt(s.medianLateAbsErrorPx).padStart(8)}`,
+          ),
         ].join("\n")}
       </pre>
 
-      <h4 className="diag-heading">Drift covariates</h4>
+      <h4 className="diag-heading">Protocol (Task 03.7 evidence)</h4>
+      <pre className="accuracy-report" aria-label="Protocol summary">
+        {[
+          `accepted ${bundle.protocol.totalAccepted} · rejected ${bundle.protocol.totalRejected}`,
+          `median target mismatch ${fmt(bundle.protocol.medianPositionMismatchPx)} px`,
+          `missing measurements ${bundle.protocol.points.filter((p) => p.measurementStatus === "missing").length}`,
+          ...bundle.rejectionCoverage.map(
+            (c) =>
+              `${c.extractor}: accept ${c.acceptedCount}/${c.acceptedCount + c.rejectedCount} (${(c.acceptRate * 100).toFixed(0)}%)`,
+          ),
+        ].join("\n")}
+      </pre>
+
+      <h4 className="diag-heading">Drift covariates (exploratory)</h4>
       <pre className="accuracy-report" aria-label="Drift covariates">
         {[
-          `pairs: ${bundle.driftCovariates.pairCount}`,
-          `predΔ vs headΔ r: ${fmt(bundle.driftCovariates.predDeltaVsHeadDeltaCorr, 2)}`,
-          `predΔ vs eyelidΔ r: ${fmt(bundle.driftCovariates.predDeltaVsEyelidDeltaCorr, 2)}`,
-          `featΔ vs headΔ r: ${fmt(bundle.driftCovariates.featureDeltaVsHeadDeltaCorr, 2)}`,
-          `featΔ vs eyelidΔ r: ${fmt(bundle.driftCovariates.featureDeltaVsEyelidDeltaCorr, 2)}`,
+          `locations: ${bundle.driftCovariates.locationPairCount} · predΔ model: ${bundle.driftCovariates.predDeltaEstimatorId ?? "—"}`,
+          `predΔ vs headΔ r=${fmt(bundle.driftCovariates.predDeltaVsHeadDeltaCorr, 2)} (n=${bundle.driftCovariates.predDeltaVsHeadPairCount})`,
+          `predΔ vs eyelidΔ r=${fmt(bundle.driftCovariates.predDeltaVsEyelidDeltaCorr, 2)} (n=${bundle.driftCovariates.predDeltaVsEyelidPairCount})`,
+          `predΔy vs pitch r=${fmt(bundle.driftCovariates.predDeltaYVsHeadPitchCorr, 2)} (n=${bundle.driftCovariates.predDeltaYVsHeadPitchPairCount})`,
+          `predΔy vs eyelid r=${fmt(bundle.driftCovariates.predDeltaYVsEyelidDeltaCorr, 2)} (n=${bundle.driftCovariates.predDeltaYVsEyelidPairCount})`,
           ...bundle.driftCovariates.notes.map((n) => `· ${n}`),
         ].join("\n")}
       </pre>

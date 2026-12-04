@@ -26,8 +26,16 @@ export type StableGazeExportV1 = {
     frozenPlane: StableGazeBundle["frozenPlane"];
     frozenCameraFrame: StableGazeBundle["frozenCameraFrame"];
     cameraFreezeEnforced: boolean;
+    meanKeyWidthPx: number | null;
+    settleMs: number;
+    protocol: StableGazeBundle["protocol"];
+    rejectionCoverage: StableGazeBundle["rejectionCoverage"];
+    splitCoverage: StableGazeBundle["splitCoverage"];
     estimators: StableGazeBundle["estimators"];
     blockRepeatability: StableGazeBundle["blockRepeatability"];
+    repeatabilitySummaries: StableGazeBundle["repeatabilitySummaries"];
+    midRevisitNote: string;
+    blockPairCovariates: StableGazeBundle["blockPairCovariates"];
     driftCovariates: StableGazeBundle["driftCovariates"];
     weakAxisNotes: string[];
     defectHypothesisNotes: string[];
@@ -45,8 +53,16 @@ export const STABLE_GAZE_EXPORT_KEYS = [
   "frozenPlane",
   "frozenCameraFrame",
   "cameraFreezeEnforced",
+  "meanKeyWidthPx",
+  "settleMs",
+  "protocol",
+  "rejectionCoverage",
+  "splitCoverage",
   "estimators",
   "blockRepeatability",
+  "repeatabilitySummaries",
+  "midRevisitNote",
+  "blockPairCovariates",
   "driftCovariates",
   "weakAxisNotes",
   "defectHypothesisNotes",
@@ -72,8 +88,16 @@ export function allowlistStableGaze(
       ? cloneAggregate(bundle.frozenCameraFrame)
       : null,
     cameraFreezeEnforced: bundle.cameraFreezeEnforced,
+    meanKeyWidthPx: bundle.meanKeyWidthPx,
+    settleMs: bundle.settleMs,
+    protocol: cloneAggregate(bundle.protocol),
+    rejectionCoverage: cloneAggregate(bundle.rejectionCoverage),
+    splitCoverage: cloneAggregate(bundle.splitCoverage),
     estimators: cloneAggregate(bundle.estimators),
     blockRepeatability: cloneAggregate(bundle.blockRepeatability),
+    repeatabilitySummaries: cloneAggregate(bundle.repeatabilitySummaries),
+    midRevisitNote: bundle.midRevisitNote,
+    blockPairCovariates: cloneAggregate(bundle.blockPairCovariates),
     driftCovariates: cloneAggregate(bundle.driftCovariates),
     weakAxisNotes: [...bundle.weakAxisNotes],
     defectHypothesisNotes: [...bundle.defectHypothesisNotes],
@@ -96,7 +120,7 @@ export function buildStableGazeExport(options: {
       includes_sample_predictions: false,
       includes_face_features: false,
       note:
-        "Aggregate estimator, block-repeatability, and drift-covariate summaries only. Raw FaceFeatures, landmarks, UV norms, and model coefficients are never exported.",
+        "Aggregate protocol, estimator, block-repeatability, and drift-covariate summaries only. Raw FaceFeatures, landmarks, UV norms, and model coefficients are never exported.",
     },
     experiment: allowlistStableGaze(options.bundle),
   };

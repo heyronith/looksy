@@ -545,8 +545,10 @@ export class StableGazeSession {
         targets: this.targets,
         frozenPlane: this.frozenPlane ?? this.plane,
         frozenCameraFrame: this.frozenCameraFrame,
+        rejectTallies: [...this.rejectByTarget.values()],
         experimentSeed: this.experimentSeed,
         meanKeyWidthPx: this.meanKeyWidthPx,
+        settleMs: this.settleMs,
         dataSource: "session_held_out",
       });
       this.phase = "complete";

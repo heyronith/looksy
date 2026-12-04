@@ -1,5 +1,9 @@
 import type { AxisErrorSummary } from "./signalStats";
 import type { FrameSize } from "./frameGeometry";
+import type {
+  ProtocolAuditSummary,
+  RejectionCoverageCompare,
+} from "./signalAuditTypes";
 import type { PlaneBounds } from "./types";
 
 export type StableGazeEstimatorId =
@@ -14,6 +18,8 @@ export type StableGazeEstimatorRow = {
     | "legacy_no_norm_poly"
     | "indep_axis_linear"
     | "std_minimal_affine";
+  /** False when fit failed — repeatability rows for this id are unavailable. */
+  available: boolean;
   heldOut: AxisErrorSummary;
   baselineCenter: AxisErrorSummary;
   heldOutMedianKeys: number | null;
@@ -23,32 +29,84 @@ export type StableGazeEstimatorRow = {
   note: string;
 };
 
-export type BlockRepeatabilityRow = {
+/** Per-estimator early→late location row on shared observations only. */
+export type EstimatorRepeatabilityLocation = {
+  estimatorId: StableGazeEstimatorId;
+  available: boolean;
   locationKey: string;
   earlyTargetId: string;
   lateTargetId: string;
-  earlyBlockId: string;
-  lateBlockId: string;
   gapMs: number | null;
+  earlySharedCount: number;
+  lateSharedCount: number;
+  /** Signed late−early prediction shift in plane px. */
   predDeltaPx: { x: number; y: number } | null;
-  predDeltaNorm: number | null;
-  featureDeltaUv: { u: number; v: number } | null;
-  headDelta: { yaw: number; pitch: number; roll: number } | null;
-  eyelidOpenDelta: number | null;
+  predDeltaMagPx: number | null;
+  withinVisitDispersionEarlyPx: number | null;
+  withinVisitDispersionLatePx: number | null;
+  /** Mean absolute error of late-block predictions vs intended (px). */
+  lateAbsErrorPx: number | null;
   note: string;
 };
 
+export type EstimatorRepeatabilitySummary = {
+  estimatorId: StableGazeEstimatorId;
+  available: boolean;
+  locationCount: number;
+  validLocationCount: number;
+  medianPredDeltaMagPx: number | null;
+  p90PredDeltaMagPx: number | null;
+  medianLateAbsErrorPx: number | null;
+  note: string;
+};
+
+/** Location-level feature / pose covariates (estimator-independent). */
+export type BlockPairCovariates = {
+  locationKey: string;
+  earlyTargetId: string;
+  lateTargetId: string;
+  gapMs: number | null;
+  featureDeltaUv: { u: number; v: number } | null;
+  headDelta: { yaw: number; pitch: number; roll: number } | null;
+  headValidFrameCountEarly: number;
+  headValidFrameCountLate: number;
+  eyelidOpenDelta: number | null;
+  /** How openness was aggregated when available. */
+  eyelidAggregation: "both_eyes" | "left_only" | "right_only" | "missing";
+  eyelidValidFrameCountEarly: number;
+  eyelidValidFrameCountLate: number;
+};
+
 export type DriftCovariateSummary = {
-  /** |predΔ| vs |headΔ| (yaw/pitch/roll hypot) across early→late pairs. */
+  /** Exploratory |predΔ| vs |headΔ| using independent-axis when available. */
   predDeltaVsHeadDeltaCorr: number | null;
-  /** |predΔ| vs |Δeye_open|. */
+  predDeltaVsHeadPairCount: number;
   predDeltaVsEyelidDeltaCorr: number | null;
-  /** |featureΔuv| vs |headΔ|. */
+  predDeltaVsEyelidPairCount: number;
+  /** Per-axis exploratory correlations (vertical failure probe). */
+  predDeltaXVsHeadYawCorr: number | null;
+  predDeltaXVsHeadYawPairCount: number;
+  predDeltaYVsHeadPitchCorr: number | null;
+  predDeltaYVsHeadPitchPairCount: number;
+  predDeltaYVsEyelidDeltaCorr: number | null;
+  predDeltaYVsEyelidPairCount: number;
   featureDeltaVsHeadDeltaCorr: number | null;
-  /** |featureΔuv| vs |Δeye_open|. */
+  featureDeltaVsHeadPairCount: number;
   featureDeltaVsEyelidDeltaCorr: number | null;
-  pairCount: number;
+  featureDeltaVsEyelidPairCount: number;
+  /** Total early→late location pairs in the plan (not all usable). */
+  locationPairCount: number;
+  /** Estimator id used for predΔ correlations, or null if none available. */
+  predDeltaEstimatorId: StableGazeEstimatorId | null;
   notes: string[];
+};
+
+export type SplitCoverageRow = {
+  split: "early" | "mid" | "late" | "validation" | "all";
+  observationCount: number;
+  sharedValidCount: number;
+  v1Accepted: number;
+  eyeWidthUvAccepted: number;
 };
 
 export type StableGazeBundle = {
@@ -61,8 +119,20 @@ export type StableGazeBundle = {
   frozenPlane: PlaneBounds;
   frozenCameraFrame: FrameSize | null;
   cameraFreezeEnforced: boolean;
+  /** Measured mean key width used for key-normalized errors (null if unavailable). */
+  meanKeyWidthPx: number | null;
+  settleMs: number;
+  /** Task 03.7-style protocol evidence (render/timing/rejects). */
+  protocol: ProtocolAuditSummary;
+  rejectionCoverage: RejectionCoverageCompare[];
+  splitCoverage: SplitCoverageRow[];
   estimators: StableGazeEstimatorRow[];
-  blockRepeatability: BlockRepeatabilityRow[];
+  /** Per-estimator × location early→late repeatability on shared obs. */
+  blockRepeatability: EstimatorRepeatabilityLocation[];
+  repeatabilitySummaries: EstimatorRepeatabilitySummary[];
+  /** Mid-block revisits are not part of the primary early→late comparison. */
+  midRevisitNote: string;
+  blockPairCovariates: BlockPairCovariates[];
   driftCovariates: DriftCovariateSummary;
   weakAxisNotes: string[];
   defectHypothesisNotes: string[];
