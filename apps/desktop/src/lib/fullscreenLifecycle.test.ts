@@ -319,6 +319,60 @@ describe("session invalidation / idempotent teardown", () => {
   });
 });
 
+describe("idle teardown does not strand a settled teardownPromise", () => {
+  function makeController(
+    restore: (prior: WindowGeometrySnapshot | null) => Promise<void> = async () =>
+      undefined,
+  ) {
+    return new FullscreenTransitionController({
+      enterFullscreen: async () => ({
+        ok: true,
+        prior: priorWindow,
+        confirmed: fullscreenWindow,
+      }),
+      restore,
+      readGeometry: async () => fullscreenWindow,
+      readPlane: () => ({ left: 0, top: 0, width: 1440, height: 900 }),
+      getDpr: () => 2,
+      sleep: async () => undefined,
+      maxSettleAttempts: 2,
+    });
+  }
+
+  it("fresh controller: await teardown() then runEntry commits", async () => {
+    const controller = makeController();
+    await controller.teardown();
+    expect(controller.isBusy()).toBe(false);
+    const entry = await controller.runEntry();
+    expect(entry.status).toBe("committed");
+  });
+
+  it("repeated idle teardown then runEntry commits", async () => {
+    const controller = makeController();
+    await controller.teardown();
+    await controller.teardown();
+    await controller.teardown();
+    expect(controller.isBusy()).toBe(false);
+    const entry = await controller.runEntry();
+    expect(entry.status).toBe("committed");
+  });
+
+  it("committed restore then idle teardown then runEntry commits", async () => {
+    const restores: Array<WindowGeometrySnapshot | null> = [];
+    const controller = makeController(async (prior) => {
+      restores.push(prior ? { ...prior } : null);
+    });
+    expect((await controller.runEntry()).status).toBe("committed");
+    await controller.teardown();
+    expect(restores).toEqual([priorWindow]);
+    // Idle teardown after restore must not block the next entry.
+    await controller.teardown();
+    expect(controller.isBusy()).toBe(false);
+    const entry = await controller.runEntry();
+    expect(entry.status).toBe("committed");
+  });
+});
+
 describe("deferred-promise: concurrent teardown coalesces", () => {
   it("joins simultaneous teardowns during pending restore; B waits; one restore", async () => {
     const restores: Array<WindowGeometrySnapshot | null> = [];

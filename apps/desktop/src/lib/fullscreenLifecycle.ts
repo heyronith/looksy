@@ -173,8 +173,11 @@ export class FullscreenTransitionController {
     this.teardownHoldingLock = true;
     this.busy = true;
 
-    const op = (async () => {
-      try {
+    // Defer body so owner finally cannot run before teardownPromise is published.
+    // An idle sync IIFE would clear teardownPromise in finally, then the
+    // assignment below would stick a settled promise forever and block runEntry.
+    const op = Promise.resolve()
+      .then(async () => {
         if (this.entryPromise) {
           // In-flight entry keeps attempt-local prior and performs its restore.
           await this.entryPromise;
@@ -185,13 +188,13 @@ export class FullscreenTransitionController {
           this.sessionPrior = null;
           await this.restorePrior(prior);
         }
-      } finally {
+      })
+      .finally(() => {
         // Only the coalesced-owner clears the lock / shared promise.
         this.teardownHoldingLock = false;
         this.busy = false;
         this.teardownPromise = null;
-      }
-    })();
+      });
 
     this.teardownPromise = op;
     return op;
