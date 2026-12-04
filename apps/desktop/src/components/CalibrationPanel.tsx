@@ -26,7 +26,6 @@ import {
   type FullscreenSessionSnapshot,
 } from "../gaze/fullScreenFeasibilitySession";
 import type { PhysicalDisplayConfig } from "../gaze/fullScreenFeasibilityTypes";
-import type { WindowGeometrySnapshot } from "../lib/windowGeometry";
 import {
   enterFeasibilityFullscreen,
   readWindowGeometry,
@@ -261,7 +260,6 @@ export function CalibrationPanel({
       minSampleSpacingMs: 80,
     }),
   );
-  const priorWindowRef = useRef<WindowGeometrySnapshot | null>(null);
   const fullscreenTransitionRef = useRef<FullscreenTransitionController | null>(
     null,
   );
@@ -335,12 +333,19 @@ export function CalibrationPanel({
 
   const terminalFullscreenRestore = useEffectEvent(async () => {
     const transition = fullscreenTransitionRef.current;
-    if (transition && (transition.ownedPriorSnapshot() || transition.isBusy())) {
+    if (!transition) return;
+    setFullscreenTransitionBusy(true);
+    try {
       await transition.teardown();
-    } else {
-      await restoreWindowGeometry(priorWindowRef.current);
+    } catch (err) {
+      setSaveNote(
+        err instanceof Error
+          ? `Fullscreen restore failed: ${err.message}`
+          : `Fullscreen restore failed: ${String(err)}`,
+      );
+    } finally {
+      setFullscreenTransitionBusy(transition.isBusy());
     }
-    priorWindowRef.current = null;
   });
 
   const applyFullscreenSnapshot = useEffectEvent(
@@ -454,9 +459,11 @@ export function CalibrationPanel({
       fullscreen.dispose();
       transition?.requestCancel();
       void (async () => {
-        if (transition) await transition.teardown();
-        else await restoreWindowGeometry(priorWindowRef.current);
-        priorWindowRef.current = null;
+        try {
+          if (transition) await transition.teardown();
+        } catch {
+          // Unmount — surface is gone; native restore may still have thrown.
+        }
       })();
     };
   }, []);
@@ -653,14 +660,20 @@ export function CalibrationPanel({
   }
 
   async function restoreFeasibilityWindow() {
-    // Event-handler path: same ownership rules as EffectEvent restore.
     const transition = fullscreenTransitionRef.current;
-    if (transition && (transition.ownedPriorSnapshot() || transition.isBusy())) {
+    if (!transition) return;
+    setFullscreenTransitionBusy(true);
+    try {
       await transition.teardown();
-    } else {
-      await restoreWindowGeometry(priorWindowRef.current);
+    } catch (err) {
+      setSaveNote(
+        err instanceof Error
+          ? `Fullscreen restore failed: ${err.message}`
+          : `Fullscreen restore failed: ${String(err)}`,
+      );
+    } finally {
+      setFullscreenTransitionBusy(transition.isBusy());
     }
-    priorWindowRef.current = null;
   }
 
   function selectedFitConfig(): CalibrationFitConfig {
@@ -805,7 +818,6 @@ export function CalibrationPanel({
         refreshSession();
 
         const outcome = await transition.runEntry();
-        priorWindowRef.current = transition.ownedPriorSnapshot();
 
         if (outcome.status === "cancelled") {
           setFullscreenSession(fullscreenRef.current.cancel());

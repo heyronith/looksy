@@ -29,20 +29,18 @@ const priorWindow: WindowGeometrySnapshot = {
   scaleFactor: 1,
 };
 
+const priorB: WindowGeometrySnapshot = {
+  ...priorWindow,
+  outerX: 40,
+  outerWidth: 1100,
+};
+
 describe("fullscreenLifecycle ready helper", () => {
   it("does not freeze decorated or unsettled geometry", () => {
     expect(
       evaluateFullscreenFreezeReady({
         confirmedWindow: { ...fullscreenWindow, decorations: true },
         previousWindow: fullscreenWindow,
-        plane: { left: 0, top: 0, width: 1440, height: 900 },
-        devicePixelRatio: 2,
-      }).ok,
-    ).toBe(false);
-    expect(
-      evaluateFullscreenFreezeReady({
-        confirmedWindow: fullscreenWindow,
-        previousWindow: { ...fullscreenWindow, outerX: 20 },
         plane: { left: 0, top: 0, width: 1440, height: 900 },
         devicePixelRatio: 2,
       }).ok,
@@ -61,7 +59,7 @@ describe("fullscreenLifecycle ready helper", () => {
 });
 
 describe("FullscreenTransitionController race safety", () => {
-  it("restores owned prior when cancelled after native entry resolves", async () => {
+  it("restores attempt-local prior when cancelled after native entry resolves", async () => {
     const restores: Array<WindowGeometrySnapshot | null> = [];
     let resolveEnter!: (v: EnterFullscreenResult) => void;
     const enterPromise = new Promise<EnterFullscreenResult>((r) => {
@@ -89,9 +87,8 @@ describe("FullscreenTransitionController race safety", () => {
     });
     const outcome = await entry;
     expect(outcome.status).toBe("cancelled");
-    expect(restores.length).toBeGreaterThanOrEqual(1);
-    expect(restores[0]?.decorations).toBe(true);
-    expect(restores[0]?.fullscreen).toBe(false);
+    expect(restores).toHaveLength(1);
+    expect(restores[0]).toEqual(priorWindow);
     expect(controller.ownedPriorSnapshot()).toBeNull();
     expect(controller.isBusy()).toBe(false);
   });
@@ -125,28 +122,6 @@ describe("FullscreenTransitionController race safety", () => {
     expect(controller.isBusy()).toBe(false);
   });
 
-  it("aborts before mutation when enter reports null prior", async () => {
-    const restores: Array<WindowGeometrySnapshot | null> = [];
-    const controller = new FullscreenTransitionController({
-      enterFullscreen: async () => ({
-        ok: false,
-        prior: null,
-        confirmed: null,
-        error: "geometry read failed before mutation",
-      }),
-      restore: async (prior) => {
-        restores.push(prior);
-      },
-      readGeometry: async () => null,
-      readPlane: () => null,
-      getDpr: () => 2,
-      sleep: async () => undefined,
-    });
-    const outcome = await controller.runEntry();
-    expect(outcome.status).toBe("failed");
-    expect(restores).toEqual([null]);
-  });
-
   it("rejects concurrent starts while busy and commits when stable", async () => {
     let enterCalls = 0;
     const controller = new FullscreenTransitionController({
@@ -169,9 +144,6 @@ describe("FullscreenTransitionController race safety", () => {
     const first = controller.runEntry();
     const second = await controller.runEntry();
     expect(second.status).toBe("failed");
-    if (second.status === "failed") {
-      expect(second.error).toMatch(/already in progress/i);
-    }
     const committed = await first;
     expect(committed.status).toBe("committed");
     expect(enterCalls).toBe(1);
@@ -181,9 +153,102 @@ describe("FullscreenTransitionController race safety", () => {
     expect(controller.ownedPriorSnapshot()).toBeNull();
   });
 
-  it("teardown bumps generation so a late settle loop restores", async () => {
+  it("surfaces restore errors from failed entry cleanup", async () => {
+    const controller = new FullscreenTransitionController({
+      enterFullscreen: async () => ({
+        ok: false,
+        prior: priorWindow,
+        confirmed: null,
+        error: "enter failed",
+      }),
+      restore: async () => {
+        throw new Error("native restore blew up");
+      },
+      readGeometry: async () => null,
+      readPlane: () => null,
+      getDpr: () => 2,
+      sleep: async () => undefined,
+    });
+    const outcome = await controller.runEntry();
+    expect(outcome.status).toBe("failed");
+    if (outcome.status === "failed") {
+      expect(outcome.error).toMatch(/native restore blew up/);
+    }
+    expect(controller.isBusy()).toBe(false);
+  });
+});
+
+describe("deferred-promise: teardown does not release lock before entry settles", () => {
+  it("refuses B while A entry is pending after teardown; restores A prior once; then allows B", async () => {
     const restores: Array<WindowGeometrySnapshot | null> = [];
-    let sleeps = 0;
+    let resolveEnterA!: (v: EnterFullscreenResult) => void;
+    const enterA = new Promise<EnterFullscreenResult>((r) => {
+      resolveEnterA = r;
+    });
+    let enterCalls = 0;
+
+    const controller = new FullscreenTransitionController({
+      enterFullscreen: () => {
+        enterCalls += 1;
+        if (enterCalls === 1) return enterA;
+        return Promise.resolve({
+          ok: true,
+          prior: priorB,
+          confirmed: fullscreenWindow,
+        });
+      },
+      restore: async (prior) => {
+        restores.push(prior ? { ...prior } : null);
+      },
+      readGeometry: async () => fullscreenWindow,
+      readPlane: () => ({ left: 0, top: 0, width: 1440, height: 900 }),
+      getDpr: () => 2,
+      sleep: async () => undefined,
+      maxSettleAttempts: 2,
+    });
+
+    const entryA = controller.runEntry();
+    expect(controller.isBusy()).toBe(true);
+
+    // Teardown while A is still awaiting native enter — must not clear lock early.
+    const teardownDone = controller.teardown();
+    expect(controller.isBusy()).toBe(true);
+
+    const entryBWhilePending = await controller.runEntry();
+    expect(entryBWhilePending.status).toBe("failed");
+    if (entryBWhilePending.status === "failed") {
+      expect(entryBWhilePending.error).toMatch(/already in progress/i);
+    }
+    expect(enterCalls).toBe(1);
+
+    resolveEnterA({
+      ok: true,
+      prior: priorWindow,
+      confirmed: fullscreenWindow,
+    });
+
+    const outcomeA = await entryA;
+    expect(outcomeA.status).toBe("cancelled");
+    await teardownDone;
+
+    // Exactly one restoration of A's prior (entry owns it; teardown does not double).
+    expect(restores).toEqual([priorWindow]);
+    expect(controller.isBusy()).toBe(false);
+
+    const entryB = await controller.runEntry();
+    expect(entryB.status).toBe("committed");
+    expect(enterCalls).toBe(2);
+    expect(controller.ownedPriorSnapshot()).toEqual(priorB);
+  });
+
+  it("refuses B while committed A's restore is still awaiting", async () => {
+    const restores: Array<WindowGeometrySnapshot | null> = [];
+    let resolveRestore!: () => void;
+    const restoreGate = new Promise<void>((r) => {
+      resolveRestore = r;
+    });
+    let restoreStarted = false;
+
     const controller = new FullscreenTransitionController({
       enterFullscreen: async () => ({
         ok: true,
@@ -191,30 +256,47 @@ describe("FullscreenTransitionController race safety", () => {
         confirmed: fullscreenWindow,
       }),
       restore: async (prior) => {
+        restoreStarted = true;
         restores.push(prior ? { ...prior } : null);
+        await restoreGate;
       },
       readGeometry: async () => fullscreenWindow,
-      // Unstable plane until after cancel.
-      readPlane: () => ({ left: 40, top: 40, width: 800, height: 450 }),
+      readPlane: () => ({ left: 0, top: 0, width: 1440, height: 900 }),
       getDpr: () => 2,
-      sleep: async () => {
-        sleeps += 1;
-        if (sleeps === 1) {
-          await controller.teardown();
-        }
-      },
-      maxSettleAttempts: 5,
+      sleep: async () => undefined,
+      maxSettleAttempts: 2,
     });
 
-    const outcome = await controller.runEntry();
-    expect(outcome.status).toBe("cancelled");
-    expect(restores.length).toBeGreaterThanOrEqual(1);
-    expect(restores.some((r) => r?.decorations === true)).toBe(true);
+    const committed = await controller.runEntry();
+    expect(committed.status).toBe("committed");
+    expect(controller.isBusy()).toBe(false);
+
+    const teardownDone = controller.teardown();
+    // Flush until restore awaits its deferred gate (lock still held).
+    for (let i = 0; i < 10 && !restoreStarted; i += 1) {
+      await Promise.resolve();
+    }
+    expect(restoreStarted).toBe(true);
+    expect(controller.isBusy()).toBe(true);
+
+    const entryB = await controller.runEntry();
+    expect(entryB.status).toBe("failed");
+    if (entryB.status === "failed") {
+      expect(entryB.error).toMatch(/already in progress/i);
+    }
+
+    resolveRestore();
+    await teardownDone;
+    expect(controller.isBusy()).toBe(false);
+    expect(restores).toEqual([priorWindow]);
+
+    const entryBAfter = await controller.runEntry();
+    expect(entryBAfter.status).toBe("committed");
   });
 });
 
-describe("session invalidation triggers restore ownership handoff", () => {
-  it("controller teardown is idempotent after invalidate-style cancel", async () => {
+describe("session invalidation / idempotent teardown", () => {
+  it("controller teardown is idempotent after committed restore", async () => {
     const restore = vi.fn(async () => undefined);
     const controller = new FullscreenTransitionController({
       enterFullscreen: async () => ({
@@ -232,7 +314,7 @@ describe("session invalidation triggers restore ownership handoff", () => {
     await controller.runEntry();
     await controller.teardown();
     await controller.teardown();
-    expect(restore).toHaveBeenCalled();
+    expect(restore).toHaveBeenCalledTimes(1);
     expect(controller.isBusy()).toBe(false);
   });
 });

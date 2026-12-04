@@ -1,6 +1,12 @@
 /**
  * Pure helpers + race-safe async controller for Task 03.11 fullscreen
  * prepare → enter → freeze → restore lifecycle.
+ *
+ * Concurrency rules:
+ * - One transition lock covers native entry AND any restoration it owns.
+ * - Cancellation bumps generation; the in-flight entry keeps the lock and
+ *   performs attempt-local restoration (teardown does not steal/clear it).
+ * - New runEntry is refused until entry and restoration promises have settled.
  */
 
 import type { PlaneBounds } from "../gaze/types";
@@ -76,6 +82,7 @@ export type EnterFullscreenResult = {
 
 export type FullscreenTransitionDeps = {
   enterFullscreen: () => Promise<EnterFullscreenResult>;
+  /** May throw — restore errors surface to callers. */
   restore: (prior: WindowGeometrySnapshot | null) => Promise<void>;
   readGeometry: () => Promise<WindowGeometrySnapshot | null>;
   readPlane: () => PlaneBounds | null;
@@ -95,13 +102,22 @@ export type FullscreenEntryOutcome =
   | { status: "failed"; error: string };
 
 /**
- * Serializes fullscreen entry/teardown. Owns the pre-mutation prior snapshot so
- * cancel / generation bump / unmount after native entry always restores.
+ * Serializes fullscreen entry/teardown. Attempt-local priors; lock held until
+ * entry and any owned restoration both settle.
  */
 export class FullscreenTransitionController {
   private gen = 0;
+  /** True while entry or restore is in flight. */
   private busy = false;
-  private ownedPrior: WindowGeometrySnapshot | null = null;
+  /** Committed session prior — only set after successful commit. */
+  private sessionPrior: WindowGeometrySnapshot | null = null;
+  /** In-flight runEntry promise. */
+  private entryPromise: Promise<FullscreenEntryOutcome> | null = null;
+  /**
+   * Teardown is waiting on in-flight entry and/or performing committed restore.
+   * While set, entry's finally must not release the lock.
+   */
+  private teardownHoldingLock = false;
   private readonly deps: FullscreenTransitionDeps;
 
   constructor(deps: FullscreenTransitionDeps) {
@@ -116,8 +132,9 @@ export class FullscreenTransitionController {
     return this.gen;
   }
 
+  /** Committed-session prior only (not in-flight attempt-local prior). */
   ownedPriorSnapshot(): WindowGeometrySnapshot | null {
-    return this.ownedPrior ? { ...this.ownedPrior } : null;
+    return this.sessionPrior ? { ...this.sessionPrior } : null;
   }
 
   /** Bump generation so in-flight entry aborts at the next await checkpoint. */
@@ -126,139 +143,173 @@ export class FullscreenTransitionController {
     return this.gen;
   }
 
-  /**
-   * Restore owned prior (if any) and clear ownership. Safe to call repeatedly.
-   * Bumps generation so any still-running entry treats itself as cancelled.
-   */
-  async teardown(): Promise<void> {
-    this.gen += 1;
-    const prior = this.ownedPrior;
-    this.ownedPrior = null;
-    await this.deps.restore(prior);
-    this.busy = false;
-  }
-
   private stale(myGen: number): boolean {
     return myGen !== this.gen;
   }
 
-  private async abortOwned(): Promise<FullscreenEntryOutcome> {
-    const prior = this.ownedPrior;
-    this.ownedPrior = null;
+  private async restorePrior(
+    prior: WindowGeometrySnapshot | null,
+  ): Promise<void> {
     await this.deps.restore(prior);
-    // This entry attempt is finished (cancelled); always clear busy so a later
-    // start is not stranded. A concurrent runEntry is refused while busy was
-    // true, so no newer owner relies on this flag remaining set.
-    this.busy = false;
-    return { status: "cancelled" };
+  }
+
+  /**
+   * Cancel in-flight entry (if any) and restore committed session prior.
+   * While an entry is awaiting native enter, only bumps generation and waits
+   * for that entry to own restoration — does not clear its attempt-local prior
+   * or release the lock early.
+   */
+  async teardown(): Promise<void> {
+    this.gen += 1;
+    this.teardownHoldingLock = true;
+    this.busy = true;
+    try {
+      if (this.entryPromise) {
+        // In-flight entry keeps attempt-local prior and performs its restore.
+        await this.entryPromise;
+      }
+
+      if (this.sessionPrior) {
+        const prior = this.sessionPrior;
+        this.sessionPrior = null;
+        await this.restorePrior(prior);
+      }
+    } finally {
+      this.teardownHoldingLock = false;
+      this.busy = false;
+    }
   }
 
   /**
    * Enter native fullscreen, wait for stable plane, return freeze payload.
-   * Checks cancellation after every await and restores owned prior on abort.
+   * Holds busy through enter + any cancel/fail restoration.
    */
   async runEntry(): Promise<FullscreenEntryOutcome> {
-    if (this.busy) {
+    if (this.busy || this.entryPromise || this.teardownHoldingLock) {
       return {
         status: "failed",
         error:
-          "Fullscreen transition already in progress — wait for teardown before starting again.",
+          "Fullscreen transition already in progress — wait for entry/teardown to finish.",
       };
     }
-    // A committed session still owns its prior until teardown; refuse a second
-    // entry that would orphan the first restore snapshot.
-    if (this.ownedPrior) {
+    if (this.sessionPrior) {
       return {
         status: "failed",
         error:
           "Previous fullscreen prior not torn down — cancel/restore before starting again.",
       };
     }
+
     const myGen = ++this.gen;
     this.busy = true;
+    let attemptPrior: WindowGeometrySnapshot | null = null;
 
-    try {
-      const entered = await this.deps.enterFullscreen();
-      // Always capture prior from the entry attempt (even on failure) so partial
-      // decoration/fullscreen mutations can be restored.
-      if (entered.prior) {
-        this.ownedPrior = { ...entered.prior };
-      }
+    const op = (async (): Promise<FullscreenEntryOutcome> => {
+      try {
+        const entered = await this.deps.enterFullscreen();
+        // Attempt-local prior — never published to sessionPrior until commit.
+        attemptPrior = entered.prior ? { ...entered.prior } : null;
 
-      if (this.stale(myGen)) {
-        return await this.abortOwned();
-      }
+        if (this.stale(myGen)) {
+          await this.restorePrior(attemptPrior);
+          attemptPrior = null;
+          return { status: "cancelled" };
+        }
 
-      if (!entered.ok || !entered.confirmed) {
-        const prior = this.ownedPrior;
-        this.ownedPrior = null;
-        await this.deps.restore(prior);
-        this.busy = false;
+        if (!entered.ok || !entered.confirmed) {
+          await this.restorePrior(attemptPrior);
+          attemptPrior = null;
+          return {
+            status: "failed",
+            error:
+              entered.error ??
+              "Could not enter borderless fullscreen for feasibility.",
+          };
+        }
+
+        let lastGeo = entered.confirmed;
+        const attempts = this.deps.maxSettleAttempts ?? 40;
+        for (let attempt = 0; attempt < attempts; attempt += 1) {
+          if (this.stale(myGen)) {
+            await this.restorePrior(attemptPrior);
+            attemptPrior = null;
+            return { status: "cancelled" };
+          }
+          await this.deps.sleep(50);
+          if (this.stale(myGen)) {
+            await this.restorePrior(attemptPrior);
+            attemptPrior = null;
+            return { status: "cancelled" };
+          }
+          const geo = await this.deps.readGeometry();
+          if (this.stale(myGen)) {
+            await this.restorePrior(attemptPrior);
+            attemptPrior = null;
+            return { status: "cancelled" };
+          }
+          const plane = this.deps.readPlane();
+          const ready = evaluateFullscreenFreezeReady({
+            confirmedWindow: geo,
+            previousWindow: lastGeo,
+            plane,
+            devicePixelRatio: this.deps.getDpr(),
+          });
+          if (geo) lastGeo = geo;
+          if (ready.ok) {
+            if (this.stale(myGen)) {
+              await this.restorePrior(attemptPrior);
+              attemptPrior = null;
+              return { status: "cancelled" };
+            }
+            // Commit: publish session prior; release transition busy unless
+            // teardown is already holding the lock.
+            this.sessionPrior = attemptPrior;
+            attemptPrior = null;
+            return {
+              status: "committed",
+              frozenWindow: ready.frozenWindow,
+              frozenPlane: ready.frozenPlane,
+              devicePixelRatio: ready.devicePixelRatio,
+            };
+          }
+        }
+
+        if (this.stale(myGen)) {
+          await this.restorePrior(attemptPrior);
+          attemptPrior = null;
+          return { status: "cancelled" };
+        }
+        await this.restorePrior(attemptPrior);
+        attemptPrior = null;
         return {
           status: "failed",
           error:
-            entered.error ??
-            "Could not enter borderless fullscreen for feasibility.",
+            "Fullscreen geometry did not stabilize — not freezing a prior/partial plane. Retry.",
         };
-      }
-
-      let lastGeo = entered.confirmed;
-      const attempts = this.deps.maxSettleAttempts ?? 40;
-      for (let attempt = 0; attempt < attempts; attempt += 1) {
-        if (this.stale(myGen)) {
-          return await this.abortOwned();
-        }
-        await this.deps.sleep(50);
-        if (this.stale(myGen)) {
-          return await this.abortOwned();
-        }
-        const geo = await this.deps.readGeometry();
-        if (this.stale(myGen)) {
-          return await this.abortOwned();
-        }
-        const plane = this.deps.readPlane();
-        const ready = evaluateFullscreenFreezeReady({
-          confirmedWindow: geo,
-          previousWindow: lastGeo,
-          plane,
-          devicePixelRatio: this.deps.getDpr(),
-        });
-        if (geo) lastGeo = geo;
-        if (ready.ok) {
-          if (this.stale(myGen)) {
-            return await this.abortOwned();
-          }
-          this.busy = false;
+      } catch (err) {
+        const entryError = err instanceof Error ? err.message : String(err);
+        try {
+          await this.restorePrior(attemptPrior);
+        } catch (restoreErr) {
+          const restoreMsg =
+            restoreErr instanceof Error ? restoreErr.message : String(restoreErr);
           return {
-            status: "committed",
-            frozenWindow: ready.frozenWindow,
-            frozenPlane: ready.frozenPlane,
-            devicePixelRatio: ready.devicePixelRatio,
+            status: "failed",
+            error: `${entryError} (restore also failed: ${restoreMsg})`,
           };
         }
+        attemptPrior = null;
+        return { status: "failed", error: entryError };
+      } finally {
+        this.entryPromise = null;
+        // Teardown owns lock release when it is waiting on this entry.
+        if (!this.teardownHoldingLock) {
+          this.busy = false;
+        }
       }
+    })();
 
-      if (this.stale(myGen)) {
-        return await this.abortOwned();
-      }
-      const prior = this.ownedPrior;
-      this.ownedPrior = null;
-      await this.deps.restore(prior);
-      this.busy = false;
-      return {
-        status: "failed",
-        error:
-          "Fullscreen geometry did not stabilize — not freezing a prior/partial plane. Retry.",
-      };
-    } catch (err) {
-      const prior = this.ownedPrior;
-      this.ownedPrior = null;
-      await this.deps.restore(prior);
-      this.busy = false;
-      return {
-        status: "failed",
-        error: err instanceof Error ? err.message : String(err),
-      };
-    }
+    this.entryPromise = op;
+    return op;
   }
 }

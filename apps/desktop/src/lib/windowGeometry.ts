@@ -113,28 +113,25 @@ export async function enterFeasibilityFullscreen(): Promise<{
   }
 }
 
-/** Restore decorations / size / position from a prior snapshot. */
+/**
+ * Restore decorations / size / position from a prior snapshot.
+ * Propagates native errors so the transition controller can surface them.
+ */
 export async function restoreWindowGeometry(
   prior: WindowGeometrySnapshot | null,
 ): Promise<void> {
   if (!isTauri() || !prior) return;
-  try {
-    const win = await currentWindow();
-    const { LogicalPosition, LogicalSize } = await import(
-      "@tauri-apps/api/dpi"
-    );
-    await win.setFullscreen(false);
-    await win.setDecorations(prior.decorations);
-    const sf = prior.scaleFactor > 0 ? prior.scaleFactor : 1;
-    await win.setSize(
-      new LogicalSize(prior.outerWidth / sf, prior.outerHeight / sf),
-    );
-    await win.setPosition(
-      new LogicalPosition(prior.outerX / sf, prior.outerY / sf),
-    );
-  } catch {
-    // Best-effort restore — do not throw into experiment teardown.
-  }
+  const win = await currentWindow();
+  const { LogicalPosition, LogicalSize } = await import("@tauri-apps/api/dpi");
+  await win.setFullscreen(false);
+  await win.setDecorations(prior.decorations);
+  const sf = prior.scaleFactor > 0 ? prior.scaleFactor : 1;
+  await win.setSize(
+    new LogicalSize(prior.outerWidth / sf, prior.outerHeight / sf),
+  );
+  await win.setPosition(
+    new LogicalPosition(prior.outerX / sf, prior.outerY / sf),
+  );
 }
 
 export function geometrySnapshotsDiffer(
