@@ -30,8 +30,10 @@ export type ExpectedPoseCue = {
   primaryAxis: "yaw" | "pitch" | "none";
   /**
    * Geometry-derived sign for right-handed Y-up, face toward +Z (camera):
-   * +Rx rotates toward −Y ⇒ nose/chin down ⇒ pitch_down is +pitch.
-   * Verified against rotation math (not duplicated synthetic fixtures alone).
+   * Rx(+θ) turns the nose toward −Y ⇒ chin down is +pitch.
+   * Ry(+θ) turns the nose toward +X, which is the subject's left in an
+   * unmirrored camera image ⇒ turning left is +yaw.
+   * Hardware-verified on 2026-12-04 (M4 MacBook Air orientation check).
    */
   sign: 1 | -1 | 0;
   /** Max |secondary axis| and |roll| vs matched neutral (degrees). */
@@ -40,8 +42,10 @@ export type ExpectedPoseCue = {
 };
 
 /**
- * Pose cue table. Pitch signs follow YXZ / Y-up +Z-facing geometry:
- * pitch_up → negative pitch; pitch_down → positive pitch.
+ * Pose cue table. Both axes follow YXZ / Y-up +Z-facing geometry:
+ * Rx(+θ) → nose toward −Y ⇒ chin down is +pitch; chin up is −pitch.
+ * Ry(+θ) → nose toward +X (subject's left, unmirrored) ⇒ turn left is +yaw;
+ * turn right is −yaw. Hardware-verified 2026-12-04.
  */
 const POSE_KINDS: Array<{
   kind: Exclude<ExpectedPoseCue["kind"], "neutral">;
@@ -79,7 +83,7 @@ const POSE_KINDS: Array<{
       kind: "yaw_left",
       minAbsDeltaDeg: 6,
       primaryAxis: "yaw",
-      sign: -1,
+      sign: 1,
       maxSecondaryAbsDeg: 8,
       maxRollAbsDeg: 10,
     },
@@ -91,7 +95,7 @@ const POSE_KINDS: Array<{
       kind: "yaw_right",
       minAbsDeltaDeg: 6,
       primaryAxis: "yaw",
-      sign: 1,
+      sign: -1,
       maxSecondaryAbsDeg: 8,
       maxRollAbsDeg: 10,
     },
