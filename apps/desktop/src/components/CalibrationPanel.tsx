@@ -8,6 +8,8 @@ import { estimateGaze } from "../gaze/gazeEstimator";
 import {
   assessDisplayPolicy,
   boundsFromDomRect,
+  meanKeyWidthPx,
+  resolveKeyboardPlaneElement,
 } from "../gaze/screenMapping";
 import {
   clearCalibrationLocally,
@@ -16,13 +18,16 @@ import {
 } from "../gaze/storage";
 import { formatAccuracySummary } from "../gaze/evaluateCalibration";
 import type { CalibrationModelV1, PlaneBounds } from "../gaze/types";
+import type { KeyboardLayout } from "../lib/types";
 import type { FaceFeaturesV1, TrackingMetrics, TrackingState } from "../tracking/types";
 
 type Props = {
   features: FaceFeaturesV1 | null;
   trackingState: TrackingState;
   metrics: TrackingMetrics;
-  keyboardPlaneEl: HTMLElement | null;
+  /** Wrapper that contains VisualKeyboard; the active `.keyboard-plane` is resolved inside. */
+  keyboardHostEl: HTMLElement | null;
+  layout: KeyboardLayout | null;
   onModelChange?: (model: CalibrationModelV1 | null) => void;
 };
 
@@ -34,21 +39,49 @@ const emptySession: SessionSnapshot = {
   collected: 0,
   needed: 8,
   rejectedForPoint: 0,
+  settleRemainingMs: 0,
+  awaitingDisplay: false,
   message: null,
   model: null,
   report: null,
   progress: 0,
 };
 
+function observeBounds(
+  el: Element,
+  onBounds: (b: PlaneBounds) => void,
+): () => void {
+  const update = () => {
+    onBounds(boundsFromDomRect(el.getBoundingClientRect()));
+  };
+  update();
+  const ro = new ResizeObserver(update);
+  ro.observe(el);
+  window.addEventListener("scroll", update, true);
+  window.addEventListener("resize", update);
+  return () => {
+    ro.disconnect();
+    window.removeEventListener("scroll", update, true);
+    window.removeEventListener("resize", update);
+  };
+}
+
 export function CalibrationPanel({
   features,
   trackingState,
   metrics,
-  keyboardPlaneEl,
+  keyboardHostEl,
+  layout,
   onModelChange,
 }: Props) {
   const planeRef = useRef<HTMLDivElement>(null);
-  const sessionRef = useRef(new CalibrationSession({ samplesPerPoint: 8 }));
+  const sessionRef = useRef(
+    new CalibrationSession({
+      samplesPerPoint: 8,
+      settleMs: 600,
+      minSampleSpacingMs: 80,
+    }),
+  );
   const [session, setSession] = useState<SessionSnapshot>(emptySession);
   const [model, setModel] = useState<CalibrationModelV1 | null>(
     () => loadCalibrationLocally()?.model ?? null,
@@ -80,31 +113,53 @@ export function CalibrationPanel({
   useEffect(() => {
     const el = planeRef.current;
     if (!el) return;
-    const update = () => {
-      const bounds = boundsFromDomRect(el.getBoundingClientRect());
+    return observeBounds(el, (bounds) => {
       setCalibrationPlane(bounds);
       sessionRef.current.setPlane(bounds);
-    };
-    update();
-    const ro = new ResizeObserver(update);
-    ro.observe(el);
-    return () => ro.disconnect();
+    });
   }, []);
 
   useEffect(() => {
-    if (!keyboardPlaneEl) return;
-    const update = () => {
-      setKeyboardPlane(boundsFromDomRect(keyboardPlaneEl.getBoundingClientRect()));
-    };
-    update();
-    const ro = new ResizeObserver(update);
-    ro.observe(keyboardPlaneEl);
-    return () => ro.disconnect();
-  }, [keyboardPlaneEl]);
+    const planeEl = resolveKeyboardPlaneElement(keyboardHostEl);
+    if (!planeEl) return;
+    return observeBounds(planeEl, setKeyboardPlane);
+  }, [keyboardHostEl, layout]);
+
+  useEffect(() => {
+    const keyPx = meanKeyWidthPx(layout?.keys ?? [], keyboardPlane);
+    sessionRef.current.setAccuracyExtras({
+      meanKeyWidthPx: keyPx,
+      inferenceFps: metrics.inferenceFps || null,
+      inferenceLatencyMs: metrics.latencyMs || null,
+    });
+  }, [layout, keyboardPlane, metrics.inferenceFps, metrics.latencyMs]);
+
+  const awaitingDisplay = session.awaitingDisplay;
+  const currentTargetId = session.current?.id ?? null;
+
+  // Mark target displayed after paint; settling is timed from this call.
+  useEffect(() => {
+    if (!awaitingDisplay || !currentTargetId) return;
+    const id = requestAnimationFrame(() => {
+      sessionRef.current.notifyTargetDisplayed(performance.now());
+      setSession(sessionRef.current.getSnapshot());
+    });
+    return () => cancelAnimationFrame(id);
+  }, [awaitingDisplay, currentTargetId]);
+
+  // Tick settle countdown while settling.
+  useEffect(() => {
+    if (session.phase !== "settling") return;
+    const id = window.setInterval(() => {
+      setSession(sessionRef.current.getSnapshot());
+    }, 50);
+    return () => window.clearInterval(id);
+  }, [session.phase]);
 
   const ingestFrame = useEffectEvent((frame: FaceFeaturesV1 | null) => {
-    if (sessionRef.current.getSnapshot().phase !== "point_collecting") return;
-    const next = sessionRef.current.ingestFeatures(frame);
+    const phase = sessionRef.current.getSnapshot().phase;
+    if (phase !== "point_collecting" && phase !== "settling") return;
+    const next = sessionRef.current.ingestFeatures(frame, performance.now());
     setSession(next);
     if (next.phase === "complete" && next.model) {
       setModel(next.model);
@@ -119,13 +174,12 @@ export function CalibrationPanel({
   const trackingLive =
     trackingState === "tracking" || trackingState === "no_face";
 
-  const mappedKeyboardPlane = keyboardPlaneEl ? keyboardPlane : null;
-
   const estimate = estimateGaze({
     features,
     model,
     calibrationPlane,
-    keyboardPlane: mappedKeyboardPlane,
+    keyboardPlane,
+    crossWindow: false,
   });
 
   function refreshSession() {
@@ -170,6 +224,7 @@ export function CalibrationPanel({
   }
 
   const active =
+    session.phase === "settling" ||
     session.phase === "point_collecting" ||
     session.phase === "point_failed" ||
     session.phase === "fitting";
@@ -178,10 +233,10 @@ export function CalibrationPanel({
     <section className="panel calibration-panel" aria-labelledby="calibration-heading">
       <h2 id="calibration-heading">Gaze calibration</h2>
       <p className="panel-copy">
-        Guided 9-point personalization maps iris/eye geometry to a calibration
-        plane via ridge regression (CPU). This is <strong>not</strong> neural-network
-        training and does not prove usable gaze typing by itself. Validation points
-        are held out of the fit.
+        Guided 9-point personalization with settling time, spaced samples, and
+        fixation stability checks. Mapping is <strong>same-window Settings research
+        only</strong> — floating-keyboard / desktop-global mapping is unsupported.
+        Heuristic quality ≠ calibrated confidence; uncertainty stays null.
       </p>
 
       {displayNote ? (
@@ -189,7 +244,9 @@ export function CalibrationPanel({
           {displayNote}
         </p>
       ) : (
-        <p className="fine-print">Single-display mode. Multi-monitor setups are rejected.</p>
+        <p className="fine-print">
+          Single-display · Settings-local CSS coords · not the floating keyboard window
+        </p>
       )}
 
       <div
@@ -211,7 +268,9 @@ export function CalibrationPanel({
               <span className="calibration-target-dot" />
               {isCurrent ? (
                 <span className="calibration-target-label">
-                  Fixate · {session.collected}/{session.needed}
+                  {session.phase === "settling"
+                    ? `Settle ${(session.settleRemainingMs / 1000).toFixed(1)}s`
+                    : `Fixate · ${session.collected}/${session.needed}`}
                 </span>
               ) : null}
             </span>
@@ -316,12 +375,14 @@ export function CalibrationPanel({
         </p>
       )}
 
-      <h3 className="subheading">Live preview</h3>
+      <h3 className="subheading">Live preview (same-window)</h3>
       <GazePreview
         estimate={estimate}
         model={model}
         features={features}
-        keyboardPoint={estimate.keyboard}
+        keyboardPoint={
+          estimate.mappingFrame === "settings_window_local" ? estimate.keyboard : null
+        }
       />
     </section>
   );

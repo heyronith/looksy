@@ -8,10 +8,14 @@ import type {
   PlaneBounds,
 } from "./types";
 
+/**
+ * Pixel error uses the **calibration plane** CSS dimensions:
+ * dx_px = Δx_norm * calibrationPlane.width, dy_px = Δy_norm * calibrationPlane.height.
+ */
 function errorsFor(
   model: CalibrationModelV1 | null,
   samples: CollectedSample[],
-  plane: PlaneBounds,
+  calibrationPlane: PlaneBounds,
   mode: "model" | "center",
 ): ErrorStats {
   const usable = samples.filter((s) => s.features.validity === "valid" && s.features.vector);
@@ -24,13 +28,12 @@ function errorsFor(
       mode === "center"
         ? { x: 0.5, y: 0.5 }
         : applyModel(model!, s.features.vector!);
-    const dn = Math.hypot(pred.x - s.target.x, pred.y - s.target.y);
-    norms.push(dn);
-    const dx = dn * plane.width; // isotropic approx using width; also use hypot of scaled axes
-    const dyX = (pred.x - s.target.x) * plane.width;
-    const dyY = (pred.y - s.target.y) * plane.height;
-    pxs.push(Math.hypot(dyX, dyY));
-    void dx;
+    const dxNorm = pred.x - s.target.x;
+    const dyNorm = pred.y - s.target.y;
+    norms.push(Math.hypot(dxNorm, dyNorm));
+    pxs.push(
+      Math.hypot(dxNorm * calibrationPlane.width, dyNorm * calibrationPlane.height),
+    );
   }
 
   return {
@@ -40,37 +43,73 @@ function errorsFor(
     p90Px: percentile(pxs, 90),
     medianNorm: median(norms),
     p90Norm: percentile(norms, 90),
-    planeWidthPx: plane.width,
-    planeHeightPx: plane.height,
+    planeWidthPx: calibrationPlane.width,
+    planeHeightPx: calibrationPlane.height,
+  };
+}
+
+function keyWidthBlock(
+  validation: ErrorStats,
+  meanKeyWidthPx: number | null | undefined,
+): AccuracyReport["keyWidthUnits"] {
+  if (
+    meanKeyWidthPx == null ||
+    !Number.isFinite(meanKeyWidthPx) ||
+    meanKeyWidthPx <= 0
+  ) {
+    return {
+      meanKeyWidthPx: null,
+      available: false,
+      validationMedianKeys: null,
+      validationP90Keys: null,
+      note: "unavailable — need measured .keyboard-plane bounds and layout key widths in the same Settings CSS pixel frame",
+    };
+  }
+  return {
+    meanKeyWidthPx,
+    available: true,
+    validationMedianKeys:
+      validation.medianPx != null ? validation.medianPx / meanKeyWidthPx : null,
+    validationP90Keys:
+      validation.p90Px != null ? validation.p90Px / meanKeyWidthPx : null,
+    note: "key-width units = calibration-plane pixel error ÷ mean key width in Settings CSS pixels",
   };
 }
 
 /**
  * Build an accuracy report with train vs held-out validation splits and a
  * trivial constant-center baseline on the same validation samples.
+ *
+ * Key-width errors require `meanKeyWidthPx` from the same Settings viewport
+ * CSS frame; otherwise they are reported as unavailable (never invent a
+ * nominal normalized key width).
  */
 export function buildAccuracyReport(options: {
   model: CalibrationModelV1;
   trainSamples: CollectedSample[];
   validationSamples: CollectedSample[];
-  plane: PlaneBounds;
-  meanKeyWidth?: number;
+  calibrationPlane: PlaneBounds;
+  meanKeyWidthPx?: number | null;
   inferenceFps?: number | null;
   inferenceLatencyMs?: number | null;
   headMovementNote?: string;
 }): AccuracyReport {
-  const meanKeyWidth = options.meanKeyWidth ?? 0.085;
-  const train = errorsFor(options.model, options.trainSamples, options.plane, "model");
+  const train = errorsFor(
+    options.model,
+    options.trainSamples,
+    options.calibrationPlane,
+    "model",
+  );
   const validation = errorsFor(
     options.model,
     options.validationSamples,
-    options.plane,
+    options.calibrationPlane,
     "model",
   );
   const baselineCenter = errorsFor(
     null,
     options.validationSamples,
-    options.plane,
+    options.calibrationPlane,
     "center",
   );
 
@@ -78,13 +117,7 @@ export function buildAccuracyReport(options: {
     train,
     validation,
     baselineCenter,
-    keyWidthUnits: {
-      meanKeyWidth,
-      validationMedianKeys:
-        validation.medianNorm != null ? validation.medianNorm / meanKeyWidth : null,
-      validationP90Keys:
-        validation.p90Norm != null ? validation.p90Norm / meanKeyWidth : null,
-    },
+    keyWidthUnits: keyWidthBlock(validation, options.meanKeyWidthPx),
     headMovementNote:
       options.headMovementNote ??
       "Head-movement impact is not auto-measured in CI; use the Mac checklist to compare still vs slight lean.",
@@ -100,10 +133,17 @@ export function formatAccuracySummary(report: AccuracyReport): string {
   const b = report.baselineCenter;
   const fmt = (n: number | null, digits = 3) =>
     n == null ? "—" : n.toFixed(digits);
+  const keys =
+    report.keyWidthUnits.available
+      ? `median ${fmt(report.keyWidthUnits.validationMedianKeys, 2)} · p90 ${fmt(report.keyWidthUnits.validationP90Keys, 2)} key-widths`
+      : "key-widths unavailable";
   return [
     `Validation n=${v.n} (rejected ${v.rejected})`,
-    `median ${fmt(v.medianNorm)} plane · ${fmt(v.medianPx, 1)} px · ${fmt(report.keyWidthUnits.validationMedianKeys, 2)} key-widths`,
-    `p90 ${fmt(v.p90Norm)} plane · ${fmt(v.p90Px, 1)} px · ${fmt(report.keyWidthUnits.validationP90Keys, 2)} key-widths`,
+    `calibration plane ${v.planeWidthPx.toFixed(0)}×${v.planeHeightPx.toFixed(0)} CSS px`,
+    `median ${fmt(v.medianNorm)} plane · ${fmt(v.medianPx, 1)} px`,
+    `p90 ${fmt(v.p90Norm)} plane · ${fmt(v.p90Px, 1)} px`,
+    keys,
     `baseline center median ${fmt(b.medianNorm)} plane / ${fmt(b.medianPx, 1)} px`,
+    `uncertainty: null (not derived from train RMSE)`,
   ].join("\n");
 }

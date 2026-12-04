@@ -1,51 +1,59 @@
 # Mac hardware evaluation checklist (Task 03)
 
 Repeatable manual protocol. CI uses synthetic fixtures only — this checklist is
-for a real webcam on macOS.
+required before claiming real-webcam feasibility. **Do not invent numbers.**
 
 ## Setup
 
-1. Single display (disconnect or disable extended desktop).
-2. Launch Looksy (`npm run tauri -- dev` from `apps/desktop`).
+1. Single display (no extended desktop).
+2. From repo root: `cd apps/desktop && npm run tauri -- dev`
 3. Sit ~50–70 cm from the camera; face lit from the front.
-4. Start tracking; grant camera permission; confirm landmarks.
+4. **Start tracking**; grant camera; confirm live video + landmarks.
 
-## Calibration
+## Calibration (settling-aware)
 
-1. Start **9-point calibration**; keep head reasonably still.
-2. Fixate each highlighted target until the sample counter finishes.
-3. Complete the four **validation** targets (dashed).
-4. Record the on-screen accuracy report:
-   - Validation median / p90 (plane, px, key-widths)
+1. Scroll so the calibration plane and Settings keyboard are both visible.
+2. Start **9-point calibration**.
+3. For each target: wait for **Settle …s**, then hold fixation until
+   `Fixate · n/needed` completes. Do not rush during settle.
+4. Complete dashed **validation** targets the same way.
+5. Record the accuracy report **verbatim**:
+   - Calibration plane size (CSS px)
+   - Validation n / rejected
+   - Median & p90 (plane units and px)
+   - Key-width line (`unavailable` or numeric)
    - Baseline center median
-   - Inference FPS and latency
-5. Optionally enable **Extra fit points** and recalibrate; note any change.
-6. Click **Save locally** only if you want persistence; confirm Clear works.
+   - Inference FPS / latency
+6. Optional: enable **Extra fit points**, recalibrate, note differences.
+7. **Save locally** only if desired; confirm **Clear saved** works.
 
-## Live preview
+## Mapping sanity (same-window only)
 
-1. After calibration, move your gaze across the preview plane.
-2. Confirm the lavender marker is **predicted gaze**, distinct from raw iris text readouts.
-3. If quality is marginal/insufficient, confirm the warning is visible.
+1. Confirm live preview lavender marker moves with gaze on the calibration plane.
+2. Confirm keyboard-plane outline mapping uses the Settings `.keyboard-plane`
+   (keys), not empty wrapper chrome.
+3. Confirm UI copy states floating-keyboard / desktop-global mapping is unsupported.
+4. Resize and scroll the Settings window; confirm markers still track (bounds refresh).
 
 ## Head movement
 
-1. Recollect or watch live preview while leaning ~5–10 cm left/right.
-2. Note qualitative degradation (do not claim a number you did not measure).
+1. After a successful calibration, lean ~5–10 cm left/right while watching preview.
+2. Note qualitative degradation only if observed — no fabricated metrics.
 
 ## Privacy / lifecycle
 
-1. Stop tracking; confirm the camera indicator clears.
-2. Quit the app; confirm no unexpected network activity for video/landmarks.
+1. **Stop** tracking; confirm OS camera indicator clears.
+2. No video/landmark upload expected.
 
-## Record
+## Record table (fill only with measured values)
 
 | Metric | Value |
 |--------|-------|
 | Date / machine | |
 | Camera | |
-| Validation median (plane / px / keys) | |
-| Validation p90 (plane / px / keys) | |
+| Validation n / rejected | |
+| Median (plane / px / keys) | |
+| p90 (plane / px / keys) | |
 | Baseline center median | |
 | Inference FPS / latency | |
 | Head-move note | |

@@ -3,11 +3,23 @@
 ## What this is
 
 Per-user **personalization** that maps MediaPipe-derived eye/face geometry to a
-normalized **calibration plane**, then optionally into the keyboard plane.
+normalized **calibration plane**, then optionally into the Settings-window
+keyboard plane.
 
 It uses **ridge regression with a polynomial feature basis** on the CPU. That is
 routine numerical fitting — **not** neural-network training, and not an excuse to
 claim production gaze typing from a cursor demo.
+
+## Sampling protocol
+
+For every fit and validation target:
+
+1. Target becomes visible → `notifyTargetDisplayed` (UI after paint).
+2. **Settling interval** (default 600 ms) — no samples accepted.
+3. Collect **unique**, timestamp-ordered observations with **minimum spacing**.
+4. Reject blinks / missing face / missing iris / **stale frames** / **unstable**
+   iris motion between accepted samples.
+5. Retry resets settle; cancel clears the session without a model.
 
 ## Observed vs inferred measurements
 
@@ -20,37 +32,35 @@ claim production gaze typing from a cursor demo.
 | Head pose yaw/pitch/roll | Inferred / experimental | From facial transform matrix |
 | Predicted screen gaze | Inferred | Output of the fitted mapping |
 | Heuristic quality score | Heuristic | Derived from validation error bands — **not** a calibrated probability |
+| `GazeSampleV1.uncertainty` | Reserved | **null** until held-out axis-wise estimates exist (train RMSE is not used) |
 
-## Pipeline
+## Coordinate frames
 
-```text
-FaceFeaturesV1
-  → extractGazeFeatures (reject blink / no face / missing iris)
-  → expandBasis (bias + linear + iris squares + selected crosses)
-  → ridgeRegression → CalibrationModelV1
-  → estimateGaze → calibration-plane point
-  → screen CSS via plane bounds
-  → keyboard-plane GazeSampleV1 (may leave [0,1]; never clamped into a key)
-```
+| Frame | Status |
+|-------|--------|
+| Settings-window-local (viewport CSS / `getBoundingClientRect`) | Supported for research mapping |
+| Desktop-global display pixels | **Unsupported** |
+| Floating keyboard Tauri webview | **Unsupported** — Settings rects do not locate that window |
 
-## Protocol
+Keyboard geometry must use the active **`.keyboard-plane`** element (not a wrapper).
+Bounds refresh on resize **and** scroll.
 
-1. **Fit targets:** 9-point grid (optional 4 extras). Multiple valid samples per point.
-2. **Validation targets:** 4 held-out points (`val-*`) — **not** used for fitting.
-3. Report median / p90 error in normalized plane units, CSS pixels, and mean key-width units.
-4. Compare against a **constant-center** baseline on the same validation samples.
-5. Local save is **opt-in** (`localStorage`); video/landmarks are never uploaded.
+## Accuracy reporting
 
-## Display policy
+- Pixel errors: Δx/Δy in **calibration-plane CSS pixels** (norm × plane width/height).
+- Key-width errors: pixel error ÷ **mean key width in Settings CSS pixels**
+  (`mean(key.width) * keyboardPlane.width`). If that measurement is missing →
+  **unavailable** (never invent a nominal normalized key width).
 
-Task 03 documents **single-display** behavior. If `screen.isExtended` is true or
-the screen origin looks multi-monitor, calibration refuses rather than silently
-using the wrong coordinate space.
+## Protocol targets
+
+1. **Fit:** 9-point grid (optional 4 extras).
+2. **Validation:** 4 held-out `val-*` points — not used for fitting.
+3. Compare against a **constant-center** baseline on the same validation samples.
+4. Local save is **opt-in**; video/landmarks are never uploaded.
 
 ## Limitations
 
 - Webcam iris geometry is weakly related to true optical gaze.
-- Head movement, glasses, lighting, and camera FOV dominate error.
-- Affine maps are not assumed sufficient; the polynomial basis still cannot invent
-  information the webcam does not capture.
+- Real Mac webcam accuracy is **not** established by synthetic CI tests.
 - A visually pleasing cursor is **not** evidence of usable swipe typing.

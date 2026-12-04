@@ -62,7 +62,7 @@ export function SettingsWindow() {
   const [calibrationModel, setCalibrationModel] = useState<CalibrationModelV1 | null>(
     null,
   );
-  const [keyboardPlaneEl, setKeyboardPlaneEl] = useState<HTMLDivElement | null>(
+  const [keyboardHostEl, setKeyboardHostEl] = useState<HTMLDivElement | null>(
     null,
   );
 
@@ -157,7 +157,8 @@ export function SettingsWindow() {
         features={trackingSnap.features}
         trackingState={trackingState}
         metrics={trackingSnap.metrics}
-        keyboardPlaneEl={keyboardPlaneEl}
+        keyboardHostEl={keyboardHostEl}
+        layout={layout}
         onModelChange={setCalibrationModel}
       />
 
@@ -180,7 +181,7 @@ export function SettingsWindow() {
             placeholder="Type with your keyboard or click the on-screen keys…"
             rows={4}
           />
-          <div ref={setKeyboardPlaneEl} className="settings-keyboard-plane">
+          <div ref={setKeyboardHostEl} className="settings-keyboard-plane">
             {layout ? (
               <VisualKeyboard layout={layout} onKey={appendKey} />
             ) : (

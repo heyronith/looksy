@@ -83,7 +83,8 @@ describe("fitCalibrationModel", () => {
       model,
       trainSamples: train,
       validationSamples: validation,
-      plane: { left: 0, top: 0, width: 800, height: 450 },
+      calibrationPlane: { left: 0, top: 0, width: 800, height: 450 },
+      meanKeyWidthPx: 70,
     });
     model = withValidationQuality(model, report.validation.medianNorm);
     expect(report.validation.n).toBe(8);
@@ -92,6 +93,7 @@ describe("fitCalibrationModel", () => {
     expect(report.validation.medianNorm!).toBeLessThan(
       report.baselineCenter.medianNorm!,
     );
+    expect(report.keyWidthUnits.available).toBe(true);
     expect(["usable_research", "marginal", "insufficient"]).toContain(model.quality);
   });
 });

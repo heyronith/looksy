@@ -128,9 +128,15 @@ export type GazeEstimate = {
   valid: boolean;
   /** Heuristic quality score in [0,1] — not a calibrated probability. */
   heuristicQuality: number;
-  /** Residual-based uncertainty when a model residual scale is known. */
+  /**
+   * Positional uncertainty in the output frame.
+   * Always null in Task 03 until held-out axis-wise estimates exist —
+   * training RMSE must not be copied here.
+   */
   uncertainty: { sigma_x: number; sigma_y: number } | null;
   reason: string | null;
+  /** Same-window Settings mapping only; never floating-keyboard/global. */
+  mappingFrame: "settings_window_local" | "none";
   sourceFeatures: GazeFeatureSample;
 };
 
@@ -151,10 +157,15 @@ export type AccuracyReport = {
   validation: ErrorStats;
   baselineCenter: ErrorStats;
   keyWidthUnits: {
-    /** Assumed mean key width in keyboard-plane units for reporting. */
-    meanKeyWidth: number;
+    /**
+     * Mean key width in Settings-local CSS pixels (normalized key width ×
+     * measured `.keyboard-plane` width). Null → report unavailable.
+     */
+    meanKeyWidthPx: number | null;
+    available: boolean;
     validationMedianKeys: number | null;
     validationP90Keys: number | null;
+    note: string;
   };
   headMovementNote: string;
   inference: {
