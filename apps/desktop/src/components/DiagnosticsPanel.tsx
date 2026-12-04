@@ -100,12 +100,25 @@ export function DiagnosticsPanel({ diagnostics, accuracy }: Props) {
         </p>
       )}
 
-      <h4 className="diag-heading">Model comparison (exploratory on this split)</h4>
+      <h4 className="diag-heading">Model comparison (fit-target CV selection)</h4>
       <p className="fine-print">
-        Use these scores to pick a Run B candidate only. Do not treat the Run A
-        selection score as an independent generalization result — re-validate on a
-        fresh trial with the selector above.
+        Ranked by leave-one-fit-target-out CV only. Incomplete candidates are
+        ineligible. Held-out column is exploratory — not used for selection. Apply
+        an eligible candidate via the fit selector, then re-validate on a fresh Run B
+        trial.
       </p>
+      {diagnostics.selectedCandidate ? (
+        <p className="fine-print">
+          Best eligible CV candidate:{" "}
+          <strong>{diagnostics.selectedCandidate.id}</strong> (cv{" "}
+          {diagnostics.selectedCandidate.cvMedianPx.toFixed(1)} px · folds{" "}
+          {diagnostics.selectedCandidate.foldsSucceeded}/
+          {diagnostics.selectedCandidate.foldsAttempted} ·{" "}
+          {diagnostics.selectedCandidate.featureSubset})
+        </p>
+      ) : (
+        <p className="fine-print">No eligible CV candidate on this split.</p>
+      )}
       <pre className="accuracy-report" aria-label="Model comparison table">
         {formatModelCompare(diagnostics.modelCompare)}
       </pre>
@@ -120,8 +133,11 @@ export function DiagnosticsPanel({ diagnostics, accuracy }: Props) {
       </pre>
       {diagnostics.targetGroupedCv ? (
         <p className="fine-print">
-          Combined target-grouped CV: folds {diagnostics.targetGroupedCv.foldCount} ·
-          med {diagnostics.targetGroupedCv.medianPx?.toFixed(1) ?? "—"} px · p90{" "}
+          Primary-config target-grouped CV: folds{" "}
+          {diagnostics.targetGroupedCv.foldsSucceeded}/
+          {diagnostics.targetGroupedCv.foldsAttempted} (coverage{" "}
+          {(diagnostics.targetGroupedCv.foldCoverage * 100).toFixed(0)}%) · med{" "}
+          {diagnostics.targetGroupedCv.medianPx?.toFixed(1) ?? "—"} px · p90{" "}
           {diagnostics.targetGroupedCv.p90Px?.toFixed(1) ?? "—"} px
         </p>
       ) : null}

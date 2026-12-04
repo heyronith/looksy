@@ -1,6 +1,7 @@
 export * from "./types";
 export * from "./clock";
 export * from "./extractFeatures";
+export * from "./frameGeometry";
 export * from "./targets";
 export * from "./fitCalibration";
 export * from "./evaluateCalibration";

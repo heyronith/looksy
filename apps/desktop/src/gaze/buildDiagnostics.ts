@@ -2,7 +2,10 @@ import { compareFeatureSubsets } from "./featureAblation";
 import { formatFitConfig, type CalibrationFitConfig } from "./fitConfig";
 import { buildPerTargetSummaries } from "./perTargetDiagnostics";
 import { runGeometryHypotheses } from "./geometrySanity";
-import { compareCalibrationModels } from "./modelCompare";
+import {
+  compareCalibrationModels,
+  selectBestCandidate,
+} from "./modelCompare";
 import { targetGroupedCrossValidate } from "./targetGroupedCv";
 import { probeTemporalSmoothing } from "./temporalSmooth";
 import {
@@ -26,6 +29,7 @@ export function buildDiagnosticBundle(options: {
   const fitConfig: CalibrationFitConfig = options.fitConfig ?? {
     basisKind: options.model.basisKind ?? "polynomial",
     ridgeLambda: options.model.ridgeLambda,
+    featureSubset: options.model.featureSubset ?? "combined",
   };
   const perTarget = buildPerTargetSummaries(
     options.model,
@@ -43,6 +47,7 @@ export function buildDiagnosticBundle(options: {
     calibrationPlane: options.calibrationPlane,
     meanKeyWidthPx: options.meanKeyWidthPx,
   });
+  const selectedCandidate = selectBestCandidate(modelCompare);
   const featureAblation = compareFeatureSubsets({
     trainSamples: options.trainSamples,
     validationSamples: options.validationSamples,
@@ -56,7 +61,7 @@ export function buildDiagnosticBundle(options: {
     calibrationPlane: options.calibrationPlane,
     basisKind: fitConfig.basisKind,
     ridgeLambda: fitConfig.ridgeLambda,
-    featureSubset: "combined",
+    featureSubset: fitConfig.featureSubset,
   });
   const smoothing = probeTemporalSmoothing({
     model: options.model,
@@ -67,14 +72,21 @@ export function buildDiagnosticBundle(options: {
   const identity = geometryHypotheses.find((h) => h.id === "identity");
   const notes = [
     `Primary fit config: ${formatFitConfig(fitConfig)} · featureSchema v${FEATURE_SCHEMA_VERSION}.`,
-    "Iris u/v are gaze-centric (+u right, +v down) with eyelid aspect scaling when available.",
+    "Iris u/v are image-relative gaze-centric ratios (+u right, +v down); pixel-space isotropic when camera frame size is known.",
     "Basis features are standardized from training rows only; near-zero variance uses eps floor.",
-    "Feature ablation CV uses leave-one-target-out on fit targets; held-out val-* stays separate.",
+    "Candidate selection uses leave-one-fit-target-out CV only; held-out val-* is never used for selection.",
+    "Incomplete CV candidates (failed/skipped folds) are ineligible.",
     "Diagnostics use held-out validation samples only for final error claims.",
-    "Model-compare / ablation CV scores are exploratory — evaluate a candidate on a fresh Run B trial.",
     "Synthetic fixture improvements are not real-webcam accuracy.",
     "Refreshing CSS bounds after moving the calibration plane does not preserve physical gaze calibration.",
   ];
+  if (selectedCandidate) {
+    notes.push(
+      `Best eligible CV candidate: ${selectedCandidate.id} (cv ${selectedCandidate.cvMedianPx.toFixed(1)} px, folds ${selectedCandidate.foldsSucceeded}/${selectedCandidate.foldsAttempted}). Apply via fit selector for a fresh Run B trial.`,
+    );
+  } else {
+    notes.push("No eligible CV candidate (incomplete folds or insufficient targets).");
+  }
   const bestHyp = geometryHypotheses
     .filter((h) => h.id !== "identity" && h.deltaMedianPx != null)
     .sort((a, b) => (a.deltaMedianPx ?? 0) - (b.deltaMedianPx ?? 0))[0];
@@ -88,11 +100,11 @@ export function buildDiagnosticBundle(options: {
     );
   }
   const bestAblation = [...featureAblation]
-    .filter((r) => r.cvMedianPx != null)
+    .filter((r) => r.eligible && r.cvMedianPx != null)
     .sort((a, b) => (a.cvMedianPx ?? 0) - (b.cvMedianPx ?? 0))[0];
   if (bestAblation) {
     notes.push(
-      `Lowest target-grouped CV among subsets: ${bestAblation.label} (cv ${bestAblation.cvMedianPx!.toFixed(1)} px) — held-out remains ${bestAblation.heldOutMedianPx?.toFixed(1) ?? "—"} px.`,
+      `Lowest eligible ablation CV: ${bestAblation.label} (cv ${bestAblation.cvMedianPx!.toFixed(1)} px) — held-out remains ${bestAblation.heldOutMedianPx?.toFixed(1) ?? "—"} px.`,
     );
   }
 
@@ -102,6 +114,7 @@ export function buildDiagnosticBundle(options: {
     dataSource: options.dataSource,
     featureSchemaVersion: FEATURE_SCHEMA_VERSION,
     fitConfig,
+    selectedCandidate,
     perTarget,
     geometryHypotheses,
     modelCompare,

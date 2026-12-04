@@ -7,6 +7,8 @@ import {
   type CalibrationFitConfig,
 } from "./fitConfig";
 import { fitCalibrationModel, withValidationQuality } from "./fitCalibration";
+import type { FrameSize } from "./frameGeometry";
+import { isUsableFrameSize } from "./frameGeometry";
 import { defaultCalibrationPlan } from "./targets";
 import type {
   AccuracyReport,
@@ -129,6 +131,8 @@ export class CalibrationSession {
   private frozenPlane: PlaneBounds | null = null;
   private planeDriftWarning = false;
   private accuracyExtras: AccuracyExtras = {};
+  /** Camera frame size for isotropic eye geometry (matches live inference). */
+  private cameraFrame: FrameSize | null = null;
 
   /** Monotonic time when the current target became visible (null until notified). */
   private pointShownAtMs: number | null = null;
@@ -201,6 +205,18 @@ export class CalibrationSession {
 
   setAccuracyExtras(extras: AccuracyExtras): void {
     this.accuracyExtras = extras;
+  }
+
+  /**
+   * Propagate actual camera frame dimensions so collection uses the same
+   * eye-geometry convention as live `estimateGaze`.
+   */
+  setCameraFrame(frame: FrameSize | null): void {
+    this.cameraFrame = isUsableFrameSize(frame) ? { ...frame! } : null;
+  }
+
+  getCameraFrame(): FrameSize | null {
+    return this.cameraFrame ? { ...this.cameraFrame } : null;
   }
 
   getSnapshot(): SessionSnapshot {
@@ -355,7 +371,9 @@ export class CalibrationSession {
     }
     this.phase = "point_collecting";
 
-    const extracted = extractGazeFeatures(features);
+    const extracted = extractGazeFeatures(features, {
+      frame: this.cameraFrame,
+    });
     if (!isUsableForCalibration(extracted) || !extracted.vector) {
       this.recordReject();
       if (this.rejectedForPoint >= this.maxRejects) {
@@ -460,6 +478,7 @@ export class CalibrationSession {
       let model = fitCalibrationModel(trainSamples, {
         basisKind: fitConfig.basisKind,
         ridgeLambda: fitConfig.ridgeLambda,
+        featureSubset: fitConfig.featureSubset,
         rejectedSampleCount:
           sessionRejected.train + sessionRejected.validation,
       });

@@ -115,6 +115,7 @@ export function fitCalibrationModel(
     featureSchemaVersion: FEATURE_SCHEMA_VERSION,
     ridgeLambda,
     basisKind,
+    featureSubset: subset,
     basisNames,
     betaX,
     betaY,
@@ -135,10 +136,11 @@ export function fitCalibrationModel(
 export function applyModel(
   model: CalibrationModelV1,
   vector: number[],
-  subset: FeatureSubset = "combined",
+  subset?: FeatureSubset,
 ): Point2 {
   const kind = model.basisKind ?? "polynomial";
-  const { values } = prepareBasisRow(vector, kind, subset);
+  const activeSubset = subset ?? model.featureSubset ?? "combined";
+  const { values } = prepareBasisRow(vector, kind, activeSubset);
   const norm: FeatureNormV1 | undefined = model.featureNorm;
   const basis = norm
     ? applyFeatureNorm(values, {

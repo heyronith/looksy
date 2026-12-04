@@ -80,7 +80,8 @@ Unexpected webcam loss is detected via the video track’s `ended` event (not on
 
 ## Calibration hook (Task 03)
 
-Raw `FaceFeaturesV1` feeds `extractGazeFeatures` → settle/spaced fixation sampling →
+Raw `FaceFeaturesV1` feeds `extractGazeFeatures` (using the same camera frame
+width/height as live inference when available) → settle/spaced fixation sampling →
 ridge calibration → same-window Settings keyboard-plane `GazeSampleV1` when mapped
 (see `docs/CALIBRATION.md`). Floating-keyboard / desktop-global mapping is unsupported.
 Uncertainty is null until held-out estimates exist. Do not treat raw iris centers as screen gaze.

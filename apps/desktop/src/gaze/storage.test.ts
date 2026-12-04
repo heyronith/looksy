@@ -34,6 +34,7 @@ describe("calibration storage", () => {
       featureSchemaVersion: FEATURE_SCHEMA_VERSION,
       ridgeLambda: 0.1,
       basisKind: "polynomial",
+      featureSubset: "iris",
       basisNames: ["bias"],
       betaX: [0.5],
       betaY: [0.5],
@@ -46,7 +47,9 @@ describe("calibration storage", () => {
       quality: "marginal",
     };
     saveCalibrationLocally(model, "test", storage);
-    expect(loadCalibrationLocally(storage)?.model.quality).toBe("marginal");
+    const loaded = loadCalibrationLocally(storage);
+    expect(loaded?.model.quality).toBe("marginal");
+    expect(loaded?.model.featureSubset).toBe("iris");
     clearCalibrationLocally(storage);
     expect(loadCalibrationLocally(storage)).toBeNull();
   });
@@ -59,6 +62,7 @@ describe("calibration storage", () => {
       featureSchemaVersion: 1,
       ridgeLambda: 0.1,
       basisKind: "polynomial",
+      featureSubset: "combined",
       basisNames: ["bias"],
       betaX: [0.5],
       betaY: [0.5],
@@ -72,5 +76,33 @@ describe("calibration storage", () => {
     };
     saveCalibrationLocally(stale, "old", storage);
     expect(loadCalibrationLocally(storage)).toBeNull();
+  });
+
+  it("defaults missing featureSubset to combined for compatible v2 saves", () => {
+    const storage = memoryStorage();
+    const model = {
+      schema_version: 1,
+      created_at_ms: 1,
+      featureSchemaVersion: FEATURE_SCHEMA_VERSION,
+      ridgeLambda: 0.1,
+      basisKind: "polynomial" as const,
+      basisNames: ["bias"],
+      betaX: [0.5],
+      betaY: [0.5],
+      featureNames: [],
+      featureNorm: { mean: [1], std: [1e-6], eps: 1e-6 },
+      trainPointCount: 9,
+      trainSampleCount: 72,
+      rejectedSampleCount: 0,
+      trainRmse: 0.05,
+      quality: "marginal" as const,
+    };
+    storage.setItem(
+      "looksy.calibration.v1",
+      JSON.stringify({ model, label: "legacy-subset" }),
+    );
+    expect(loadCalibrationLocally(storage)?.model.featureSubset).toBe(
+      "combined",
+    );
   });
 });

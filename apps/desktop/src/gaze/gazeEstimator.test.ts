@@ -35,6 +35,7 @@ function model(): CalibrationModelV1 {
     featureSchemaVersion: 2,
     ridgeLambda: 0.1,
     basisKind: "affine",
+    featureSubset: "combined",
     basisNames: ["bias"],
     betaX: [0.5, ...Array(dim - 1).fill(0)],
     betaY: [0.5, ...Array(dim - 1).fill(0)],

@@ -93,6 +93,8 @@ export type CollectedSample = {
 
 export type BasisKind = "affine" | "polynomial";
 
+export type FeatureSubsetId = "iris" | "head" | "combined";
+
 /** Train-only mean/std for expanded basis columns (persisted with the model). */
 export type FeatureNormV1 = {
   mean: number[];
@@ -112,6 +114,8 @@ export type CalibrationModelV1 = {
   ridgeLambda: number;
   /** Which feature expansion was used to fit beta. */
   basisKind: BasisKind;
+  /** Feature channel subset used at fit / apply time. */
+  featureSubset: FeatureSubsetId;
   /** Expanded feature names (bias + basis). */
   basisNames: string[];
   /** Coefficients for screen/calibration-plane x and y. */
@@ -244,29 +248,56 @@ export type ModelCompareRow = {
   id: string;
   basisKind: BasisKind;
   ridgeLambda: number;
-  validationMedianPx: number | null;
-  validationP90Px: number | null;
+  featureSubset: FeatureSubsetId;
+  /** Fit-target leave-one-out CV median — used for selection. */
+  cvMedianPx: number | null;
+  cvP90Px: number | null;
+  foldsAttempted: number;
+  foldsSucceeded: number;
+  /** True only when all attempted folds succeeded. */
+  eligible: boolean;
+  /**
+   * Exploratory held-out median — NOT used for selection.
+   * Labeled for diagnostics only.
+   */
+  heldOutMedianPx: number | null;
+  heldOutP90Px: number | null;
   trainRmse: number;
   note: string;
 };
-
-export type FeatureSubsetId = "iris" | "head" | "combined";
 
 export type FeatureAblationRow = {
   id: FeatureSubsetId;
   label: string;
   /** Target-grouped CV median error on fit targets (not final validation). */
   cvMedianPx: number | null;
+  foldsAttempted: number;
+  foldsSucceeded: number;
+  eligible: boolean;
   /** Held-out final validation median (separate from CV selection). */
   heldOutMedianPx: number | null;
   note: string;
 };
 
 export type TargetGroupedCvSummary = {
-  /** Leave-one-target-out over fit targets only. */
-  foldCount: number;
+  foldsAttempted: number;
+  foldsSucceeded: number;
+  /** foldsSucceeded / foldsAttempted (0 when none attempted). */
+  foldCoverage: number;
   medianPx: number | null;
   p90Px: number | null;
+  note: string;
+};
+
+/** Executable configuration chosen from fit-target CV. */
+export type SelectedCandidate = {
+  id: string;
+  basisKind: BasisKind;
+  ridgeLambda: number;
+  featureSubset: FeatureSubsetId;
+  cvMedianPx: number;
+  foldsSucceeded: number;
+  foldsAttempted: number;
   note: string;
 };
 
@@ -292,7 +323,10 @@ export type DiagnosticBundle = {
   fitConfig: {
     basisKind: BasisKind;
     ridgeLambda: number;
+    featureSubset: FeatureSubsetId;
   };
+  /** Best eligible CV candidate (may differ from the session's applied fitConfig). */
+  selectedCandidate: SelectedCandidate | null;
   perTarget: PerTargetErrorSummary[];
   geometryHypotheses: GeometryHypothesisResult[];
   modelCompare: ModelCompareRow[];

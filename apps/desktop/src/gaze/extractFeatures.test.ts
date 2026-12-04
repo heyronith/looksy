@@ -110,12 +110,109 @@ describe("extractGazeFeatures", () => {
     expect(dRv).toBeGreaterThan(0);
   });
 
-  it("scales vertical iris by eyelid opening (aspect-aware)", () => {
+  it("scales vertical iris by eyelid opening (partial closure floors noise)", () => {
     const corners = { outer: { x: 0.3, y: 0.4 }, inner: { x: 0.4, y: 0.4 } };
     const iris = { x: 0.35, y: 0.41 };
-    const withLid = irisInEyeGazeCentric(iris, corners, 0.02)!;
-    const withoutLid = irisInEyeGazeCentric(iris, corners, null)!;
-    // Smaller vertical span → larger |v| for the same pixel offset.
+    const openLids = { upper: { x: 0.35, y: 0.38 }, lower: { x: 0.35, y: 0.42 } };
+    const withLid = irisInEyeGazeCentric(iris, corners, openLids, null)!;
+    const withoutLid = irisInEyeGazeCentric(iris, corners, null, null)!;
+    // Smaller vertical span → larger |v| for the same offset.
     expect(Math.abs(withLid.v)).toBeGreaterThan(Math.abs(withoutLid.v));
+
+    // Near-closed lids floor vs eye width — must not explode |v|.
+    const tinyLids = {
+      upper: { x: 0.35, y: 0.3999 },
+      lower: { x: 0.35, y: 0.4001 },
+    };
+    const floored = irisInEyeGazeCentric(iris, corners, tinyLids, null)!;
+    expect(Number.isFinite(floored.v)).toBe(true);
+    expect(Math.abs(floored.v)).toBeLessThan(2);
+    expect(floored.note.toLowerCase()).toMatch(/floor/);
+  });
+
+  it("uses pixel-isotropic geometry under different camera aspects", () => {
+    const corners = { outer: { x: 0.3, y: 0.4 }, inner: { x: 0.4, y: 0.4 } };
+    const lids = { upper: { x: 0.35, y: 0.38 }, lower: { x: 0.35, y: 0.42 } };
+    // Without lids, v falls back to horizontal span → aspect enters via W/H.
+    const iris = { x: 0.35, y: 0.41 };
+    const square = irisInEyeGazeCentric(iris, corners, null, {
+      widthPx: 640,
+      heightPx: 640,
+    })!;
+    const wide = irisInEyeGazeCentric(iris, corners, null, {
+      widthPx: 1280,
+      heightPx: 720,
+    })!;
+    expect(square.note.toLowerCase()).toMatch(/pixel/);
+    expect(wide.note.toLowerCase()).toMatch(/pixel/);
+    // v = (Δy·H) / (Δx·W) → square vs 16:9 differ.
+    expect(Math.abs(wide.v)).not.toBeCloseTo(Math.abs(square.v), 3);
+    // Pixel-space also differs from the dimensionless per-axis convention.
+    const noFrame = irisInEyeGazeCentric(iris, corners, null, null)!;
+    expect(Math.abs(wide.v)).not.toBeCloseTo(Math.abs(noFrame.v), 3);
+
+    // Same aspect ratio at different resolutions → identical u/v (scale cancels).
+    const irisRight = { x: 0.36, y: 0.4 };
+    const a = irisInEyeGazeCentric(irisRight, corners, lids, {
+      widthPx: 640,
+      heightPx: 360,
+    })!;
+    const b = irisInEyeGazeCentric(irisRight, corners, lids, {
+      widthPx: 1920,
+      heightPx: 1080,
+    })!;
+    expect(a.u).toBeCloseTo(b.u, 10);
+    expect(a.v).toBeCloseTo(b.v, 10);
+  });
+
+  it("handles tilted eyes in pixel space without mixed-axis hypot on norms", () => {
+    // Eye corners tilted ~26°: Δx=0.08, Δy=0.04 in normalized coords.
+    const corners = { outer: { x: 0.3, y: 0.38 }, inner: { x: 0.38, y: 0.42 } };
+    const mid = {
+      x: (corners.outer.x + corners.inner.x) / 2,
+      y: (corners.outer.y + corners.inner.y) / 2,
+    };
+    const lids = {
+      upper: { x: mid.x, y: mid.y - 0.02 },
+      lower: { x: mid.x, y: mid.y + 0.02 },
+    };
+    const iris = { x: mid.x + 0.02, y: mid.y };
+    const noFrame = irisInEyeGazeCentric(iris, corners, lids, null)!;
+    const framed = irisInEyeGazeCentric(iris, corners, lids, {
+      widthPx: 1280,
+      heightPx: 720,
+    })!;
+    expect(Number.isFinite(noFrame.u)).toBe(true);
+    expect(Number.isFinite(framed.u)).toBe(true);
+    // Absent frame: per-axis convention note; with frame: pixel-space.
+    expect(noFrame.note.toLowerCase()).toMatch(/normalized|per-axis/);
+    expect(framed.note.toLowerCase()).toMatch(/pixel/);
+    // Mixed-axis hypot on norms would inflate horizSpan; pixel path differs.
+    expect(Math.abs(framed.u - noFrame.u)).toBeGreaterThan(1e-6);
+  });
+
+  it("rejects degenerate horizontal eye span", () => {
+    const corners = { outer: { x: 0.35, y: 0.4 }, inner: { x: 0.3500001, y: 0.4 } };
+    const iris = { x: 0.35, y: 0.4 };
+    expect(irisInEyeGazeCentric(iris, corners, null, null)).toBeNull();
+    expect(
+      irisInEyeGazeCentric(iris, corners, null, {
+        widthPx: 640,
+        heightPx: 360,
+      }),
+    ).toBeNull();
+  });
+
+  it("notes absent camera frame explicitly in sample notes", () => {
+    const noFrame = extractGazeFeatures(blankFeatures());
+    expect(noFrame.notes.some((n) => /frame size unavailable/i.test(n))).toBe(
+      true,
+    );
+    const withFrame = extractGazeFeatures(blankFeatures(), {
+      frame: { widthPx: 1280, heightPx: 720 },
+    });
+    expect(
+      withFrame.notes.some((n) => /1280×720/i.test(n) || /1280x720/i.test(n)),
+    ).toBe(true);
   });
 });

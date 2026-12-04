@@ -1,7 +1,10 @@
 import { buildAccuracyReport } from "./evaluateCalibration";
 import { fitCalibrationModel } from "./fitCalibration";
 import type { FeatureSubset } from "./featureMasks";
-import { targetGroupedCrossValidate } from "./targetGroupedCv";
+import {
+  isCvEligible,
+  targetGroupedCrossValidate,
+} from "./targetGroupedCv";
 import type {
   BasisKind,
   CollectedSample,
@@ -52,30 +55,45 @@ export function compareFeatureSubsets(options: {
         ridgeLambda,
         featureSubset: cfg.id,
       });
-      const model = fitCalibrationModel(options.trainSamples, {
-        basisKind,
-        ridgeLambda,
-        featureSubset: cfg.id,
-      });
-      const report = buildAccuracyReport({
-        model,
-        trainSamples: options.trainSamples,
-        validationSamples: options.validationSamples,
-        calibrationPlane: options.calibrationPlane,
-        meanKeyWidthPx: options.meanKeyWidthPx ?? null,
-      });
+      const eligible = isCvEligible(cv);
+      let heldOutMedianPx: number | null = null;
+      try {
+        const model = fitCalibrationModel(options.trainSamples, {
+          basisKind,
+          ridgeLambda,
+          featureSubset: cfg.id,
+        });
+        const report = buildAccuracyReport({
+          model,
+          trainSamples: options.trainSamples,
+          validationSamples: options.validationSamples,
+          calibrationPlane: options.calibrationPlane,
+          meanKeyWidthPx: options.meanKeyWidthPx ?? null,
+        });
+        heldOutMedianPx = report.validation.medianPx;
+      } catch {
+        // Held-out exploratory metric is optional.
+      }
       rows.push({
         id: cfg.id,
         label: cfg.label,
         cvMedianPx: cv.medianPx,
-        heldOutMedianPx: report.validation.medianPx,
-        note: `${cfg.note} CV folds=${cv.foldCount}.`,
+        foldsAttempted: cv.foldsAttempted,
+        foldsSucceeded: cv.foldsSucceeded,
+        eligible,
+        heldOutMedianPx,
+        note: eligible
+          ? `${cfg.note} CV folds ${cv.foldsSucceeded}/${cv.foldsAttempted}.`
+          : `${cfg.note} Ineligible (folds ${cv.foldsSucceeded}/${cv.foldsAttempted}).`,
       });
     } catch (err) {
       rows.push({
         id: cfg.id,
         label: cfg.label,
         cvMedianPx: null,
+        foldsAttempted: 0,
+        foldsSucceeded: 0,
+        eligible: false,
         heldOutMedianPx: null,
         note: err instanceof Error ? err.message : String(err),
       });
@@ -85,10 +103,10 @@ export function compareFeatureSubsets(options: {
 }
 
 export function formatFeatureAblation(rows: FeatureAblationRow[]): string {
-  const lines = ["subset      cv_med_px  heldout_med_px"];
+  const lines = ["subset      cv_med_px  folds  elig  heldout_med_px"];
   for (const r of rows) {
     lines.push(
-      `${r.id.padEnd(10)} ${(r.cvMedianPx ?? NaN).toFixed(1).padStart(9)}  ${(r.heldOutMedianPx ?? NaN).toFixed(1).padStart(14)}`,
+      `${r.id.padEnd(10)} ${(r.cvMedianPx ?? NaN).toFixed(1).padStart(9)}  ${String(r.foldsSucceeded).padStart(2)}/${String(r.foldsAttempted).padEnd(2)}  ${r.eligible ? "yes" : " no"}  ${(r.heldOutMedianPx ?? NaN).toFixed(1).padStart(14)}`,
     );
   }
   return lines.join("\n");

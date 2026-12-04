@@ -15,6 +15,7 @@ function usable(samples: CollectedSample[]): CollectedSample[] {
 /**
  * Leave-one-target-out CV over **fit** targets only.
  * Final held-out `val-*` observations must not enter these folds.
+ * Normalization is fit inside each fold via `fitCalibrationModel`.
  */
 export function targetGroupedCrossValidate(options: {
   trainSamples: CollectedSample[];
@@ -38,7 +39,9 @@ export function targetGroupedCrossValidate(options: {
 
   if (targetIds.length < 2) {
     return {
-      foldCount: 0,
+      foldsAttempted: 0,
+      foldsSucceeded: 0,
+      foldCoverage: 0,
       medianPx: null,
       p90Px: null,
       note: `${note} Need ≥2 fit targets for CV.`,
@@ -47,8 +50,11 @@ export function targetGroupedCrossValidate(options: {
 
   const errs: number[] = [];
   const plane = options.calibrationPlane;
+  let foldsAttempted = 0;
+  let foldsSucceeded = 0;
 
   for (const held of targetIds) {
+    foldsAttempted += 1;
     const foldTrain = train.filter((s) => s.targetId !== held);
     const foldTest = byTarget.get(held)!;
     if (foldTrain.length < 6) continue;
@@ -59,20 +65,34 @@ export function targetGroupedCrossValidate(options: {
         featureSubset: options.featureSubset,
       });
       for (const s of foldTest) {
-        const pred = applyModel(model, s.features.vector!, options.featureSubset);
+        const pred = applyModel(model, s.features.vector!);
         const dx = (pred.x - s.target.x) * plane.width;
         const dy = (pred.y - s.target.y) * plane.height;
         errs.push(Math.hypot(dx, dy));
       }
+      foldsSucceeded += 1;
     } catch {
-      // Skip underdetermined folds.
+      // Fold failed (singular / underdetermined) — not counted as success.
     }
   }
 
   return {
-    foldCount: targetIds.length,
-    medianPx: median(errs),
-    p90Px: percentile(errs, 90),
+    foldsAttempted,
+    foldsSucceeded,
+    foldCoverage:
+      foldsAttempted > 0 ? foldsSucceeded / foldsAttempted : 0,
+    medianPx: foldsSucceeded > 0 ? median(errs) : null,
+    p90Px: foldsSucceeded > 0 ? percentile(errs, 90) : null,
     note,
   };
+}
+
+/** Candidate is selection-eligible only when every attempted fold succeeded. */
+export function isCvEligible(summary: TargetGroupedCvSummary): boolean {
+  return (
+    summary.foldsAttempted >= 2 &&
+    summary.foldsSucceeded === summary.foldsAttempted &&
+    summary.medianPx != null &&
+    Number.isFinite(summary.medianPx)
+  );
 }

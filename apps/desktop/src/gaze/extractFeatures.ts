@@ -1,15 +1,29 @@
+import type { FrameSize } from "./frameGeometry";
+import { isUsableFrameSize, toPixelCoords } from "./frameGeometry";
 import {
   FEATURE_NAMES,
   MESH,
   type FaceFeaturesV1,
   type GazeFeatureSample,
-  type GazeFeatureValidity,
   type Point2,
 } from "./types";
 
 const BLINK_OPENNESS_MAX = 0.32;
 const LOW_OPENNESS = 0.45;
-const MIN_EYE_SPAN = 1e-4;
+/** Minimum normalized-axis span (unit square). */
+const MIN_NORM_SPAN = 1e-4;
+/** Minimum pixel eye span before geometry is degenerate. */
+const MIN_PIXEL_SPAN = 1.0;
+/**
+ * Floor for vertical eyelid opening relative to horizontal eye width
+ * (avoids amplifying noise under partial closure).
+ */
+const MIN_V_TO_H_RATIO = 0.15;
+
+export type ExtractGazeOptions = {
+  /** Actual camera frame size in pixels (from tracking metrics). */
+  frame?: FrameSize | null;
+};
 
 function centroid(points: { x: number; y: number }[]): Point2 | null {
   if (!points.length) return null;
@@ -74,74 +88,118 @@ function eyeCorners(
     : { outer: maxX, inner: minX };
 }
 
-/** Vertical eyelid opening in image coords (down positive). */
-function eyeVerticalSpan(
+function eyelidPoints(
   features: FaceFeaturesV1,
   side: "left" | "right",
-): number | null {
+): { upper: Point2; lower: Point2 } | null {
   const upperIdx =
     side === "left" ? MESH.LEFT_EYE_UPPER : MESH.RIGHT_EYE_UPPER;
   const lowerIdx =
     side === "left" ? MESH.LEFT_EYE_LOWER : MESH.RIGHT_EYE_LOWER;
   const upper = meshPoint(features.face_landmarks, upperIdx);
   const lower = meshPoint(features.face_landmarks, lowerIdx);
-  if (upper && lower) {
-    const span = Math.abs(lower.y - upper.y);
-    return span >= MIN_EYE_SPAN ? span : null;
-  }
+  if (upper && lower) return { upper, lower };
   const eye = side === "left" ? features.left_eye : features.right_eye;
   if (eye.length < 2) return null;
-  let minY = eye[0]!.y;
-  let maxY = eye[0]!.y;
+  let minY = eye[0]!;
+  let maxY = eye[0]!;
   for (const p of eye) {
-    minY = Math.min(minY, p.y);
-    maxY = Math.max(maxY, p.y);
+    if (p.y < minY.y) minY = p;
+    if (p.y > maxY.y) maxY = p;
   }
-  const span = maxY - minY;
-  return span >= MIN_EYE_SPAN ? span : null;
+  return { upper: minY, lower: maxY };
 }
 
 /**
- * Gaze-centric iris ratios in the image plane.
+ * Gaze-centric iris ratios.
  *
- * +u = iris right of eye midpoint (conjugate look-right)
- * +v = iris below eye midpoint (conjugate look-down)
+ * +u = right of eye midpoint, +v = below midpoint (image-relative directions —
+ * not physical screen gaze).
  *
- * Both eyes share image axes so conjugate movements agree in sign.
- * Horizontal scale = outer↔inner span; vertical scale = eyelid opening
- * when available (aspect-aware), else falls back to horizontal span.
+ * With known camera pixels: geometry is computed in pixel-equivalent space so
+ * non-square frames stay isotropic. Vertical scale uses eyelid opening floored
+ * relative to horizontal width to avoid noise under partial closure.
+ *
+ * Without frame size: uses a per-axis normalized convention (x-only / y-only
+ * denominators) — never Math.hypot across mixed axes.
  */
 export function irisInEyeGazeCentric(
   iris: Point2,
   corners: { outer: Point2; inner: Point2 },
-  verticalSpan: number | null,
-): { u: number; v: number } | null {
+  lids: { upper: Point2; lower: Point2 } | null,
+  frame: FrameSize | null,
+): { u: number; v: number; note: string } | null {
+  if (isUsableFrameSize(frame)) {
+    const i = toPixelCoords(iris, frame!);
+    const o = toPixelCoords(corners.outer, frame!);
+    const n = toPixelCoords(corners.inner, frame!);
+    const midX = (o.x + n.x) / 2;
+    const midY = (o.y + n.y) / 2;
+    const horizSpan = Math.hypot(n.x - o.x, n.y - o.y);
+    if (horizSpan < MIN_PIXEL_SPAN) return null;
+
+    let vScale = horizSpan; // safe isotropic fallback in pixel space
+    let note =
+      "Pixel-space geometry with horizontal-span v fallback (eyelids unavailable/degenerate).";
+    if (lids) {
+      const up = toPixelCoords(lids.upper, frame!);
+      const lo = toPixelCoords(lids.lower, frame!);
+      const lidSpan = Math.abs(lo.y - up.y);
+      const floored = Math.max(lidSpan, horizSpan * MIN_V_TO_H_RATIO);
+      if (lidSpan >= MIN_PIXEL_SPAN * 0.25) {
+        vScale = floored;
+        note =
+          lidSpan < horizSpan * MIN_V_TO_H_RATIO
+            ? "Pixel-space geometry; eyelid opening floored vs eye width (partial closure)."
+            : "Pixel-space isotropic geometry using eyelid opening for v.";
+      }
+    }
+    const u = (i.x - midX) / horizSpan;
+    const v = (i.y - midY) / vScale;
+    if (![u, v].every(Number.isFinite)) return null;
+    return { u, v, note };
+  }
+
+  // Dimensionless per-axis convention when camera size is unknown.
   const midX = (corners.outer.x + corners.inner.x) / 2;
   const midY = (corners.outer.y + corners.inner.y) / 2;
-  const horizSpan = Math.hypot(
-    corners.inner.x - corners.outer.x,
-    corners.inner.y - corners.outer.y,
-  );
-  if (horizSpan < MIN_EYE_SPAN) return null;
-  const vScale =
-    verticalSpan != null && verticalSpan >= MIN_EYE_SPAN
-      ? verticalSpan
-      : horizSpan;
-  const u = (iris.x - midX) / horizSpan;
-  const v = (iris.y - midY) / vScale;
+  const dx = Math.abs(corners.inner.x - corners.outer.x);
+  if (dx < MIN_NORM_SPAN) return null;
+  let dy = dx;
+  let note =
+    "Normalized per-axis geometry (frame size unknown); x-only / y-only scales — not isotropic.";
+  if (lids) {
+    const lid = Math.abs(lids.lower.y - lids.upper.y);
+    dy = Math.max(lid, dx * MIN_V_TO_H_RATIO);
+    if (lid < MIN_NORM_SPAN) {
+      dy = dx;
+      note =
+        "Normalized per-axis geometry; degenerate eyelids → horizontal x-span used for v.";
+    } else if (lid < dx * MIN_V_TO_H_RATIO) {
+      note =
+        "Normalized per-axis geometry; eyelid opening floored vs eye width.";
+    } else {
+      note = "Normalized per-axis geometry with eyelid y-scale for v.";
+    }
+  }
+  const u = (iris.x - midX) / dx;
+  const v = (iris.y - midY) / dy;
   if (![u, v].every(Number.isFinite)) return null;
-  return { u, v };
+  return { u, v, note };
 }
 
 /**
  * Extract a calibration feature sample from FaceFeaturesV1.
  *
- * Returns validity codes for blink / missing iris / tracking loss so callers
- * can reject frames during calibration instead of silently fitting garbage.
+ * Pass the same `frame` size used for live inference so collection and
+ * estimation share identical geometry conventions.
  */
 export function extractGazeFeatures(
   features: FaceFeaturesV1 | null,
+  options: ExtractGazeOptions = {},
 ): GazeFeatureSample {
+  const frame = isUsableFrameSize(options.frame) ? options.frame! : null;
+
   if (!features || features.face_landmarks.length === 0) {
     return {
       timestamp_ms: features?.timestamp_ms ?? 0,
@@ -154,12 +212,22 @@ export function extractGazeFeatures(
   }
 
   const notes: string[] = [];
+  if (frame) {
+    notes.push(
+      `Camera frame ${frame.widthPx}×${frame.heightPx}px used for isotropic eye geometry.`,
+    );
+  } else {
+    notes.push(
+      "Camera frame size unavailable — using per-axis normalized geometry (not isotropic).",
+    );
+  }
+
   const leftIris = irisCenter(features, "left");
   const rightIris = irisCenter(features, "right");
   const leftCorners = eyeCorners(features, "left");
   const rightCorners = eyeCorners(features, "right");
-  const leftVSpan = eyeVerticalSpan(features, "left");
-  const rightVSpan = eyeVerticalSpan(features, "right");
+  const leftLids = eyelidPoints(features, "left");
+  const rightLids = eyelidPoints(features, "right");
 
   const openL = features.left_eye_openness;
   const openR = features.right_eye_openness;
@@ -203,13 +271,13 @@ export function extractGazeFeatures(
     };
   }
 
-  let leftUV: { u: number; v: number } | null = null;
-  let rightUV: { u: number; v: number } | null = null;
+  let leftUV: { u: number; v: number; note: string } | null = null;
+  let rightUV: { u: number; v: number; note: string } | null = null;
   if (leftIris && leftCorners) {
-    leftUV = irisInEyeGazeCentric(leftIris, leftCorners, leftVSpan);
+    leftUV = irisInEyeGazeCentric(leftIris, leftCorners, leftLids, frame);
   }
   if (rightIris && rightCorners) {
-    rightUV = irisInEyeGazeCentric(rightIris, rightCorners, rightVSpan);
+    rightUV = irisInEyeGazeCentric(rightIris, rightCorners, rightLids, frame);
   }
 
   if (!leftUV && !rightUV) {
@@ -223,7 +291,6 @@ export function extractGazeFeatures(
     };
   }
 
-  // Fill missing eye with the available one so the vector stays fixed-length.
   const lu = leftUV?.u ?? rightUV!.u;
   const lv = leftUV?.v ?? rightUV!.v;
   const ru = rightUV?.u ?? leftUV!.u;
@@ -233,10 +300,20 @@ export function extractGazeFeatures(
       "One iris/eye ratio missing — mirrored from the available eye (inferred).",
     );
   }
+  if (leftUV) notes.push(`Left eye: ${leftUV.note}`);
+  if (rightUV) notes.push(`Right eye: ${rightUV.note}`);
 
   let iod = 0;
   if (leftIris && rightIris) {
-    iod = Math.hypot(leftIris.x - rightIris.x, leftIris.y - rightIris.y);
+    if (frame) {
+      const a = toPixelCoords(leftIris, frame);
+      const b = toPixelCoords(rightIris, frame);
+      iod = Math.hypot(a.x - b.x, a.y - b.y) / frame.widthPx;
+      notes.push("IOD is pixel-space distance / frame width (dimensionless scale).");
+    } else {
+      iod = Math.abs(leftIris.x - rightIris.x);
+      notes.push("IOD is |Δx| in normalized image coords (frame size unknown).");
+    }
   } else if (leftCorners && rightCorners) {
     const lc = {
       x: (leftCorners.outer.x + leftCorners.inner.x) / 2,
@@ -246,10 +323,15 @@ export function extractGazeFeatures(
       x: (rightCorners.outer.x + rightCorners.inner.x) / 2,
       y: (rightCorners.outer.y + rightCorners.inner.y) / 2,
     };
-    iod = Math.hypot(lc.x - rc.x, lc.y - rc.y);
-    notes.push("IOD from eye-corner midpoints (observed geometry).");
+    if (frame) {
+      const a = toPixelCoords(lc, frame);
+      const b = toPixelCoords(rc, frame);
+      iod = Math.hypot(a.x - b.x, a.y - b.y) / frame.widthPx;
+    } else {
+      iod = Math.abs(lc.x - rc.x);
+    }
+    notes.push("IOD from eye-corner midpoints.");
   }
-  notes.push("IOD is an image-plane distance (observed), not metric depth.");
 
   const face = centroid(features.face_landmarks);
   const faceCx = face?.x ?? 0.5;
@@ -295,13 +377,12 @@ export function extractGazeFeatures(
   }
 
   notes.push(
-    "Iris u/v are gaze-centric image ratios (+u right, +v down) scaled by eye span / eyelid opening — geometric inference, not optical axis.",
+    "Iris u/v are image-relative gaze-centric ratios (+u right, +v down) — geometric inference, not physical screen gaze / optical axis.",
   );
 
-  const validity: GazeFeatureValidity = "valid";
   return {
     timestamp_ms: features.timestamp_ms,
-    validity,
+    validity: "valid",
     vector,
     leftIris,
     rightIris,

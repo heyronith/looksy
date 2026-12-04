@@ -54,6 +54,14 @@ export function loadCalibrationLocally(
       storage.removeItem(STORAGE_KEY);
       return null;
     }
+    // Compatible v2 saves may omit subset — default to combined.
+    if (
+      parsed.model.featureSubset !== "iris" &&
+      parsed.model.featureSubset !== "head" &&
+      parsed.model.featureSubset !== "combined"
+    ) {
+      parsed.model.featureSubset = "combined";
+    }
     return parsed;
   } catch {
     return null;
