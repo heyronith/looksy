@@ -1,13 +1,14 @@
-# Mac hardware evaluation checklist (Task 03 / 03.5 / 03.6)
+# Mac hardware evaluation checklist (Task 03 / 03.5 / 03.6 / 03.7)
 
 Repeatable manual protocol. CI uses synthetic fixtures only — this checklist is
 required before claiming real-webcam feasibility. **Do not invent numbers.**
 Keep **synthetic** and **real-webcam** results in separate rows / reports.
 
-Prior real-Mac gate (pre–feature-correction, for comparison only):
+Prior real-Mac gate (Task 03.6 still failed):
 - Run A median **138.0 px** / p90 **181.8 px**
 - Run B median **163.9 px** / p90 **226.1 px**
-- Feasibility gate **failed**. Re-run after Task 03.6 under the same seating/lighting.
+- Feasibility gate **failed**. **Do not** run another λ sweep — use Task 03.7
+  signal audit next.
 
 ## Setup (lock seating and lighting)
 
@@ -44,6 +45,21 @@ Prior real-Mac gate (pre–feature-correction, for comparison only):
 7. Optional: **Export diagnostics JSON** (numerical only). Do not attach video.
 8. Optional: enable **Extra fit points**, recalibrate, note differences.
 9. **Save locally** only if desired; confirm **Clear saved** works.
+
+## Task 03.7 — Signal audit (preferred after 03.6 failure)
+
+Do **not** pick a new λ from model-compare. Instead:
+
+1. Start tracking; confirm camera WxH is shown.
+2. Click **Start signal audit** (keeps seating/lighting locked).
+3. Complete all targets including dotted **revisits** and dashed **validation**.
+4. Record estimator medians / |dx| / |dy| / signed bias / baseline for:
+   - v1 legacy pipeline
+   - v1 features + v2 regression
+   - v2 features + v2 regression
+   - minimal iris eyelid-v vs eye-width-v
+5. Note weak-axis / defect-hypothesis lines.
+6. **Export signal audit JSON** (aggregate only).
 
 ## Run B — second Mac evaluation (same conditions)
 

@@ -25,10 +25,20 @@ export type FitOptions = {
    * When omitted, falls back to invalid rows inside `samples`.
    */
   rejectedSampleCount?: number;
+  /**
+   * When true, skip train-only featureNorm (legacy Task 03 regression path).
+   * Used by signal audit to isolate normalization effects from feature changes.
+   */
+  skipFeatureNorm?: boolean;
 };
 
 function usable(samples: CollectedSample[]): CollectedSample[] {
   return samples.filter((s) => s.features.validity === "valid" && s.features.vector);
+}
+
+/** Fit/norm must never see held-out validation or revisit probes. */
+export function isFitEligibleTargetId(targetId: string): boolean {
+  return !targetId.startsWith("val-") && !targetId.startsWith("revisit-");
 }
 
 export function qualityFromMedianNorm(medianNorm: number | null): CalibrationQuality {
@@ -61,8 +71,9 @@ export function fitCalibrationModel(
   const ridgeLambda = options.ridgeLambda ?? 0.08;
   const basisKind: BasisKind = options.basisKind ?? "polynomial";
   const subset: FeatureSubset = options.featureSubset ?? "combined";
+  const skipNorm = options.skipFeatureNorm === true;
   const trainFiltered = usable(
-    samples.filter((s) => !s.targetId.startsWith("val-")),
+    samples.filter((s) => isFitEligibleTargetId(s.targetId)),
   );
   const rows = trainFiltered;
   const rejectedFromArrays = samples.length - usable(samples).length;
@@ -94,8 +105,16 @@ export function fitCalibrationModel(
     yy.push(row.target.y);
   }
 
-  const featureNorm = fitFeatureNorm(rawPhi);
-  const phi = rawPhi.map((row) => applyFeatureNorm(row, featureNorm));
+  const featureNorm = skipNorm
+    ? {
+        mean: rawPhi[0]!.map(() => 0),
+        std: rawPhi[0]!.map(() => 1),
+        eps: 1e-6,
+      }
+    : fitFeatureNorm(rawPhi);
+  const phi = skipNorm
+    ? rawPhi
+    : rawPhi.map((row) => applyFeatureNorm(row, featureNorm));
 
   const betaX = ridgeRegression(phi, yx, ridgeLambda);
   const betaY = ridgeRegression(phi, yy, ridgeLambda);
@@ -120,11 +139,13 @@ export function fitCalibrationModel(
     betaX,
     betaY,
     featureNames: FEATURE_NAMES,
-    featureNorm: {
-      mean: featureNorm.mean,
-      std: featureNorm.std,
-      eps: featureNorm.eps,
-    },
+    featureNorm: skipNorm
+      ? { mean: [], std: [], eps: 1e-6 }
+      : {
+          mean: featureNorm.mean,
+          std: featureNorm.std,
+          eps: featureNorm.eps,
+        },
     trainPointCount: uniqueTargets.size,
     trainSampleCount: rows.length,
     rejectedSampleCount: rejected,
@@ -142,11 +163,17 @@ export function applyModel(
   const activeSubset = subset ?? model.featureSubset ?? "combined";
   const { values } = prepareBasisRow(vector, kind, activeSubset);
   const norm: FeatureNormV1 | undefined = model.featureNorm;
-  const basis = norm
+  const hasNorm =
+    norm &&
+    Array.isArray(norm.mean) &&
+    norm.mean.length > 0 &&
+    Array.isArray(norm.std) &&
+    norm.std.length > 0;
+  const basis = hasNorm
     ? applyFeatureNorm(values, {
-        mean: norm.mean,
-        std: norm.std,
-        eps: norm.eps,
+        mean: norm!.mean,
+        std: norm!.std,
+        eps: norm!.eps,
       })
     : values;
   return {
