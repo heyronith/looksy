@@ -385,7 +385,7 @@ describe("Task 03.7 signal audit review corrections", () => {
   });
 
   it("start without camera frame stays idle (not retryable point_failed)", () => {
-    let now = 0;
+    const now = 0;
     const session = new SignalAuditSession({
       samplesPerPoint: 2,
       settleMs: 0,
