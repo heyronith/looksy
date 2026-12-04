@@ -99,25 +99,24 @@ poseVerify rejects ${bundle.poseVerifyRejectCount} · accepts ${bundle.poseVerif
         ].join("\n")}
       </pre>
 
-      <h4 className="diag-heading">Repeatability (per estimator)</h4>
+      <h4 className="diag-heading">Repeatability (per estimator, ray angles)</h4>
       <pre className="accuracy-report" aria-label="Repeatability">
         {[
-          "estimator                 locs  med_Δpx  p90_Δpx  late_abs",
+          "estimator                 locs  med_px  p90_px  med_deg  p90_deg  keys",
           ...bundle.repeatabilitySummaries.map(
             (s) =>
-              `${s.estimatorId.padEnd(24)} ${String(s.validLocationCount).padStart(4)}  ${fmt(s.medianPredDeltaMagPx).padStart(7)}  ${fmt(s.p90PredDeltaMagPx).padStart(7)}  ${fmt(s.medianLateAbsErrorPx).padStart(8)}`,
+              `${s.estimatorId.padEnd(24)} ${String(s.validLocationCount).padStart(4)}  ${fmt(s.medianPredDeltaMagPx).padStart(6)}  ${fmt(s.p90PredDeltaMagPx).padStart(6)}  ${fmt(s.medianPredDeltaDeg, 2).padStart(7)}  ${fmt(s.p90PredDeltaDeg, 2).padStart(7)}  ${fmt(s.medianPredDeltaKeys, 2).padStart(4)}`,
           ),
-          `UV convenience median Δ ${fmt(bundle.repeatabilityMedianPx)} px · ${fmt(bundle.repeatabilityMedianDeg, 2)}°`,
         ].join("\n")}
       </pre>
 
-      <h4 className="diag-heading">Matched pose shifts</h4>
+      <h4 className="diag-heading">Matched pose shifts (ray angles)</h4>
       <pre className="accuracy-report" aria-label="Matched pose shifts">
         {[
-          "estimator                 pairs  med_Δpx  frac>within",
+          "estimator                 pairs  med_px  med_deg  p90_deg  frac>within",
           ...bundle.matchedPoseShiftSummaries.map(
             (s) =>
-              `${s.estimatorId.padEnd(24)} ${String(s.pairCount).padStart(5)}  ${fmt(s.medianPredDeltaMagPx).padStart(7)}  ${fmt(s.fractionShiftExceedsWithinVisit, 2).padStart(11)}`,
+              `${s.estimatorId.padEnd(24)} ${String(s.pairCount).padStart(5)}  ${fmt(s.medianPredDeltaMagPx).padStart(6)}  ${fmt(s.medianPredDeltaDeg, 2).padStart(7)}  ${fmt(s.p90PredDeltaDeg, 2).padStart(7)}  ${fmt(s.fractionShiftExceedsWithinVisit, 2).padStart(11)}`,
           ),
         ].join("\n")}
       </pre>

@@ -42,8 +42,6 @@ export type FullScreenFeasibilityExportV1 = {
     matchedPoseShiftSummaries: FullScreenFeasibilityBundle["matchedPoseShiftSummaries"];
     repeatability: FullScreenFeasibilityBundle["repeatability"];
     repeatabilitySummaries: FullScreenFeasibilityBundle["repeatabilitySummaries"];
-    repeatabilityMedianPx: number | null;
-    repeatabilityMedianDeg: number | null;
     defectHypothesisNotes: string[];
     notes: string[];
   };
@@ -85,8 +83,6 @@ export function allowlistFullScreenFeasibility(
     matchedPoseShiftSummaries: cloneAggregate(bundle.matchedPoseShiftSummaries),
     repeatability: cloneAggregate(bundle.repeatability),
     repeatabilitySummaries: cloneAggregate(bundle.repeatabilitySummaries),
-    repeatabilityMedianPx: bundle.repeatabilityMedianPx,
-    repeatabilityMedianDeg: bundle.repeatabilityMedianDeg,
     defectHypothesisNotes: [...bundle.defectHypothesisNotes],
     notes: [...bundle.notes],
   };
@@ -107,7 +103,7 @@ export function buildFullScreenFeasibilityExport(options: {
       includes_sample_predictions: false,
       includes_face_features: false,
       note:
-        "Aggregate protocol, frozen geometry, angular-geometry quality, pose-convention version, estimator, jitter/drift, gain, matched-shift, and repeatability summaries only. Raw FaceFeatures, landmarks, norms, and coefficients are never exported.",
+        "Aggregate protocol, frozen geometry, angular-geometry quality, pose-convention version, estimator, jitter/drift, gain, matched-shift, and ray-angle repeatability summaries only. Raw FaceFeatures, landmarks, norms, and coefficients are never exported.",
     },
     experiment: allowlistFullScreenFeasibility(options.bundle),
   };

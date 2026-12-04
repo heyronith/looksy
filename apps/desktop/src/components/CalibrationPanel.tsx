@@ -32,7 +32,7 @@ import {
   readWindowGeometry,
   restoreWindowGeometry,
 } from "../lib/windowGeometry";
-import { evaluateFullscreenFreezeReady } from "../lib/fullscreenLifecycle";
+import { FullscreenTransitionController } from "../lib/fullscreenLifecycle";
 import { measureTargetAgainstFrozenPlane } from "../gaze/signalAudit";
 import { estimateGaze } from "../gaze/gazeEstimator";
 import {
@@ -262,7 +262,9 @@ export function CalibrationPanel({
     }),
   );
   const priorWindowRef = useRef<WindowGeometrySnapshot | null>(null);
-  const fullscreenStartGenRef = useRef(0);
+  const fullscreenTransitionRef = useRef<FullscreenTransitionController | null>(
+    null,
+  );
   const [session, setSession] = useState<SessionSnapshot>(emptySession);
   const [auditSession, setAuditSession] =
     useState<AuditSessionSnapshot>(emptyAudit);
@@ -272,6 +274,8 @@ export function CalibrationPanel({
     useState<HeadPoseSessionSnapshot>(emptyHeadPose);
   const [fullscreenSession, setFullscreenSession] =
     useState<FullscreenSessionSnapshot>(emptyFullscreen);
+  const [fullscreenTransitionBusy, setFullscreenTransitionBusy] =
+    useState(false);
   const [runMode, setRunMode] = useState<RunMode>("calibration");
   const [physicalDisplay, setPhysicalDisplay] = useState<PhysicalDisplayConfig>(
     {
@@ -315,6 +319,44 @@ export function CalibrationPanel({
   }, [model]);
 
   useEffect(() => {
+    fullscreenTransitionRef.current = new FullscreenTransitionController({
+      enterFullscreen: enterFeasibilityFullscreen,
+      restore: restoreWindowGeometry,
+      readGeometry: readWindowGeometry,
+      readPlane: () =>
+        planeRef.current
+          ? boundsFromDomRect(planeRef.current.getBoundingClientRect())
+          : null,
+      getDpr: () => window.devicePixelRatio || 1,
+      sleep: (ms) => new Promise((r) => window.setTimeout(r, ms)),
+      maxSettleAttempts: 40,
+    });
+  }, []);
+
+  const terminalFullscreenRestore = useEffectEvent(async () => {
+    const transition = fullscreenTransitionRef.current;
+    if (transition && (transition.ownedPriorSnapshot() || transition.isBusy())) {
+      await transition.teardown();
+    } else {
+      await restoreWindowGeometry(priorWindowRef.current);
+    }
+    priorWindowRef.current = null;
+  });
+
+  const applyFullscreenSnapshot = useEffectEvent(
+    (next: FullscreenSessionSnapshot) => {
+      setFullscreenSession(next);
+      if (
+        next.phase === "invalidated" ||
+        next.phase === "complete" ||
+        next.phase === "cancelled"
+      ) {
+        void terminalFullscreenRestore();
+      }
+    },
+  );
+
+  useEffect(() => {
     const el = planeRef.current;
     if (!el) return;
     return observeBounds(el, (bounds) => {
@@ -323,7 +365,11 @@ export function CalibrationPanel({
       setAuditSession(auditRef.current.setPlane(bounds));
       setStableSession(stableRef.current.setPlane(bounds));
       setHeadPoseSession(headPoseRef.current.setPlane(bounds));
-      setFullscreenSession(fullscreenRef.current.setPlane(bounds));
+      const fs = fullscreenRef.current.setPlane(bounds);
+      setFullscreenSession(fs);
+      if (fs.phase === "invalidated") {
+        void terminalFullscreenRestore();
+      }
     });
   }, []);
 
@@ -360,7 +406,11 @@ export function CalibrationPanel({
     setAuditSession(auditRef.current.setCameraFrame(frame));
     setStableSession(stableRef.current.setCameraFrame(frame));
     setHeadPoseSession(headPoseRef.current.setCameraFrame(frame));
-    setFullscreenSession(fullscreenRef.current.setCameraFrame(frame));
+    const fsCam = fullscreenRef.current.setCameraFrame(frame);
+    setFullscreenSession(fsCam);
+    if (fsCam.phase === "invalidated") {
+      void terminalFullscreenRestore();
+    }
   }, [metrics.cameraWidth, metrics.cameraHeight]);
 
   // Cancel experiment collectors and clear volatile raw if tracking stops.
@@ -384,10 +434,9 @@ export function CalibrationPanel({
     } else if (runMode === "fullscreen") {
       const phase = fullscreenRef.current.getSnapshot().phase;
       if (isFullscreenPresenting(phase)) {
-        fullscreenStartGenRef.current += 1;
+        fullscreenTransitionRef.current?.requestCancel();
         setFullscreenSession(fullscreenRef.current.dispose());
-        void restoreWindowGeometry(priorWindowRef.current);
-        priorWindowRef.current = null;
+        void terminalFullscreenRestore();
       }
     }
   }, [trackingState, runMode]);
@@ -397,13 +446,18 @@ export function CalibrationPanel({
     const stable = stableRef.current;
     const headPose = headPoseRef.current;
     const fullscreen = fullscreenRef.current;
+    const transition = fullscreenTransitionRef.current;
     return () => {
       audit.dispose();
       stable.dispose();
       headPose.dispose();
       fullscreen.dispose();
-      void restoreWindowGeometry(priorWindowRef.current);
-      priorWindowRef.current = null;
+      transition?.requestCancel();
+      void (async () => {
+        if (transition) await transition.teardown();
+        else await restoreWindowGeometry(priorWindowRef.current);
+        priorWindowRef.current = null;
+      })();
     };
   }, []);
 
@@ -518,7 +572,7 @@ export function CalibrationPanel({
         );
         setFullscreenSession(next);
         if (next.phase === "invalidated") {
-          await restoreFeasibilityWindow();
+          await terminalFullscreenRestore();
         }
       })();
     }, 500);
@@ -555,11 +609,7 @@ export function CalibrationPanel({
       if (phase !== "point_collecting" && phase !== "settling") return;
       const clock = fullscreenRef.current.clock();
       const next = fullscreenRef.current.ingestFeatures(frame, clock());
-      setFullscreenSession(next);
-      if (next.phase === "complete" || next.phase === "invalidated") {
-        void restoreWindowGeometry(priorWindowRef.current);
-        priorWindowRef.current = null;
-      }
+      applyFullscreenSnapshot(next);
       return;
     }
     const phase = sessionRef.current.getSnapshot().phase;
@@ -603,7 +653,13 @@ export function CalibrationPanel({
   }
 
   async function restoreFeasibilityWindow() {
-    await restoreWindowGeometry(priorWindowRef.current);
+    // Event-handler path: same ownership rules as EffectEvent restore.
+    const transition = fullscreenTransitionRef.current;
+    if (transition && (transition.ownedPriorSnapshot() || transition.isBusy())) {
+      await transition.teardown();
+    } else {
+      await restoreWindowGeometry(priorWindowRef.current);
+    }
     priorWindowRef.current = null;
   }
 
@@ -716,86 +772,78 @@ export function CalibrationPanel({
       );
       return;
     }
-    const startGen = ++fullscreenStartGenRef.current;
+    const transition = fullscreenTransitionRef.current!;
+    if (transition.isBusy() || fullscreenTransitionBusy) {
+      setSaveNote(
+        "Fullscreen transition still tearing down — wait a moment, then retry.",
+      );
+      return;
+    }
     void (async () => {
-      sessionRef.current.cancel();
-      auditRef.current.cancel();
-      stableRef.current.cancel();
-      headPoseRef.current.cancel();
-      fullscreenRef.current.cancel();
-      await restoreFeasibilityWindow();
-      if (startGen !== fullscreenStartGenRef.current) return;
-
-      fullscreenRef.current.setPhysicalDisplay(physicalDisplay);
-      const prep = fullscreenRef.current.beginPreparing();
-      setFullscreenSession(prep);
-      if (prep.phase !== "preparing") {
-        setSaveNote(prep.message ?? "Could not prepare fullscreen feasibility.");
-        setRunMode("fullscreen");
-        refreshSession();
-        return;
-      }
-      setRunMode("fullscreen");
-      setSaveNote(null);
-      refreshSession();
-
-      const entered = await enterFeasibilityFullscreen();
-      if (startGen !== fullscreenStartGenRef.current) return;
-      if (!entered.ok || !entered.confirmed) {
-        setFullscreenSession(fullscreenRef.current.cancel());
-        setSaveNote(
-          entered.error ??
-            "Could not enter borderless fullscreen for feasibility.",
-        );
+      setFullscreenTransitionBusy(true);
+      try {
+        sessionRef.current.cancel();
+        auditRef.current.cancel();
+        stableRef.current.cancel();
+        headPoseRef.current.cancel();
+        fullscreenRef.current.cancel();
         await restoreFeasibilityWindow();
-        refreshSession();
-        return;
-      }
-      priorWindowRef.current = entered.prior;
 
-      // Await stable fullscreen DOM plane + confirmed native geometry before freeze.
-      let lastGeo = entered.confirmed;
-      let committed = false;
-      for (let attempt = 0; attempt < 40; attempt += 1) {
-        if (startGen !== fullscreenStartGenRef.current) return;
-        await new Promise((r) => window.setTimeout(r, 50));
-        const geo = await readWindowGeometry();
-        const plane = planeRef.current
-          ? boundsFromDomRect(planeRef.current.getBoundingClientRect())
-          : null;
-        if (plane) {
-          setFullscreenSession(fullscreenRef.current.setPlane(plane));
-        }
-        const ready = evaluateFullscreenFreezeReady({
-          confirmedWindow: geo,
-          previousWindow: lastGeo,
-          plane,
-          devicePixelRatio: window.devicePixelRatio || 1,
-        });
-        if (geo) lastGeo = geo;
-        if (ready.ok) {
-          const started = fullscreenRef.current.commitStart({
-            frozenWindow: ready.frozenWindow,
-            frozenPlane: ready.frozenPlane,
-            devicePixelRatio: ready.devicePixelRatio,
-          });
-          setFullscreenSession(started);
-          if (started.phase === "invalidated") {
-            await restoreFeasibilityWindow();
-            setSaveNote(started.message);
-          }
-          committed = true;
+        fullscreenRef.current.setPhysicalDisplay(physicalDisplay);
+        const prep = fullscreenRef.current.beginPreparing();
+        setFullscreenSession(prep);
+        if (prep.phase !== "preparing") {
+          setSaveNote(
+            prep.message ?? "Could not prepare fullscreen feasibility.",
+          );
+          setRunMode("fullscreen");
           refreshSession();
-          break;
+          return;
         }
-      }
-      if (!committed && startGen === fullscreenStartGenRef.current) {
-        setFullscreenSession(fullscreenRef.current.cancel());
-        setSaveNote(
-          "Fullscreen geometry did not stabilize — not freezing a prior/partial plane. Retry.",
-        );
-        await restoreFeasibilityWindow();
+        setRunMode("fullscreen");
+        setSaveNote(null);
         refreshSession();
+
+        const outcome = await transition.runEntry();
+        priorWindowRef.current = transition.ownedPriorSnapshot();
+
+        if (outcome.status === "cancelled") {
+          setFullscreenSession(fullscreenRef.current.cancel());
+          refreshSession();
+          return;
+        }
+        if (outcome.status === "failed") {
+          setFullscreenSession(fullscreenRef.current.cancel());
+          setSaveNote(outcome.error);
+          refreshSession();
+          return;
+        }
+
+        const planeSnap = fullscreenRef.current.setPlane(outcome.frozenPlane);
+        if (planeSnap.phase === "invalidated") {
+          setFullscreenSession(planeSnap);
+          await restoreFeasibilityWindow();
+          setSaveNote(planeSnap.message);
+          refreshSession();
+          return;
+        }
+        const started = fullscreenRef.current.commitStart({
+          frozenWindow: outcome.frozenWindow,
+          frozenPlane: outcome.frozenPlane,
+          devicePixelRatio: outcome.devicePixelRatio,
+        });
+        setFullscreenSession(started);
+        if (
+          started.phase === "invalidated" ||
+          started.phase === "complete" ||
+          started.phase === "cancelled"
+        ) {
+          await restoreFeasibilityWindow();
+          setSaveNote(started.message);
+        }
+        refreshSession();
+      } finally {
+        setFullscreenTransitionBusy(false);
       }
     })();
   }
@@ -808,7 +856,7 @@ export function CalibrationPanel({
     } else if (runMode === "headpose") {
       headPoseRef.current.cancel();
     } else if (runMode === "fullscreen") {
-      fullscreenStartGenRef.current += 1;
+      fullscreenTransitionRef.current?.requestCancel();
       fullscreenRef.current.cancel();
       void restoreFeasibilityWindow();
     } else {
@@ -1220,11 +1268,13 @@ export function CalibrationPanel({
           type="button"
           className="ghost-btn"
           onClick={onStartFullscreen}
-          disabled={active || !trackingLive}
+          disabled={active || !trackingLive || fullscreenTransitionBusy}
         >
           {active && runMode === "fullscreen"
             ? "Fullscreen…"
-            : "Start fullscreen feasibility"}
+            : fullscreenTransitionBusy
+              ? "Fullscreen teardown…"
+              : "Start fullscreen feasibility"}
         </button>
         <button type="button" className="ghost-btn" onClick={onCancel} disabled={!active}>
           Cancel

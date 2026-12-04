@@ -78,6 +78,15 @@ export async function enterFeasibilityFullscreen(): Promise<{
     };
   }
   const prior = await readWindowGeometry();
+  if (!prior) {
+    return {
+      ok: false,
+      prior: null,
+      confirmed: null,
+      error:
+        "Native window geometry read failed before fullscreen mutation — aborting.",
+    };
+  }
   try {
     const win = await currentWindow();
     await win.setDecorations(false);

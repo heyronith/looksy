@@ -29,7 +29,7 @@ import {
 import { extractMinimalIris } from "./minimalIrisAffine";
 import { MESH } from "./types";
 import { POSE_CONVENTION_VERSION } from "../tracking/headPoseGeometry";
-import { median } from "./linalg";
+import { median, percentile } from "./linalg";
 import { axisErrorsFromPredictions } from "./signalStats";
 import { buildProtocolAudit } from "./signalAudit";
 import {
@@ -48,6 +48,10 @@ import type {
   FullScreenFeasibilityBundle,
   FullscreenEstimatorId,
   FullscreenEstimatorRow,
+  FullscreenMatchedPoseShiftRow,
+  FullscreenMatchedPoseShiftSummary,
+  FullscreenRepeatabilityRow,
+  FullscreenRepeatabilitySummary,
   JitterDriftRow,
   SignalGainRow,
 } from "./fullScreenFeasibilityTypes";
@@ -130,6 +134,31 @@ function irisCenterPx(
 function rms(xs: number[]): number | null {
   if (!xs.length) return null;
   return Math.sqrt(xs.reduce((s, x) => s + x * x, 0) / xs.length);
+}
+
+function avg(xs: number[]): number | null {
+  if (!xs.length) return null;
+  return xs.reduce((a, b) => a + b, 0) / xs.length;
+}
+
+function dispersionPx(preds: Point2[], plane: PlaneBounds): number | null {
+  if (preds.length < 2) return null;
+  const mx = avg(preds.map((p) => p.x));
+  const my = avg(preds.map((p) => p.y));
+  if (mx == null || my == null) return null;
+  const mags = preds.map((p) =>
+    Math.hypot((p.x - mx) * plane.width, (p.y - my) * plane.height),
+  );
+  return avg(mags);
+}
+
+function toKeys(
+  px: number | null,
+  meanKeyWidthPx: number | null,
+): number | null {
+  return px != null && meanKeyWidthPx != null && meanKeyWidthPx > 0
+    ? px / meanKeyWidthPx
+    : null;
 }
 
 function windowMedian(xs: number[]): number | null {
@@ -867,41 +896,302 @@ export function analyzeFullScreenFeasibility(options: {
     }
   }
 
-  // Map 03.9 repeatability / matched shifts onto the two fullscreen estimators.
-  const estIds = new Set<string>([
-    "std_affine_pose_train",
-    "head_yaw_pitch_affine",
-  ]);
-  const repeatability = headBundle.repeatability.filter((r) =>
-    estIds.has(r.estimatorId),
-  );
-  const repeatabilitySummaries = headBundle.repeatabilitySummaries.filter((r) =>
-    estIds.has(r.estimatorId),
-  );
-  const matchedPoseShifts = headBundle.matchedPoseShifts.filter((r) =>
-    estIds.has(r.estimatorId),
-  );
-  const matchedPoseShiftSummaries =
-    headBundle.matchedPoseShiftSummaries.filter((r) => estIds.has(r.estimatorId));
+  // Actual per-location ray-angle repeatability / matched shifts for BOTH estimators.
+  const byTarget = new Map<string, number[]>();
+  for (const i of sharedIdx) {
+    const id = options.raw[i]!.targetId;
+    const list = byTarget.get(id) ?? [];
+    list.push(i);
+    byTarget.set(id, list);
+  }
 
-  const lateRep = repeatabilitySummaries.find(
-    (s) => s.estimatorId === "std_affine_pose_train",
+  const lateRepeats = options.targets.filter(
+    (t) => t.blockId === "test_neutral_late" && t.revisitOf,
   );
-  const repeatabilityMedianPx = lateRep?.medianPredDeltaMagPx ?? null;
-  const repeatabilityMedianDeg =
-    repeatabilityMedianPx == null || angularGeometry.quality === "unsupported"
-      ? null
-      : (() => {
-          // Convert displacement at plane center via ray angle to a 1px-scaled
-          // offset along x — avoids width-only atan on aggregated magnitude.
-          const half = repeatabilityMedianPx / (2 * plane.width);
-          return angularErrorDegrees({
-            targetNorm: { x: 0.5 - half, y: 0.5 },
-            predNorm: { x: 0.5 + half, y: 0.5 },
+  const repeatability: FullscreenRepeatabilityRow[] = [];
+  for (const rep of lateRepeats) {
+    const trainId = rep.revisitOf!;
+    const earlyIdx = byTarget.get(trainId) ?? [];
+    const lateIdx = byTarget.get(rep.id) ?? [];
+    let gapMs: number | null = null;
+    if (earlyIdx.length && lateIdx.length) {
+      gapMs =
+        Math.min(...lateIdx.map((i) => options.raw[i]!.acceptedAtMs)) -
+        Math.max(...earlyIdx.map((i) => options.raw[i]!.acceptedAtMs));
+    }
+    for (const pred of predictors) {
+      if (!pred.available || !pred.predict) {
+        repeatability.push({
+          estimatorId: pred.id,
+          available: false,
+          locationKey: `${rep.x.toFixed(2)},${rep.y.toFixed(2)}`,
+          trainTargetId: trainId,
+          repeatTargetId: rep.id,
+          gapMs,
+          predDeltaPx: null,
+          predDeltaMagPx: null,
+          predDeltaDeg: null,
+          predDeltaKeys: null,
+          withinVisitDispersionTrainPx: null,
+          withinVisitDispersionRepeatPx: null,
+          lateAbsErrorPx: null,
+          lateAbsErrorDeg: null,
+          lateAbsErrorKeys: null,
+        });
+        continue;
+      }
+      const earlyPreds = earlyIdx
+        .map((i) => pred.predict!(i))
+        .filter((p): p is Point2 => p != null);
+      const latePreds = lateIdx
+        .map((i) => pred.predict!(i))
+        .filter((p): p is Point2 => p != null);
+      const m0 =
+        earlyPreds.length > 0
+          ? {
+              x: avg(earlyPreds.map((p) => p.x))!,
+              y: avg(earlyPreds.map((p) => p.y))!,
+            }
+          : null;
+      const m1 =
+        latePreds.length > 0
+          ? {
+              x: avg(latePreds.map((p) => p.x))!,
+              y: avg(latePreds.map((p) => p.y))!,
+            }
+          : null;
+      let predDeltaPx: { x: number; y: number } | null = null;
+      let predDeltaMagPx: number | null = null;
+      let predDeltaDeg: number | null = null;
+      if (m0 && m1) {
+        predDeltaPx = {
+          x: (m1.x - m0.x) * plane.width,
+          y: (m1.y - m0.y) * plane.height,
+        };
+        predDeltaMagPx = Math.hypot(predDeltaPx.x, predDeltaPx.y);
+        predDeltaDeg = angularErrorDegrees({
+          targetNorm: m0,
+          predNorm: m1,
+          plane,
+          ctx: angularGeometry,
+        });
+      }
+      const lateErrsPx = latePreds.map((p) =>
+        Math.hypot((p.x - rep.x) * plane.width, (p.y - rep.y) * plane.height),
+      );
+      const lateErrsDeg = latePreds
+        .map((p) =>
+          angularErrorDegrees({
+            targetNorm: { x: rep.x, y: rep.y },
+            predNorm: p,
             plane,
             ctx: angularGeometry,
-          });
-        })();
+          }),
+        )
+        .filter((d): d is number => d != null);
+      const lateAbsErrorPx = avg(lateErrsPx);
+      const lateAbsErrorDeg = avg(lateErrsDeg);
+      repeatability.push({
+        estimatorId: pred.id,
+        available: true,
+        locationKey: `${rep.x.toFixed(2)},${rep.y.toFixed(2)}`,
+        trainTargetId: trainId,
+        repeatTargetId: rep.id,
+        gapMs,
+        predDeltaPx,
+        predDeltaMagPx,
+        predDeltaDeg,
+        predDeltaKeys: toKeys(predDeltaMagPx, meanKeyWidthPx),
+        withinVisitDispersionTrainPx: dispersionPx(earlyPreds, plane),
+        withinVisitDispersionRepeatPx: dispersionPx(latePreds, plane),
+        lateAbsErrorPx,
+        lateAbsErrorDeg,
+        lateAbsErrorKeys: toKeys(lateAbsErrorPx, meanKeyWidthPx),
+      });
+    }
+  }
+
+  const repeatabilitySummaries: FullscreenRepeatabilitySummary[] =
+    predictors.map((pred) => {
+      const mine = repeatability.filter((r) => r.estimatorId === pred.id);
+      if (!pred.available) {
+        return {
+          estimatorId: pred.id,
+          available: false,
+          validLocationCount: 0,
+          medianPredDeltaMagPx: null,
+          p90PredDeltaMagPx: null,
+          medianPredDeltaDeg: null,
+          p90PredDeltaDeg: null,
+          medianPredDeltaKeys: null,
+          p90PredDeltaKeys: null,
+          medianLateAbsErrorPx: null,
+          medianLateAbsErrorDeg: null,
+        };
+      }
+      const mags = mine
+        .map((r) => r.predDeltaMagPx)
+        .filter((v): v is number => v != null);
+      const degs = mine
+        .map((r) => r.predDeltaDeg)
+        .filter((v): v is number => v != null);
+      const keys = mine
+        .map((r) => r.predDeltaKeys)
+        .filter((v): v is number => v != null);
+      const late = mine
+        .map((r) => r.lateAbsErrorPx)
+        .filter((v): v is number => v != null);
+      const lateDeg = mine
+        .map((r) => r.lateAbsErrorDeg)
+        .filter((v): v is number => v != null);
+      return {
+        estimatorId: pred.id,
+        available: true,
+        validLocationCount: degs.length || mags.length,
+        medianPredDeltaMagPx: median(mags),
+        p90PredDeltaMagPx: percentile(mags, 90),
+        medianPredDeltaDeg: median(degs),
+        p90PredDeltaDeg: percentile(degs, 90),
+        medianPredDeltaKeys: median(keys),
+        p90PredDeltaKeys: percentile(keys, 90),
+        medianLateAbsErrorPx: median(late),
+        medianLateAbsErrorDeg: median(lateDeg),
+      };
+    });
+
+  const testTargets = options.targets.filter(
+    (t) => isHeadTestEvalId(t.id) && t.revisitOf,
+  );
+  const matchedPoseShifts: FullscreenMatchedPoseShiftRow[] = [];
+  for (const poseT of testTargets) {
+    const neutralId = poseT.revisitOf!;
+    const neutIdx = byTarget.get(neutralId) ?? [];
+    const poseIdx = byTarget.get(poseT.id) ?? [];
+    for (const pred of predictors) {
+      if (!pred.available || !pred.predict) {
+        matchedPoseShifts.push({
+          estimatorId: pred.id,
+          available: false,
+          locationKey: `${poseT.x.toFixed(2)},${poseT.y.toFixed(2)}`,
+          poseBlockId: poseT.blockId ?? "unknown",
+          neutralTargetId: neutralId,
+          poseTargetId: poseT.id,
+          predDeltaPx: null,
+          predDeltaMagPx: null,
+          predDeltaDeg: null,
+          predDeltaKeys: null,
+          withinVisitDispersionNeutralPx: null,
+          withinVisitDispersionPosePx: null,
+          shiftExceedsWithinVisit: null,
+        });
+        continue;
+      }
+      const neutPreds = neutIdx
+        .map((i) => pred.predict!(i))
+        .filter((p): p is Point2 => p != null);
+      const posePreds = poseIdx
+        .map((i) => pred.predict!(i))
+        .filter((p): p is Point2 => p != null);
+      const m0 =
+        neutPreds.length > 0
+          ? {
+              x: avg(neutPreds.map((p) => p.x))!,
+              y: avg(neutPreds.map((p) => p.y))!,
+            }
+          : null;
+      const m1 =
+        posePreds.length > 0
+          ? {
+              x: avg(posePreds.map((p) => p.x))!,
+              y: avg(posePreds.map((p) => p.y))!,
+            }
+          : null;
+      const dispN = dispersionPx(neutPreds, plane);
+      const dispP = dispersionPx(posePreds, plane);
+      let predDeltaPx: { x: number; y: number } | null = null;
+      let predDeltaMagPx: number | null = null;
+      let predDeltaDeg: number | null = null;
+      if (m0 && m1) {
+        predDeltaPx = {
+          x: (m1.x - m0.x) * plane.width,
+          y: (m1.y - m0.y) * plane.height,
+        };
+        predDeltaMagPx = Math.hypot(predDeltaPx.x, predDeltaPx.y);
+        predDeltaDeg = angularErrorDegrees({
+          targetNorm: m0,
+          predNorm: m1,
+          plane,
+          ctx: angularGeometry,
+        });
+      }
+      const withinMax =
+        dispN != null && dispP != null
+          ? Math.max(dispN, dispP)
+          : (dispN ?? dispP);
+      matchedPoseShifts.push({
+        estimatorId: pred.id,
+        available: true,
+        locationKey: `${poseT.x.toFixed(2)},${poseT.y.toFixed(2)}`,
+        poseBlockId: poseT.blockId ?? "unknown",
+        neutralTargetId: neutralId,
+        poseTargetId: poseT.id,
+        predDeltaPx,
+        predDeltaMagPx,
+        predDeltaDeg,
+        predDeltaKeys: toKeys(predDeltaMagPx, meanKeyWidthPx),
+        withinVisitDispersionNeutralPx: dispN,
+        withinVisitDispersionPosePx: dispP,
+        shiftExceedsWithinVisit:
+          predDeltaMagPx != null && withinMax != null
+            ? predDeltaMagPx > withinMax + 5
+            : null,
+      });
+    }
+  }
+
+  const matchedPoseShiftSummaries: FullscreenMatchedPoseShiftSummary[] =
+    predictors.map((pred) => {
+      const mine = matchedPoseShifts.filter((r) => r.estimatorId === pred.id);
+      if (!pred.available) {
+        return {
+          estimatorId: pred.id,
+          available: false,
+          pairCount: 0,
+          medianPredDeltaMagPx: null,
+          p90PredDeltaMagPx: null,
+          medianPredDeltaDeg: null,
+          p90PredDeltaDeg: null,
+          medianPredDeltaKeys: null,
+          p90PredDeltaKeys: null,
+          fractionShiftExceedsWithinVisit: null,
+        };
+      }
+      const mags = mine
+        .map((r) => r.predDeltaMagPx)
+        .filter((v): v is number => v != null);
+      const degs = mine
+        .map((r) => r.predDeltaDeg)
+        .filter((v): v is number => v != null);
+      const keys = mine
+        .map((r) => r.predDeltaKeys)
+        .filter((v): v is number => v != null);
+      const exceed = mine.filter((r) => r.shiftExceedsWithinVisit === true)
+        .length;
+      const known = mine.filter((r) => r.shiftExceedsWithinVisit != null)
+        .length;
+      return {
+        estimatorId: pred.id,
+        available: true,
+        pairCount: degs.length || mags.length,
+        medianPredDeltaMagPx: median(mags),
+        p90PredDeltaMagPx: percentile(mags, 90),
+        medianPredDeltaDeg: median(degs),
+        p90PredDeltaDeg: percentile(degs, 90),
+        medianPredDeltaKeys: median(keys),
+        p90PredDeltaKeys: percentile(keys, 90),
+        fractionShiftExceedsWithinVisit: known ? exceed / known : null,
+      };
+    });
 
   const notes = [
     "Task 03.11 fullscreen gaze feasibility — no polynomial λ sweep, no adaptive val correction.",
@@ -909,7 +1199,7 @@ export function analyzeFullScreenFeasibility(options: {
     `Angular geometry: ${angularGeometry.quality} — ${angularGeometry.note}`,
     "UV-only vs UV+yaw/pitch trained on identical pose-diverse train observations.",
     "Jitter/drift from dedicated ≥10s fixations; test/val never enter fit/norm.",
-    "Degrees are per-frame ray angles when geometry is supported; keys use confirmed keyWidthMm or null.",
+    "Repeatability/matched-shift degrees are ray angles between mean predictions at each location (both estimators); keys null without confirmed keyWidthMm.",
     ...headBundle.notes.filter((n) => n.includes("camera") || n.includes("key")),
   ];
 
@@ -947,8 +1237,6 @@ export function analyzeFullScreenFeasibility(options: {
     matchedPoseShiftSummaries,
     repeatability,
     repeatabilitySummaries,
-    repeatabilityMedianPx,
-    repeatabilityMedianDeg,
     defectHypothesisNotes: [
       ...headBundle.defectHypothesisNotes,
       ...(options.poseVerifyRejectCount

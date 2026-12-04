@@ -263,9 +263,54 @@ describe("Task 03.11 fullscreen gaze feasibility", () => {
     expect(bundle.jitterProtocol.targetCount).toBe(5);
     expect(bundle.repeatabilitySummaries.length).toBe(2);
     expect(bundle.matchedPoseShiftSummaries.length).toBe(2);
+    for (const s of bundle.repeatabilitySummaries) {
+      expect(s.estimatorId === "std_affine_pose_train" || s.estimatorId === "head_yaw_pitch_affine").toBe(true);
+      if (s.available && s.validLocationCount > 0) {
+        expect(s.medianPredDeltaDeg).not.toBeNull();
+        expect(s.p90PredDeltaDeg).not.toBeNull();
+        expect(s.medianPredDeltaKeys).not.toBeNull();
+      }
+    }
+    for (const s of bundle.matchedPoseShiftSummaries) {
+      if (s.available && s.pairCount > 0) {
+        expect(s.medianPredDeltaDeg).not.toBeNull();
+        expect(s.p90PredDeltaDeg).not.toBeNull();
+      }
+    }
     expect(bundle.fixationPoseAchievements.length).toBeGreaterThan(0);
     expect(bundle.meanKeyWidthPx).not.toBeNull();
     expect(bundle.estimators[0]!.heldOutUnits.angularQuality).toBe("ray_based");
+  });
+
+  it("equal CSS pixel deltas differ in degrees off-axis vs center / vertical", () => {
+    const ctx = buildAngularGeometryContext({
+      physical,
+      frozen: frozenDisplay,
+    });
+    const centerH = angularErrorDegrees({
+      targetNorm: { x: 0.5, y: 0.5 },
+      predNorm: { x: 0.55, y: 0.5 },
+      plane: frozenDisplay.plane,
+      ctx,
+    });
+    const cornerH = angularErrorDegrees({
+      targetNorm: { x: 0.9, y: 0.9 },
+      predNorm: { x: 0.95, y: 0.9 },
+      plane: frozenDisplay.plane,
+      ctx,
+    });
+    const centerV = angularErrorDegrees({
+      targetNorm: { x: 0.5, y: 0.5 },
+      predNorm: { x: 0.5, y: 0.55 },
+      plane: frozenDisplay.plane,
+      ctx,
+    });
+    expect(centerH).not.toBeNull();
+    expect(cornerH).not.toBeNull();
+    expect(centerV).not.toBeNull();
+    expect(Math.abs(centerH! - cornerH!)).toBeGreaterThan(1e-4);
+    // Non-square mm/px (345×215 on 1440×900) ⇒ equal CSS Δx vs Δy differ in degrees.
+    expect(Math.abs(centerH! - centerV!)).toBeGreaterThan(1e-4);
   });
 
   it("export includes poseConventionVersion, gain, and strips coefficients", () => {

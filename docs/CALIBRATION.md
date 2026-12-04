@@ -126,6 +126,13 @@ display width/height (mm), viewing distance (mm), and optional key width (mm):
    is supported, gain, repeatability, and matched pose shifts. Export aggregate
    JSON only.
 
+**Signed pose smoke (required before a full trial):** with Orientation check
+visible, from neutral verify each cue anatomically — chin up → negative pitch,
+chin down → positive pitch, turn left → negative yaw, turn right → positive yaw
+(YXZ / face toward camera). If a live sign is mirrored vs the cue table, stop and
+remap cues to the measured sign before collecting; do not rely on axis-magnitude
+alone.
+
 Exports include `poseConventionVersion` and `angularGeometry.quality`.
 No λ sweep / neural training / Task 04.
 

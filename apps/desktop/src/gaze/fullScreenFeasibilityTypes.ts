@@ -5,10 +5,6 @@ import type {
 } from "./signalAuditTypes";
 import type {
   FixationPoseAchievement,
-  HeadRepeatabilityRow,
-  HeadRepeatabilitySummary,
-  MatchedPoseShiftRow,
-  MatchedPoseShiftSummary,
   TrainPoseCoverage,
 } from "./headPoseTypes";
 import type {
@@ -112,6 +108,69 @@ export type SignalGainRow = {
   note: string;
 };
 
+/** Per-location early→late repeatability with ray-angle degrees. */
+export type FullscreenRepeatabilityRow = {
+  estimatorId: FullscreenEstimatorId;
+  available: boolean;
+  locationKey: string;
+  trainTargetId: string;
+  repeatTargetId: string;
+  gapMs: number | null;
+  predDeltaPx: { x: number; y: number } | null;
+  predDeltaMagPx: number | null;
+  /** Ray angle between early-mean and late-mean predictions (not px proxy). */
+  predDeltaDeg: number | null;
+  predDeltaKeys: number | null;
+  withinVisitDispersionTrainPx: number | null;
+  withinVisitDispersionRepeatPx: number | null;
+  lateAbsErrorPx: number | null;
+  lateAbsErrorDeg: number | null;
+  lateAbsErrorKeys: number | null;
+};
+
+export type FullscreenRepeatabilitySummary = {
+  estimatorId: FullscreenEstimatorId;
+  available: boolean;
+  validLocationCount: number;
+  medianPredDeltaMagPx: number | null;
+  p90PredDeltaMagPx: number | null;
+  medianPredDeltaDeg: number | null;
+  p90PredDeltaDeg: number | null;
+  medianPredDeltaKeys: number | null;
+  p90PredDeltaKeys: number | null;
+  medianLateAbsErrorPx: number | null;
+  medianLateAbsErrorDeg: number | null;
+};
+
+export type FullscreenMatchedPoseShiftRow = {
+  estimatorId: FullscreenEstimatorId;
+  available: boolean;
+  locationKey: string;
+  poseBlockId: string;
+  neutralTargetId: string;
+  poseTargetId: string;
+  predDeltaPx: { x: number; y: number } | null;
+  predDeltaMagPx: number | null;
+  predDeltaDeg: number | null;
+  predDeltaKeys: number | null;
+  withinVisitDispersionNeutralPx: number | null;
+  withinVisitDispersionPosePx: number | null;
+  shiftExceedsWithinVisit: boolean | null;
+};
+
+export type FullscreenMatchedPoseShiftSummary = {
+  estimatorId: FullscreenEstimatorId;
+  available: boolean;
+  pairCount: number;
+  medianPredDeltaMagPx: number | null;
+  p90PredDeltaMagPx: number | null;
+  medianPredDeltaDeg: number | null;
+  p90PredDeltaDeg: number | null;
+  medianPredDeltaKeys: number | null;
+  p90PredDeltaKeys: number | null;
+  fractionShiftExceedsWithinVisit: number | null;
+};
+
 export type FullScreenFeasibilityBundle = {
   schema_version: 1;
   kind: typeof FULLSCREEN_FEASIBILITY_KIND;
@@ -144,13 +203,10 @@ export type FullScreenFeasibilityBundle = {
   jitterDrift: JitterDriftRow[];
   signalGain: SignalGainRow[];
   fixationErrors: FixationErrorRow[];
-  matchedPoseShifts: MatchedPoseShiftRow[];
-  matchedPoseShiftSummaries: MatchedPoseShiftSummary[];
-  repeatability: HeadRepeatabilityRow[];
-  repeatabilitySummaries: HeadRepeatabilitySummary[];
-  /** Convenience UV-only median (also in repeatabilitySummaries). */
-  repeatabilityMedianPx: number | null;
-  repeatabilityMedianDeg: number | null;
+  matchedPoseShifts: FullscreenMatchedPoseShiftRow[];
+  matchedPoseShiftSummaries: FullscreenMatchedPoseShiftSummary[];
+  repeatability: FullscreenRepeatabilityRow[];
+  repeatabilitySummaries: FullscreenRepeatabilitySummary[];
   defectHypothesisNotes: string[];
   notes: string[];
 };
