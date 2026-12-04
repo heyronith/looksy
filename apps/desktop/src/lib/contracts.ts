@@ -30,6 +30,11 @@ function parseCoordinateSystem(raw: unknown): CoordinateSystem {
   if (min >= max) {
     throw new ContractValidationError("coordinate_system min must be < max");
   }
+  if (min !== 0 || max !== 1) {
+    throw new ContractValidationError(
+      "coordinate_system for v1 must be [min=0.0, max=1.0]",
+    );
+  }
   return { space, min, max };
 }
 

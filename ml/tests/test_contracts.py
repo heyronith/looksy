@@ -36,10 +36,32 @@ def test_canonical_qwerty_layout_fixture() -> None:
     layout = load_contract_json(KeyboardLayoutV1, "qwerty_us_layout_v1.json")
     assert layout.schema_version == 1
     assert layout.layout_id == "qwerty_us"
+    assert layout.coordinate_system.min == 0.0
+    assert layout.coordinate_system.max == 1.0
     assert len(layout.keys) >= 30
     q = next(k for k in layout.keys if k.id == "key_q")
     assert q.width > 0
     assert math.isfinite(q.x)
+
+
+def test_rejects_non_unit_coordinate_bounds() -> None:
+    with pytest.raises(ValidationError):
+        KeyboardLayoutV1(
+            schema_version=1,
+            layout_id="bad",
+            layout_version=1,
+            coordinate_system={"space": "normalized_top_left", "min": -1.0, "max": 1.0},
+            keys=[
+                {
+                    "id": "a",
+                    "label": "A",
+                    "x": 0.5,
+                    "y": 0.5,
+                    "width": 0.1,
+                    "height": 0.1,
+                }
+            ],
+        )
 
 
 def test_decode_result_fixture() -> None:

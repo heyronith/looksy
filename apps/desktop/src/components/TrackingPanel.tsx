@@ -1,0 +1,219 @@
+import { useEffect, useEffectEvent, useRef, useState } from "react";
+import { LandmarkOverlay } from "./LandmarkOverlay";
+import { TrackingController } from "../tracking/trackingController";
+import {
+  EMPTY_METRICS,
+  type TrackingSnapshot,
+  type TrackingState,
+} from "../tracking/types";
+
+const STATE_LABEL: Record<TrackingState, string> = {
+  idle: "Idle",
+  loading: "Loading model…",
+  ready: "Ready",
+  tracking: "Tracking",
+  no_face: "No face detected",
+  permission_denied: "Permission denied",
+  device_error: "Camera error",
+  model_error: "Model error",
+};
+
+const initialSnapshot: TrackingSnapshot = {
+  state: "idle",
+  error: null,
+  metrics: { ...EMPTY_METRICS },
+  features: null,
+  devices: [],
+  selectedDeviceId: null,
+  previewHidden: false,
+};
+
+type Props = {
+  onStateChange?: (state: TrackingState) => void;
+};
+
+export function TrackingPanel({ onStateChange }: Props) {
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const controllerRef = useRef<TrackingController | null>(null);
+  const [snap, setSnap] = useState<TrackingSnapshot>(initialSnapshot);
+
+  const emitState = useEffectEvent((state: TrackingState) => {
+    onStateChange?.(state);
+  });
+
+  useEffect(() => {
+    const controller = new TrackingController({
+      onUpdate: (next) => {
+        setSnap(next);
+        emitState(next.state);
+      },
+    });
+    controllerRef.current = controller;
+    void controller.refreshDevices();
+    return () => {
+      void controller.dispose();
+      controllerRef.current = null;
+    };
+  }, []);
+
+  const active =
+    snap.state === "loading" ||
+    snap.state === "ready" ||
+    snap.state === "tracking" ||
+    snap.state === "no_face";
+
+  async function onStart() {
+    const video = videoRef.current;
+    const controller = controllerRef.current;
+    if (!video || !controller) return;
+    await controller.start(video);
+  }
+
+  async function onStop() {
+    await controllerRef.current?.stop();
+  }
+
+  const { metrics } = snap;
+
+  return (
+    <section className="panel tracking-panel" aria-labelledby="tracking-heading">
+      <h2 id="tracking-heading">Tracking</h2>
+      <p className="panel-copy">
+        Local webcam + MediaPipe Face Landmarker. Landmarks are observed facial
+        features — <strong>not</strong> calibrated screen gaze. Calibration comes
+        in a later task.
+      </p>
+
+      <div className="tracking-layout">
+        <div className="tracking-preview-wrap">
+          <div
+            className={`tracking-preview${snap.previewHidden ? " tracking-preview--hidden-video" : ""}`}
+          >
+            <video
+              ref={videoRef}
+              className="tracking-video"
+              playsInline
+              muted
+              aria-label="Webcam preview"
+            />
+            <LandmarkOverlay
+              width={metrics.cameraWidth || 640}
+              height={metrics.cameraHeight || 360}
+              features={snap.features}
+            />
+            {snap.previewHidden ? (
+              <div className="tracking-preview-mask" aria-hidden="true">
+                Video preview hidden
+              </div>
+            ) : null}
+          </div>
+          <p className="fine-print tracking-legend">
+            Mesh = face · Lavender = eye contours · Bright = iris (when available)
+          </p>
+        </div>
+
+        <div className="tracking-controls">
+          <label>
+            Camera
+            <select
+              value={snap.selectedDeviceId ?? ""}
+              disabled={active}
+              onChange={(e) =>
+                controllerRef.current?.setSelectedDeviceId(e.target.value || null)
+              }
+            >
+              <option value="">Default</option>
+              {snap.devices.map((d) => (
+                <option key={d.deviceId} value={d.deviceId}>
+                  {d.label}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <div className="button-row">
+            <button
+              type="button"
+              className="primary-btn"
+              onClick={() => void onStart()}
+              disabled={active}
+            >
+              {active ? "Running…" : "Start tracking"}
+            </button>
+            <button
+              type="button"
+              className="ghost-btn"
+              onClick={() => void onStop()}
+              disabled={!active}
+            >
+              Stop
+            </button>
+            <button
+              type="button"
+              className="ghost-btn"
+              onClick={() =>
+                controllerRef.current?.setPreviewHidden(!snap.previewHidden)
+              }
+            >
+              {snap.previewHidden ? "Show preview" : "Hide preview"}
+            </button>
+          </div>
+
+          <dl className="meta-list tracking-metrics" aria-live="polite">
+            <div>
+              <dt>State</dt>
+              <dd>{STATE_LABEL[snap.state]}</dd>
+            </div>
+            <div>
+              <dt>Resolution</dt>
+              <dd>
+                {metrics.cameraWidth && metrics.cameraHeight
+                  ? `${metrics.cameraWidth}×${metrics.cameraHeight}`
+                  : "—"}
+              </dd>
+            </div>
+            <div>
+              <dt>Camera FPS</dt>
+              <dd>{active ? metrics.cameraFps.toFixed(0) : "—"}</dd>
+            </div>
+            <div>
+              <dt>Inference FPS</dt>
+              <dd>{active ? metrics.inferenceFps.toFixed(0) : "—"}</dd>
+            </div>
+            <div>
+              <dt>Latency</dt>
+              <dd>{active ? `${metrics.latencyMs.toFixed(1)} ms` : "—"}</dd>
+            </div>
+            <div>
+              <dt>Face</dt>
+              <dd>{active ? (metrics.faceDetected ? "Detected" : "Not detected") : "—"}</dd>
+            </div>
+            <div>
+              <dt>Eye openness</dt>
+              <dd>
+                {snap.features?.left_eye_openness != null &&
+                snap.features?.right_eye_openness != null
+                  ? `L ${snap.features.left_eye_openness.toFixed(2)} · R ${snap.features.right_eye_openness.toFixed(2)}`
+                  : "—"}
+              </dd>
+            </div>
+            <div>
+              <dt>Head pose</dt>
+              <dd>
+                {snap.features?.head_pose
+                  ? `y ${snap.features.head_pose.yaw.toFixed(0)}° · p ${snap.features.head_pose.pitch.toFixed(0)}° · r ${snap.features.head_pose.roll.toFixed(0)}°`
+                  : "—"}
+              </dd>
+            </div>
+          </dl>
+
+          {snap.error ? (
+            <p className="error-text" role="alert">
+              {snap.error}
+            </p>
+          ) : null}
+        </div>
+      </div>
+    </section>
+  );
+}

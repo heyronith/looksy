@@ -9,10 +9,14 @@ High-level phases. Only Task 01 is in scope for the current PR.
 - Versioned shared contracts + fixtures + CI
 - Privacy, cost, license, and architecture documentation
 
-## Task 02+ (not started)
+## Task 02 — Webcam + landmarks (this work)
 
-- Local webcam capture path (still offline, no uploads)
-- Gaze estimation prototypes and calibration UX
+- Offline webcam capture and MediaPipe Face Landmarker diagnostics
+- Bundled WASM/model assets; no runtime CDN
+
+## Task 03+ (not started)
+
+- Calibration UX → keyboard-plane `GazeSampleV1`
 - Uncertainty / drift modeling hooks
 - Synthetic gaze generation in `ml/looksy_ml/synth`
 - Geometric baseline decoder

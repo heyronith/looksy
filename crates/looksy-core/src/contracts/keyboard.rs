@@ -33,6 +33,13 @@ impl CoordinateSystemV1 {
                 "coordinate_system min/max must be finite with min < max",
             ));
         }
+        // Task 01 follow-up: v1 layouts are locked to the unit square so
+        // geometry transforms stay unambiguous across Rust/TS/Python.
+        if self.min != 0.0 || self.max != 1.0 {
+            return Err(ValidationError::new(
+                "coordinate_system for v1 must be [min=0.0, max=1.0]",
+            ));
+        }
         Ok(())
     }
 }

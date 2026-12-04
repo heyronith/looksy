@@ -27,6 +27,8 @@ class CoordinateSystemV1(BaseModel):
             raise ValueError("space must be 'normalized_top_left' for v1")
         if self.min >= self.max:
             raise ValueError("min must be < max")
+        if self.min != 0.0 or self.max != 1.0:
+            raise ValueError("coordinate_system for v1 must be [min=0.0, max=1.0]")
         return self
 
 

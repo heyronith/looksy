@@ -9,7 +9,7 @@ Looksy uses a **normalized keyboard plane** shared by gaze samples, layouts, and
 | Origin | Top-left of the active keyboard bounds |
 | +x | Rightward |
 | +y | Downward |
-| Layout / key plane | Declared by `KeyboardLayoutV1.coordinate_system` (v1: `normalized_top_left`, typically `[0, 1]`) |
+| Layout / key plane | Declared by `KeyboardLayoutV1.coordinate_system` (v1: `normalized_top_left`, **required** `[0, 1]`) |
 | Key `x`, `y` | **Center** of the key in normalized units |
 | Key `width`, `height` | Normalized extents (not half-sizes) |
 | Gaze `x`, `y` | Finite normalized plane coordinates; **may leave `[0, 1]`** (overshoot / drift). Never silently clamped. |
