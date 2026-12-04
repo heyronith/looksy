@@ -1,31 +1,32 @@
 import type { AxisErrorSummary } from "./signalStats";
-import type { FrameSize } from "./frameGeometry";
 import type {
   ProtocolAuditSummary,
   RejectionCoverageCompare,
 } from "./signalAuditTypes";
-import type { PlaneBounds } from "./types";
-import type { WindowGeometrySnapshot } from "../lib/windowGeometry";
-import type { TrainPoseCoverage } from "./headPoseTypes";
+import type {
+  FixationPoseAchievement,
+  HeadRepeatabilityRow,
+  HeadRepeatabilitySummary,
+  MatchedPoseShiftRow,
+  MatchedPoseShiftSummary,
+  TrainPoseCoverage,
+} from "./headPoseTypes";
+import type {
+  AngularGeometryContext,
+  AngularGeometryQuality,
+  FrozenDisplayGeometry,
+  PhysicalDisplayConfig,
+} from "./physicalDisplayGeometry";
+
+export type {
+  AngularGeometryContext,
+  AngularGeometryQuality,
+  FrozenDisplayGeometry,
+  PhysicalDisplayConfig,
+};
 
 export const FULLSCREEN_FEASIBILITY_KIND =
   "full_screen_gaze_feasibility" as const;
-
-export type PhysicalDisplayConfig = {
-  /** Active display width in millimetres (operator-entered). */
-  widthMm: number;
-  /** Active display height in millimetres (operator-entered). */
-  heightMm: number;
-  /** Approximate eye-to-screen distance in millimetres. */
-  viewingDistanceMm: number;
-};
-
-export type FrozenDisplayGeometry = {
-  window: WindowGeometrySnapshot;
-  plane: PlaneBounds;
-  camera: FrameSize;
-  devicePixelRatio: number;
-};
 
 export type FullscreenEstimatorId =
   | "std_affine_pose_train"
@@ -39,6 +40,8 @@ export type ErrorUnitsRow = {
   medianKeys: number | null;
   p90Keys: number | null;
   n: number;
+  /** How degrees were derived for this row. */
+  angularQuality: AngularGeometryQuality;
 };
 
 export type FullscreenEstimatorRow = {
@@ -48,6 +51,7 @@ export type FullscreenEstimatorRow = {
   trainSet: "pose_diverse";
   heldOut: AxisErrorSummary;
   headTestHeldOut: AxisErrorSummary;
+  baselineCenter: AxisErrorSummary;
   heldOutUnits: ErrorUnitsRow;
   headTestUnits: ErrorUnitsRow;
   trainSampleCount: number | null;
@@ -59,16 +63,29 @@ export type JitterDriftRow = {
   targetId: string;
   locationKey: string;
   durationMs: number;
+  /** True when first→last feature span covers ≥10s. */
+  spanCovers10s: boolean;
   sampleCount: number;
-  /** Iris UV RMS jitter (dimensionless eye-width units). */
+  /** Per-eye iris center RMS in camera pixels (left / right). */
+  leftIrisRmsPx: number | null;
+  rightIrisRmsPx: number | null;
+  /** Width-normalized UV RMS (u and v separately). */
+  irisURms: number | null;
+  irisVRms: number | null;
   irisUvRms: number | null;
-  /** Peak-to-peak iris UV magnitude. */
   irisUvPeakToPeak: number | null;
-  /** Linear drift magnitude of iris UV over the fixation (end−start). */
+  /** Robust early(first 20%)→late(last 20%) median drift magnitude (UV). */
+  irisUvEarlyLateDrift: number | null;
   irisUvDrift: number | null;
-  /** Predicted gaze RMS jitter in CSS px (UV-only pose-train model when fit). */
-  predRmsPx: number | null;
-  predDriftPx: number | null;
+  meanYaw: number | null;
+  meanPitch: number | null;
+  meanOpenness: number | null;
+  /** Predicted gaze RMS / early-late drift for each estimator on matched obs. */
+  predRmsPxByEstimator: Partial<Record<FullscreenEstimatorId, number | null>>;
+  predDriftPxByEstimator: Partial<
+    Record<FullscreenEstimatorId, number | null>
+  >;
+  predRmsDegByEstimator: Partial<Record<FullscreenEstimatorId, number | null>>;
 };
 
 export type FixationErrorRow = {
@@ -76,9 +93,23 @@ export type FixationErrorRow = {
   targetId: string;
   blockId: string;
   meanAbsErrorPx: number | null;
+  /** Mean of per-frame ray angles (not atan of mean px). */
   meanAbsErrorDeg: number | null;
   meanAbsErrorKeys: number | null;
   sampleCount: number;
+};
+
+export type SignalGainRow = {
+  axis: "horizontal" | "vertical";
+  /** Known visual angle between paired neutral targets (degrees). */
+  targetAngleDeg: number | null;
+  /** Median |Δu| or |Δv| across matched neutral observations. */
+  medianSignalDelta: number | null;
+  /** signal / angle (UV units per degree); null when angle unavailable. */
+  gainPerDeg: number | null;
+  /** Equivalent angular RMS of jitter using gain (degrees); with uncertainty note. */
+  pairCount: number;
+  note: string;
 };
 
 export type FullScreenFeasibilityBundle = {
@@ -93,15 +124,31 @@ export type FullScreenFeasibilityBundle = {
   visitOrder: Record<string, number>;
   frozenDisplay: FrozenDisplayGeometry;
   physicalDisplay: PhysicalDisplayConfig;
+  angularGeometry: AngularGeometryContext;
   meanKeyWidthPx: number | null;
   settleMs: number;
   protocol: ProtocolAuditSummary;
+  /** Accepted jitter observations reconciled against full protocol. */
+  jitterProtocol: {
+    targetCount: number;
+    acceptedObservationCount: number;
+    rejectCount: number;
+    note: string;
+  };
   rejectionCoverage: RejectionCoverageCompare[];
   trainPoseCoverage: TrainPoseCoverage;
+  fixationPoseAchievements: FixationPoseAchievement[];
   poseVerifyRejectCount: number;
+  poseVerifyAcceptedCount: number;
   estimators: FullscreenEstimatorRow[];
   jitterDrift: JitterDriftRow[];
+  signalGain: SignalGainRow[];
   fixationErrors: FixationErrorRow[];
+  matchedPoseShifts: MatchedPoseShiftRow[];
+  matchedPoseShiftSummaries: MatchedPoseShiftSummary[];
+  repeatability: HeadRepeatabilityRow[];
+  repeatabilitySummaries: HeadRepeatabilitySummary[];
+  /** Convenience UV-only median (also in repeatabilitySummaries). */
   repeatabilityMedianPx: number | null;
   repeatabilityMedianDeg: number | null;
   defectHypothesisNotes: string[];

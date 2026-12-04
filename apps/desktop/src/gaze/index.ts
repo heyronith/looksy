@@ -57,6 +57,7 @@ export * from "./headPoseSession";
 export * from "./headPoseExport";
 export * from "./fullScreenFeasibilityTargets";
 export * from "./fullScreenFeasibilityTypes";
+export * from "./physicalDisplayGeometry";
 export {
   analyzeFullScreenFeasibility,
   pxToVisualDegrees,

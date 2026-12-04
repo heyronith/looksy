@@ -11,11 +11,17 @@ import {
 } from "./fullScreenFeasibilityExport";
 import { FullScreenFeasibilitySession } from "./fullScreenFeasibilitySession";
 import {
+  expectedPoseForBlock,
   fullScreenFeasibilityPlan,
   isJitterBlockId,
   JITTER_FIXATION_MS,
 } from "./fullScreenFeasibilityTargets";
 import type { RawHeadPoseObservation } from "./fullScreenFeasibility";
+import {
+  angularErrorDegrees,
+  buildAngularGeometryContext,
+} from "./physicalDisplayGeometry";
+import { evaluateFullscreenFreezeReady } from "../lib/fullscreenLifecycle";
 import { POSE_CONVENTION_VERSION } from "../tracking/headPoseGeometry";
 import { MESH, type FaceFeaturesV1 } from "./types";
 
@@ -64,10 +70,11 @@ function meshForGaze(
   };
 }
 
+/** Geometry-derived signs: pitch_up → −pitch, pitch_down → +pitch. */
 function poseForBlock(blockId: string | null | undefined) {
   if (!blockId) return { yaw: 0, pitch: 0 };
-  if (blockId.includes("pitch_up")) return { yaw: 0, pitch: 14 };
-  if (blockId.includes("pitch_down")) return { yaw: 0, pitch: -14 };
+  if (blockId.includes("pitch_up")) return { yaw: 0, pitch: -14 };
+  if (blockId.includes("pitch_down")) return { yaw: 0, pitch: 14 };
   if (blockId.includes("yaw_left")) return { yaw: -16, pitch: 0 };
   if (blockId.includes("yaw_right")) return { yaw: 16, pitch: 0 };
   return { yaw: 0, pitch: 0 };
@@ -85,7 +92,7 @@ function makeRaw(seed = 311): {
     const settleEnds = displayed + 600;
     t = settleEnds + 100;
     const pose = poseForBlock(target.blockId);
-    const samples = isJitterBlockId(target.blockId) ? 40 : 3;
+    const samples = isJitterBlockId(target.blockId) ? 45 : 3;
     for (let k = 0; k < samples; k += 1) {
       const uObs = target.x - 0.5 + pose.yaw * 0.018;
       const vObs = target.y - 0.5 + pose.pitch * 0.022;
@@ -113,14 +120,15 @@ const frozenDisplay = {
   window: {
     outerX: 0,
     outerY: 0,
-    outerWidth: 1440,
-    outerHeight: 900,
-    innerWidth: 1440,
-    innerHeight: 900,
+    outerWidth: 2880,
+    outerHeight: 1800,
+    innerWidth: 2880,
+    innerHeight: 1800,
     scaleFactor: 2,
     fullscreen: true,
     decorations: false,
   },
+  // Logical CSS plane matching inner/scale.
   plane: { left: 0, top: 0, width: 1440, height: 900 },
   camera: { widthPx: 1280, heightPx: 720 },
   devicePixelRatio: 2,
@@ -130,13 +138,21 @@ const physical = {
   widthMm: 345,
   heightMm: 215,
   viewingDistanceMm: 550,
+  confirmed: true,
+  keyWidthMm: 18,
 };
 
 describe("Task 03.11 fullscreen gaze feasibility", () => {
-  it("plans jitter then pose-diverse train before independent test", () => {
+  it("plans H/V jitter sites and expanded validation before independent test", () => {
     const plan = fullScreenFeasibilityPlan({ seed: 11 });
-    expect(plan.filter((t) => isJitterBlockId(t.blockId))).toHaveLength(3);
+    const jitter = plan.filter((t) => isJitterBlockId(t.blockId));
+    expect(jitter).toHaveLength(5);
+    expect(jitter.some((t) => t.y < 0.4)).toBe(true);
+    expect(jitter.some((t) => t.y > 0.6)).toBe(true);
     expect(JITTER_FIXATION_MS).toBe(10_000);
+    expect(plan.filter((t) => t.id.startsWith("val-")).length).toBeGreaterThanOrEqual(
+      10,
+    );
     const firstTest = plan.findIndex((t) => t.id.startsWith("test-"));
     const lastTrain = plan.reduce(
       (acc, t, i) => (t.id.startsWith("train-") ? i : acc),
@@ -149,7 +165,49 @@ describe("Task 03.11 fullscreen gaze feasibility", () => {
     }
   });
 
-  it("converts pixel error to visual degrees from physical geometry", () => {
+  it("uses geometry-derived pitch signs (up = negative pitch)", () => {
+    expect(expectedPoseForBlock("train_pitch_up").sign).toBe(-1);
+    expect(expectedPoseForBlock("train_pitch_down").sign).toBe(1);
+  });
+
+  it("ray-based angular error uses both axes and differs off-center", () => {
+    const ctx = buildAngularGeometryContext({
+      physical,
+      frozen: frozenDisplay,
+    });
+    expect(ctx.quality).toBe("ray_based");
+    const center = angularErrorDegrees({
+      targetNorm: { x: 0.5, y: 0.5 },
+      predNorm: { x: 0.55, y: 0.5 },
+      plane: frozenDisplay.plane,
+      ctx,
+    });
+    const corner = angularErrorDegrees({
+      targetNorm: { x: 0.9, y: 0.9 },
+      predNorm: { x: 0.95, y: 0.9 },
+      plane: frozenDisplay.plane,
+      ctx,
+    });
+    expect(center).not.toBeNull();
+    expect(corner).not.toBeNull();
+    // Same CSS Δx at corner is not identical visual angle to center.
+    expect(Math.abs(center! - corner!)).toBeGreaterThan(1e-4);
+    const unconfirmed = buildAngularGeometryContext({
+      physical: { ...physical, confirmed: false },
+      frozen: frozenDisplay,
+    });
+    expect(unconfirmed.quality).toBe("unsupported");
+    const partial = buildAngularGeometryContext({
+      physical,
+      frozen: {
+        ...frozenDisplay,
+        plane: { left: 100, top: 80, width: 800, height: 450 },
+      },
+    });
+    expect(partial.quality).toBe("approximate_partial_plane");
+  });
+
+  it("legacy pxToVisualDegrees remains for scale smoke only", () => {
     const deg = pxToVisualDegrees(100, {
       planeWidthPx: 1440,
       displayWidthMm: 345,
@@ -159,7 +217,25 @@ describe("Task 03.11 fullscreen gaze feasibility", () => {
     expect(deg!).toBeLessThan(5);
   });
 
-  it("compares UV and head affine on identical pose-diverse train", () => {
+  it("refuses freeze until fullscreen plane fills the viewport", () => {
+    const win = frozenDisplay.window;
+    const notReady = evaluateFullscreenFreezeReady({
+      confirmedWindow: win,
+      previousWindow: win,
+      plane: { left: 40, top: 80, width: 800, height: 450 },
+      devicePixelRatio: 2,
+    });
+    expect(notReady.ok).toBe(false);
+    const ready = evaluateFullscreenFreezeReady({
+      confirmedWindow: win,
+      previousWindow: win,
+      plane: frozenDisplay.plane,
+      devicePixelRatio: 2,
+    });
+    expect(ready.ok).toBe(true);
+  });
+
+  it("compares UV and head affine with full protocol + repeatability", () => {
     const { raw, targets } = makeRaw(42);
     const bundle = analyzeFullScreenFeasibility({
       raw,
@@ -167,12 +243,12 @@ describe("Task 03.11 fullscreen gaze feasibility", () => {
       frozenDisplay,
       physicalDisplay: physical,
       experimentSeed: 42,
-      meanKeyWidthPx: 70,
       dataSource: "synthetic_fixture",
       nowMs: 1,
     });
     expect(bundle.kind).toBe("full_screen_gaze_feasibility");
     expect(bundle.poseConventionVersion).toBe(POSE_CONVENTION_VERSION);
+    expect(bundle.angularGeometry.quality).toBe("ray_based");
     expect(bundle.estimators.map((e) => e.id)).toEqual([
       "std_affine_pose_train",
       "head_yaw_pitch_affine",
@@ -180,13 +256,19 @@ describe("Task 03.11 fullscreen gaze feasibility", () => {
     expect(bundle.estimators[0]!.trainSampleCount).toBe(
       bundle.estimators[1]!.trainSampleCount,
     );
-    expect(bundle.jitterDrift).toHaveLength(3);
-    expect(bundle.fixationErrors.length).toBeGreaterThan(0);
-    expect(bundle.estimators[0]!.heldOutUnits.medianDeg).not.toBeNull();
-    expect(bundle.frozenDisplay.devicePixelRatio).toBe(2);
+    expect(bundle.estimators[0]!.baselineCenter).toBeDefined();
+    expect(bundle.jitterDrift).toHaveLength(5);
+    expect(bundle.signalGain).toHaveLength(2);
+    expect(bundle.protocol.points.length).toBe(targets.length);
+    expect(bundle.jitterProtocol.targetCount).toBe(5);
+    expect(bundle.repeatabilitySummaries.length).toBe(2);
+    expect(bundle.matchedPoseShiftSummaries.length).toBe(2);
+    expect(bundle.fixationPoseAchievements.length).toBeGreaterThan(0);
+    expect(bundle.meanKeyWidthPx).not.toBeNull();
+    expect(bundle.estimators[0]!.heldOutUnits.angularQuality).toBe("ray_based");
   });
 
-  it("export includes poseConventionVersion and strips coefficients", () => {
+  it("export includes poseConventionVersion, gain, and strips coefficients", () => {
     const { raw, targets } = makeRaw(3);
     const bundle = analyzeFullScreenFeasibility({
       raw,
@@ -203,13 +285,16 @@ describe("Task 03.11 fullscreen gaze feasibility", () => {
       POSE_CONVENTION_VERSION,
     );
     expect(json).toMatch(/"poseConventionVersion"/);
-    expect(json).toMatch(/"jitterDrift"/);
+    expect(json).toMatch(/"signalGain"/);
+    expect(json).toMatch(/"repeatabilitySummaries"/);
+    expect(json).toMatch(/"matchedPoseShifts"/);
+    expect(json).toMatch(/"jitterProtocol"/);
     expect(json).not.toMatch(/face_landmarks/);
     expect(json).not.toMatch(/betaX/);
     expect(json).not.toMatch(/featNorm/);
   });
 
-  it("session clears raw after complete and records frozen window", () => {
+  it("session clears raw after complete; matched pose gate uses neutral baseline", () => {
     let now = 0;
     const session = new FullScreenFeasibilitySession({
       samplesPerPoint: 1,
@@ -221,10 +306,13 @@ describe("Task 03.11 fullscreen gaze feasibility", () => {
       experimentSeed: 11,
       physicalDisplay: physical,
     });
-    session.setPlane({ left: 0, top: 0, width: 1440, height: 900 });
+    session.setPlane(frozenDisplay.plane);
     session.setCameraFrame({ widthPx: 1280, heightPx: 720 });
-    session.start({
+    const prep = session.beginPreparing();
+    expect(prep.phase).toBe("preparing");
+    session.commitStart({
       frozenWindow: frozenDisplay.window,
+      frozenPlane: frozenDisplay.plane,
       devicePixelRatio: 2,
     });
     const total = session.getSnapshot().targets.length;
@@ -254,14 +342,14 @@ describe("Task 03.11 fullscreen gaze feasibility", () => {
     expect(session.hasRawObservations()).toBe(false);
   });
 
-  it("invalidates when window geometry drifts", () => {
+  it("invalidates when window geometry drifts (incl. inner size)", () => {
     const session = new FullScreenFeasibilitySession({
       samplesPerPoint: 8,
       settleMs: 0,
       experimentSeed: 2,
       physicalDisplay: physical,
     });
-    session.setPlane({ left: 0, top: 0, width: 800, height: 450 });
+    session.setPlane(frozenDisplay.plane);
     session.setCameraFrame({ widthPx: 1280, heightPx: 720 });
     session.start({
       frozenWindow: frozenDisplay.window,
@@ -269,9 +357,24 @@ describe("Task 03.11 fullscreen gaze feasibility", () => {
     });
     expect(session.getSnapshot().phase).toBe("settling");
     const moved = session.notifyWindowGeometry(
-      { ...frozenDisplay.window, outerX: 40 },
+      { ...frozenDisplay.window, innerWidth: frozenDisplay.window.innerWidth + 40 },
       2,
     );
     expect(moved.phase).toBe("invalidated");
+    const failClosed = new FullScreenFeasibilitySession({
+      samplesPerPoint: 8,
+      settleMs: 0,
+      experimentSeed: 3,
+      physicalDisplay: physical,
+    });
+    failClosed.setPlane(frozenDisplay.plane);
+    failClosed.setCameraFrame({ widthPx: 1280, heightPx: 720 });
+    failClosed.start({
+      frozenWindow: frozenDisplay.window,
+      devicePixelRatio: 2,
+    });
+    expect(
+      failClosed.notifyWindowGeometry(null, 2).phase,
+    ).toBe("invalidated");
   });
 });

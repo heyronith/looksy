@@ -32,6 +32,7 @@ import {
   readWindowGeometry,
   restoreWindowGeometry,
 } from "../lib/windowGeometry";
+import { evaluateFullscreenFreezeReady } from "../lib/fullscreenLifecycle";
 import { measureTargetAgainstFrozenPlane } from "../gaze/signalAudit";
 import { estimateGaze } from "../gaze/gazeEstimator";
 import {
@@ -172,6 +173,8 @@ const emptyFullscreen: FullscreenSessionSnapshot = {
   rawObservationCount: 0,
   requiresRestart: false,
   poseVerifyRejectCount: 0,
+  poseVerifyAcceptedCount: 0,
+  poseFeedback: null,
 };
 
 type RunMode =
@@ -189,6 +192,10 @@ function isCollectingPhase(phase: string): boolean {
     phase === "analyzing" ||
     phase === "fitting"
   );
+}
+
+function isFullscreenPresenting(phase: string): boolean {
+  return phase === "preparing" || isCollectingPhase(phase);
 }
 
 function observeBounds(
@@ -255,6 +262,7 @@ export function CalibrationPanel({
     }),
   );
   const priorWindowRef = useRef<WindowGeometrySnapshot | null>(null);
+  const fullscreenStartGenRef = useRef(0);
   const [session, setSession] = useState<SessionSnapshot>(emptySession);
   const [auditSession, setAuditSession] =
     useState<AuditSessionSnapshot>(emptyAudit);
@@ -270,6 +278,8 @@ export function CalibrationPanel({
       widthMm: 345,
       heightMm: 215,
       viewingDistanceMm: 550,
+      confirmed: false,
+      keyWidthMm: null,
     },
   );
   const [model, setModel] = useState<CalibrationModelV1 | null>(
@@ -373,7 +383,8 @@ export function CalibrationPanel({
       }
     } else if (runMode === "fullscreen") {
       const phase = fullscreenRef.current.getSnapshot().phase;
-      if (isCollectingPhase(phase)) {
+      if (isFullscreenPresenting(phase)) {
+        fullscreenStartGenRef.current += 1;
         setFullscreenSession(fullscreenRef.current.dispose());
         void restoreWindowGeometry(priorWindowRef.current);
         priorWindowRef.current = null;
@@ -491,24 +502,30 @@ export function CalibrationPanel({
     return () => window.clearInterval(id);
   }, [activeUi.phase, runMode]);
 
-  // Freeze-guard: poll window geometry / DPR during fullscreen feasibility.
+  // Freeze-guard: poll window geometry / DPR during fullscreen collecting.
   useEffect(() => {
     if (runMode !== "fullscreen") return;
     const phase = fullscreenSession.phase;
     if (!isCollectingPhase(phase)) return;
+    let cancelled = false;
     const id = window.setInterval(() => {
       void (async () => {
         const geo = await readWindowGeometry();
-        if (!geo) return;
-        setFullscreenSession(
-          fullscreenRef.current.notifyWindowGeometry(
-            geo,
-            window.devicePixelRatio || 1,
-          ),
+        if (cancelled) return;
+        const next = fullscreenRef.current.notifyWindowGeometry(
+          geo,
+          window.devicePixelRatio || 1,
         );
+        setFullscreenSession(next);
+        if (next.phase === "invalidated") {
+          await restoreFeasibilityWindow();
+        }
       })();
     }, 500);
-    return () => window.clearInterval(id);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
   }, [runMode, fullscreenSession.phase]);
 
   const ingestFrame = useEffectEvent((frame: FaceFeaturesV1 | null) => {
@@ -693,35 +710,93 @@ export function CalibrationPanel({
       setSaveNote(policy.reason);
       return;
     }
+    if (!physicalDisplay.confirmed) {
+      setSaveNote(
+        "Confirm measured display width/height mm and viewing distance before fullscreen feasibility.",
+      );
+      return;
+    }
+    const startGen = ++fullscreenStartGenRef.current;
     void (async () => {
       sessionRef.current.cancel();
       auditRef.current.cancel();
       stableRef.current.cancel();
       headPoseRef.current.cancel();
+      fullscreenRef.current.cancel();
+      await restoreFeasibilityWindow();
+      if (startGen !== fullscreenStartGenRef.current) return;
+
       fullscreenRef.current.setPhysicalDisplay(physicalDisplay);
+      const prep = fullscreenRef.current.beginPreparing();
+      setFullscreenSession(prep);
+      if (prep.phase !== "preparing") {
+        setSaveNote(prep.message ?? "Could not prepare fullscreen feasibility.");
+        setRunMode("fullscreen");
+        refreshSession();
+        return;
+      }
+      setRunMode("fullscreen");
+      setSaveNote(null);
+      refreshSession();
+
       const entered = await enterFeasibilityFullscreen();
-      if (!entered.ok) {
+      if (startGen !== fullscreenStartGenRef.current) return;
+      if (!entered.ok || !entered.confirmed) {
+        setFullscreenSession(fullscreenRef.current.cancel());
         setSaveNote(
           entered.error ??
             "Could not enter borderless fullscreen for feasibility.",
         );
+        await restoreFeasibilityWindow();
+        refreshSession();
         return;
       }
       priorWindowRef.current = entered.prior;
-      // Re-read geometry after fullscreen transition.
-      const frozen = (await readWindowGeometry()) ?? entered.prior;
-      if (!frozen) {
-        setSaveNote("Could not read window geometry after fullscreen.");
-        await restoreFeasibilityWindow();
-        return;
+
+      // Await stable fullscreen DOM plane + confirmed native geometry before freeze.
+      let lastGeo = entered.confirmed;
+      let committed = false;
+      for (let attempt = 0; attempt < 40; attempt += 1) {
+        if (startGen !== fullscreenStartGenRef.current) return;
+        await new Promise((r) => window.setTimeout(r, 50));
+        const geo = await readWindowGeometry();
+        const plane = planeRef.current
+          ? boundsFromDomRect(planeRef.current.getBoundingClientRect())
+          : null;
+        if (plane) {
+          setFullscreenSession(fullscreenRef.current.setPlane(plane));
+        }
+        const ready = evaluateFullscreenFreezeReady({
+          confirmedWindow: geo,
+          previousWindow: lastGeo,
+          plane,
+          devicePixelRatio: window.devicePixelRatio || 1,
+        });
+        if (geo) lastGeo = geo;
+        if (ready.ok) {
+          const started = fullscreenRef.current.commitStart({
+            frozenWindow: ready.frozenWindow,
+            frozenPlane: ready.frozenPlane,
+            devicePixelRatio: ready.devicePixelRatio,
+          });
+          setFullscreenSession(started);
+          if (started.phase === "invalidated") {
+            await restoreFeasibilityWindow();
+            setSaveNote(started.message);
+          }
+          committed = true;
+          refreshSession();
+          break;
+        }
       }
-      setRunMode("fullscreen");
-      fullscreenRef.current.start({
-        frozenWindow: frozen,
-        devicePixelRatio: window.devicePixelRatio || 1,
-      });
-      setSaveNote(null);
-      refreshSession();
+      if (!committed && startGen === fullscreenStartGenRef.current) {
+        setFullscreenSession(fullscreenRef.current.cancel());
+        setSaveNote(
+          "Fullscreen geometry did not stabilize — not freezing a prior/partial plane. Retry.",
+        );
+        await restoreFeasibilityWindow();
+        refreshSession();
+      }
     })();
   }
 
@@ -733,6 +808,7 @@ export function CalibrationPanel({
     } else if (runMode === "headpose") {
       headPoseRef.current.cancel();
     } else if (runMode === "fullscreen") {
+      fullscreenStartGenRef.current += 1;
       fullscreenRef.current.cancel();
       void restoreFeasibilityWindow();
     } else {
@@ -776,7 +852,7 @@ export function CalibrationPanel({
         : runMode === "headpose"
           ? isCollectingPhase(headPoseSession.phase)
           : runMode === "fullscreen"
-            ? isCollectingPhase(fullscreenSession.phase)
+            ? isFullscreenPresenting(fullscreenSession.phase)
             : isCollectingPhase(session.phase);
 
   const experimentNeedsRestart =
@@ -852,6 +928,7 @@ export function CalibrationPanel({
                 setPhysicalDisplay((p) => ({
                   ...p,
                   widthMm: Number(e.target.value),
+                  confirmed: false,
                 }))
               }
             />
@@ -868,6 +945,7 @@ export function CalibrationPanel({
                 setPhysicalDisplay((p) => ({
                   ...p,
                   heightMm: Number(e.target.value),
+                  confirmed: false,
                 }))
               }
             />
@@ -884,9 +962,41 @@ export function CalibrationPanel({
                 setPhysicalDisplay((p) => ({
                   ...p,
                   viewingDistanceMm: Number(e.target.value),
+                  confirmed: false,
                 }))
               }
             />
+          </label>
+          <label className="fit-config-field">
+            <span className="fine-print">Key width (mm, optional)</span>
+            <input
+              type="number"
+              min={0}
+              step={0.5}
+              value={physicalDisplay.keyWidthMm ?? ""}
+              disabled={active}
+              onChange={(e) =>
+                setPhysicalDisplay((p) => ({
+                  ...p,
+                  keyWidthMm: e.target.value === "" ? null : Number(e.target.value),
+                  confirmed: false,
+                }))
+              }
+            />
+          </label>
+          <label className="inline-check">
+            <input
+              type="checkbox"
+              checked={physicalDisplay.confirmed}
+              disabled={active}
+              onChange={(e) =>
+                setPhysicalDisplay((p) => ({
+                  ...p,
+                  confirmed: e.target.checked,
+                }))
+              }
+            />
+            Confirm measured physical geometry
           </label>
         </div>
       ) : null}
@@ -900,39 +1010,99 @@ export function CalibrationPanel({
         }`}
         aria-label="Calibration fixation plane"
       >
-        {planeTargets.map((t) => {
-          const isCurrent = planeCurrent?.id === t.id && active;
-          const done =
-            planeTargets.findIndex((x) => x.id === t.id) < planeIndex;
-          return (
-            <span
-              key={t.id}
-              className={`calibration-target${isCurrent ? " is-current" : ""}${done ? " is-done" : ""}${t.validationOnly ? " is-validation" : ""}${t.revisitOf ? " is-revisit" : ""}`}
-              style={{ left: `${t.x * 100}%`, top: `${t.y * 100}%` }}
-              aria-hidden={!isCurrent}
-            >
-              <span className="calibration-target-dot" />
-              {isCurrent ? (
-                <span className="calibration-target-label">
-                  {planePhase === "settling"
-                    ? `Settle ${(planeSettle / 1000).toFixed(1)}s`
-                    : `Fixate · ${planeCollected}/${planeNeeded}`}
-                  {t.revisitOf ? " · revisit" : ""}
-                  {t.headCue ? ` · ${t.headCue}` : ""}
+        {runMode === "fullscreen" && active ? (
+          <>
+            {planeCurrent ? (
+              <>
+                <span
+                  className="calibration-target is-current calibration-target--dot-only"
+                  style={{
+                    left: `${planeCurrent.x * 100}%`,
+                    top: `${planeCurrent.y * 100}%`,
+                  }}
+                  aria-hidden
+                >
+                  <span className="calibration-target-dot" />
                 </span>
-              ) : null}
-            </span>
-          );
-        })}
-        {!active && estimate.valid ? (
-          <span
-            className="gaze-marker gaze-marker--estimate"
-            style={{
-              left: `${estimate.calibration.x * 100}%`,
-              top: `${estimate.calibration.y * 100}%`,
-            }}
-          />
-        ) : null}
+                <div className="fullscreen-cue" role="status">
+                  <p className="fullscreen-cue-title">
+                    {planePhase === "preparing"
+                      ? "Preparing fullscreen…"
+                      : planePhase === "settling"
+                        ? `Settle ${(planeSettle / 1000).toFixed(1)}s`
+                        : planePhase === "point_failed"
+                          ? "Point failed — retry"
+                          : `Fixate · ${planeCollected}/${planeNeeded}`}
+                  </p>
+                  {planeCurrent.headCue ? (
+                    <p className="fullscreen-cue-pose">{planeCurrent.headCue}</p>
+                  ) : null}
+                  {fullscreenSession.poseFeedback ? (
+                    <p className="fullscreen-cue-feedback">
+                      {fullscreenSession.poseFeedback.message}
+                    </p>
+                  ) : null}
+                </div>
+              </>
+            ) : planePhase === "preparing" ? (
+              <div className="fullscreen-cue" role="status">
+                <p className="fullscreen-cue-title">Preparing fullscreen…</p>
+              </div>
+            ) : null}
+            <div className="fullscreen-overlay-controls">
+              <button type="button" className="ghost-btn" onClick={onCancel}>
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="ghost-btn"
+                onClick={onRetry}
+                disabled={fullscreenSession.phase !== "point_failed"}
+              >
+                Retry point
+              </button>
+              <span className="fullscreen-overlay-progress">
+                {Math.round(planeProgress * 100)}%
+              </span>
+            </div>
+          </>
+        ) : (
+          <>
+            {planeTargets.map((t) => {
+              const isCurrent = planeCurrent?.id === t.id && active;
+              const done =
+                planeTargets.findIndex((x) => x.id === t.id) < planeIndex;
+              return (
+                <span
+                  key={t.id}
+                  className={`calibration-target${isCurrent ? " is-current" : ""}${done ? " is-done" : ""}${t.validationOnly ? " is-validation" : ""}${t.revisitOf ? " is-revisit" : ""}`}
+                  style={{ left: `${t.x * 100}%`, top: `${t.y * 100}%` }}
+                  aria-hidden={!isCurrent}
+                >
+                  <span className="calibration-target-dot" />
+                  {isCurrent ? (
+                    <span className="calibration-target-label">
+                      {planePhase === "settling"
+                        ? `Settle ${(planeSettle / 1000).toFixed(1)}s`
+                        : `Fixate · ${planeCollected}/${planeNeeded}`}
+                      {t.revisitOf ? " · revisit" : ""}
+                      {t.headCue ? ` · ${t.headCue}` : ""}
+                    </span>
+                  ) : null}
+                </span>
+              );
+            })}
+            {!active && estimate.valid ? (
+              <span
+                className="gaze-marker gaze-marker--estimate"
+                style={{
+                  left: `${estimate.calibration.x * 100}%`,
+                  top: `${estimate.calibration.y * 100}%`,
+                }}
+              />
+            ) : null}
+          </>
+        )}
       </div>
 
       <div

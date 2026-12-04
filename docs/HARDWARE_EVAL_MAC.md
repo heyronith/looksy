@@ -91,11 +91,11 @@ Do **not** pick a new λ from model-compare. Instead:
 
 ## Task 03.11 — Fullscreen gaze feasibility
 
-1. Measure display width/height (mm) and viewing distance; enter in Settings.
-2. Start tracking; click **Start fullscreen feasibility**.
-3. Hold 10s fixations for jitter/drift; follow pose cues (verify Orientation check).
-4. Export aggregate JSON. Confirm geometry invalidates if window/DPR/camera changes.
-5. No Task 04 / NN / cloud.
+1. Measure display W/H (mm), viewing distance, optional key width; check **Confirm**.
+2. Start tracking; **Start fullscreen feasibility** (native fullscreen only).
+3. Wait for prepare→freeze; use in-overlay Cancel/Retry; hold ≥10s jitter (5 sites).
+4. Follow pose cues vs Orientation check (chin up → negative pitch under YXZ).
+5. Export aggregate JSON. Confirm restore after invalidate/cancel. No Task 04 / NN.
 
 ## Run B — second Mac evaluation (same conditions)
 

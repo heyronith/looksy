@@ -24,15 +24,24 @@ export type FullScreenFeasibilityExportV1 = {
     visitOrder: Record<string, number>;
     frozenDisplay: FullScreenFeasibilityBundle["frozenDisplay"];
     physicalDisplay: FullScreenFeasibilityBundle["physicalDisplay"];
+    angularGeometry: FullScreenFeasibilityBundle["angularGeometry"];
     meanKeyWidthPx: number | null;
     settleMs: number;
     protocol: FullScreenFeasibilityBundle["protocol"];
+    jitterProtocol: FullScreenFeasibilityBundle["jitterProtocol"];
     rejectionCoverage: FullScreenFeasibilityBundle["rejectionCoverage"];
     trainPoseCoverage: FullScreenFeasibilityBundle["trainPoseCoverage"];
+    fixationPoseAchievements: FullScreenFeasibilityBundle["fixationPoseAchievements"];
     poseVerifyRejectCount: number;
+    poseVerifyAcceptedCount: number;
     estimators: FullScreenFeasibilityBundle["estimators"];
     jitterDrift: FullScreenFeasibilityBundle["jitterDrift"];
+    signalGain: FullScreenFeasibilityBundle["signalGain"];
     fixationErrors: FullScreenFeasibilityBundle["fixationErrors"];
+    matchedPoseShifts: FullScreenFeasibilityBundle["matchedPoseShifts"];
+    matchedPoseShiftSummaries: FullScreenFeasibilityBundle["matchedPoseShiftSummaries"];
+    repeatability: FullScreenFeasibilityBundle["repeatability"];
+    repeatabilitySummaries: FullScreenFeasibilityBundle["repeatabilitySummaries"];
     repeatabilityMedianPx: number | null;
     repeatabilityMedianDeg: number | null;
     defectHypothesisNotes: string[];
@@ -58,15 +67,24 @@ export function allowlistFullScreenFeasibility(
     visitOrder: { ...bundle.visitOrder },
     frozenDisplay: cloneAggregate(bundle.frozenDisplay),
     physicalDisplay: { ...bundle.physicalDisplay },
+    angularGeometry: cloneAggregate(bundle.angularGeometry),
     meanKeyWidthPx: bundle.meanKeyWidthPx,
     settleMs: bundle.settleMs,
     protocol: cloneAggregate(bundle.protocol),
+    jitterProtocol: { ...bundle.jitterProtocol },
     rejectionCoverage: cloneAggregate(bundle.rejectionCoverage),
     trainPoseCoverage: cloneAggregate(bundle.trainPoseCoverage),
+    fixationPoseAchievements: cloneAggregate(bundle.fixationPoseAchievements),
     poseVerifyRejectCount: bundle.poseVerifyRejectCount,
+    poseVerifyAcceptedCount: bundle.poseVerifyAcceptedCount,
     estimators: cloneAggregate(bundle.estimators),
     jitterDrift: cloneAggregate(bundle.jitterDrift),
+    signalGain: cloneAggregate(bundle.signalGain),
     fixationErrors: cloneAggregate(bundle.fixationErrors),
+    matchedPoseShifts: cloneAggregate(bundle.matchedPoseShifts),
+    matchedPoseShiftSummaries: cloneAggregate(bundle.matchedPoseShiftSummaries),
+    repeatability: cloneAggregate(bundle.repeatability),
+    repeatabilitySummaries: cloneAggregate(bundle.repeatabilitySummaries),
     repeatabilityMedianPx: bundle.repeatabilityMedianPx,
     repeatabilityMedianDeg: bundle.repeatabilityMedianDeg,
     defectHypothesisNotes: [...bundle.defectHypothesisNotes],
@@ -89,7 +107,7 @@ export function buildFullScreenFeasibilityExport(options: {
       includes_sample_predictions: false,
       includes_face_features: false,
       note:
-        "Aggregate protocol, frozen geometry, pose-convention version, estimator, jitter/drift, and fixation summaries only. Raw FaceFeatures, landmarks, norms, and coefficients are never exported.",
+        "Aggregate protocol, frozen geometry, angular-geometry quality, pose-convention version, estimator, jitter/drift, gain, matched-shift, and repeatability summaries only. Raw FaceFeatures, landmarks, norms, and coefficients are never exported.",
     },
     experiment: allowlistFullScreenFeasibility(options.bundle),
   };

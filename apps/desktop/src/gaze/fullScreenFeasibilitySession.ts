@@ -15,6 +15,7 @@ import {
   fullScreenFeasibilityPlan,
   isJitterBlockId,
   JITTER_FIXATION_MS,
+  locationKeyForTarget,
 } from "./fullScreenFeasibilityTargets";
 import type {
   FrozenDisplayGeometry,
@@ -28,10 +29,14 @@ import type {
   FaceFeaturesV1,
   PlaneBounds,
 } from "./types";
-import type { WindowGeometrySnapshot } from "../lib/windowGeometry";
+import {
+  geometrySnapshotsDiffer,
+  type WindowGeometrySnapshot,
+} from "../lib/windowGeometry";
 
 export type FullscreenSessionPhase =
   | "idle"
+  | "preparing"
   | "settling"
   | "point_collecting"
   | "point_failed"
@@ -39,6 +44,17 @@ export type FullscreenSessionPhase =
   | "complete"
   | "cancelled"
   | "invalidated";
+
+export type PoseLiveFeedback = {
+  expectedKind: string;
+  hasBaseline: boolean;
+  deltaYaw: number | null;
+  deltaPitch: number | null;
+  deltaRoll: number | null;
+  primaryOk: boolean | null;
+  secondaryOk: boolean | null;
+  message: string;
+};
 
 export type FullscreenSessionSnapshot = {
   phase: FullscreenSessionPhase;
@@ -61,6 +77,8 @@ export type FullscreenSessionSnapshot = {
   rawObservationCount: number;
   requiresRestart: boolean;
   poseVerifyRejectCount: number;
+  poseVerifyAcceptedCount: number;
+  poseFeedback: PoseLiveFeedback | null;
 };
 
 export type FullscreenSessionOptions = {
@@ -74,8 +92,17 @@ export type FullscreenSessionOptions = {
   experimentSeed?: number;
   meanKeyWidthPx?: number | null;
   physicalDisplay?: PhysicalDisplayConfig;
-  /** Min |Δ| vs neutral for controlled-pose acceptance (degrees). */
+  /** Min |Δ| vs matched neutral for controlled-pose acceptance (degrees). */
   poseVerifyMinAbsDeltaDeg?: number;
+};
+
+type NeutralBaseline = {
+  yaw: number;
+  pitch: number;
+  roll: number;
+  n: number;
+  locationKey: string;
+  targetId: string;
 };
 
 function planesDiffer(a: PlaneBounds, b: PlaneBounds, tol: number): boolean {
@@ -111,7 +138,7 @@ function mergeTally(
 
 /**
  * Task 03.11 fullscreen gaze feasibility collector.
- * Freezes window + plane + camera + DPR; verifies controlled poses; clears raw after analyze.
+ * Preparing → freeze after stable fullscreen DOM → verify matched-neutral poses.
  */
 export class FullScreenFeasibilitySession {
   private readonly samplesPerPoint: number;
@@ -141,19 +168,21 @@ export class FullScreenFeasibilitySession {
   private frozenCameraFrame: FrameSize | null = null;
   private frozenWindow: WindowGeometrySnapshot | null = null;
   private frozenDpr = 1;
-  private meanKeyWidthPx: number | null = null;
   private physicalDisplay: PhysicalDisplayConfig = {
     widthMm: 300,
     heightMm: 200,
     viewingDistanceMm: 550,
+    confirmed: false,
   };
   private pointShownAtMs: number | null = null;
   private pointRender: TargetRenderMeasurement | null = null;
   private lastAcceptedFeatureTs: number | null = null;
   private lastAcceptedFace: FaceFeaturesV1 | null = null;
   private poseVerifyRejectCount = 0;
-  private neutralYawBaseline: number | null = null;
-  private neutralPitchBaseline: number | null = null;
+  private poseVerifyAcceptedCount = 0;
+  private poseFeedback: PoseLiveFeedback | null = null;
+  /** Matched-location baselines from completed valid neutral_train visits only. */
+  private neutralBaselines = new Map<string, NeutralBaseline>();
 
   constructor(options: FullscreenSessionOptions = {}) {
     this.samplesPerPoint = options.samplesPerPoint ?? 8;
@@ -165,7 +194,7 @@ export class FullScreenFeasibilitySession {
     this.nowMs = options.nowMs ?? monotonicNow;
     this.seedOverride =
       options.experimentSeed != null ? options.experimentSeed >>> 0 : null;
-    this.meanKeyWidthPx = options.meanKeyWidthPx ?? null;
+    void options.meanKeyWidthPx;
     this.poseVerifyMinAbsDeltaDeg = options.poseVerifyMinAbsDeltaDeg ?? 6;
     if (options.physicalDisplay) {
       this.physicalDisplay = { ...options.physicalDisplay };
@@ -215,32 +244,30 @@ export class FullScreenFeasibilitySession {
   }
 
   setMeanKeyWidthPx(px: number | null): void {
-    this.meanKeyWidthPx = px;
+    // Fullscreen keys come from confirmed physical keyWidthMm in analysis —
+    // ignore Settings-keyboard px to avoid a hidden coordinate mismatch.
+    void px;
   }
 
   /** Call when window geometry or DPR changes during an active run. */
   notifyWindowGeometry(
-    live: WindowGeometrySnapshot,
+    live: WindowGeometrySnapshot | null,
     devicePixelRatio: number,
   ): FullscreenSessionSnapshot {
     if (!this.geometryGuardActive() || !this.frozenWindow) {
       return this.getSnapshot();
     }
-    const posTol = 2;
-    const sizeTol = 2;
-    const scaleTol = 0.01;
-    const w = this.frozenWindow;
+    if (!live) {
+      return this.invalidate(
+        "Window geometry read failed — fail-closed invalidate. Restart required.",
+      );
+    }
     if (
-      Math.abs(live.outerX - w.outerX) > posTol ||
-      Math.abs(live.outerY - w.outerY) > posTol ||
-      Math.abs(live.outerWidth - w.outerWidth) > sizeTol ||
-      Math.abs(live.outerHeight - w.outerHeight) > sizeTol ||
-      Math.abs(live.scaleFactor - w.scaleFactor) > scaleTol ||
-      live.fullscreen !== w.fullscreen ||
-      Math.abs(devicePixelRatio - this.frozenDpr) > scaleTol
+      geometrySnapshotsDiffer(this.frozenWindow, live) ||
+      Math.abs(devicePixelRatio - this.frozenDpr) > 0.01
     ) {
       return this.invalidate(
-        "Window position/size/DPR/fullscreen changed — geometry freeze violated. Restart required.",
+        "Window position/size/inner/DPR/fullscreen/decorations changed — geometry freeze violated. Restart required.",
       );
     }
     return this.getSnapshot();
@@ -249,6 +276,7 @@ export class FullScreenFeasibilitySession {
   dispose(): FullscreenSessionSnapshot {
     this.clearRaw();
     if (
+      this.phase === "preparing" ||
       this.phase === "settling" ||
       this.phase === "point_collecting" ||
       this.phase === "point_failed" ||
@@ -265,6 +293,7 @@ export class FullScreenFeasibilitySession {
     this.frozenPlane = null;
     this.frozenCameraFrame = null;
     this.frozenWindow = null;
+    this.poseFeedback = null;
     return this.getSnapshot();
   }
 
@@ -290,12 +319,13 @@ export class FullScreenFeasibilitySession {
     ) {
       phase = "settling";
     }
-    const needed = current && isJitterBlockId(current.blockId)
-      ? Math.max(
-          this.samplesPerPoint,
-          Math.ceil(JITTER_FIXATION_MS / Math.max(16, this.minSampleSpacingMs)),
-        )
-      : this.samplesPerPoint;
+    const needed =
+      current && isJitterBlockId(current.blockId)
+        ? Math.max(
+            this.samplesPerPoint,
+            Math.ceil(JITTER_FIXATION_MS / Math.max(16, this.minSampleSpacingMs)),
+          )
+        : this.samplesPerPoint;
     return {
       phase,
       mode: "fullscreen_feasibility",
@@ -321,13 +351,16 @@ export class FullScreenFeasibilitySession {
       rawObservationCount: this.allRaw.length,
       requiresRestart: this.phase === "invalidated",
       poseVerifyRejectCount: this.poseVerifyRejectCount,
+      poseVerifyAcceptedCount: this.poseVerifyAcceptedCount,
+      poseFeedback: this.poseFeedback ? { ...this.poseFeedback } : null,
     };
   }
 
-  start(options: {
-    frozenWindow: WindowGeometrySnapshot;
-    devicePixelRatio: number;
-  }): FullscreenSessionSnapshot {
+  /**
+   * Enter preparing: plan targets, but do not freeze geometry yet.
+   * Caller must await native fullscreen + stable plane, then commitStart.
+   */
+  beginPreparing(): FullscreenSessionSnapshot {
     this.clearRaw();
     this.clearFrozenGeometry();
     this.experimentSeed =
@@ -339,13 +372,14 @@ export class FullScreenFeasibilitySession {
     this.rejectByTarget = new Map();
     this.rejectedForPoint = 0;
     this.pointRejectReasons = {};
-    this.message = null;
+    this.message = "Preparing fullscreen — waiting for stable geometry…";
     this.bundle = null;
     this.pointRender = null;
     this.pointShownAtMs = null;
     this.poseVerifyRejectCount = 0;
-    this.neutralYawBaseline = null;
-    this.neutralPitchBaseline = null;
+    this.poseVerifyAcceptedCount = 0;
+    this.poseFeedback = null;
+    this.neutralBaselines = new Map();
     if (!isUsableFrameSize(this.liveCameraFrame)) {
       this.phase = "idle";
       this.message =
@@ -353,21 +387,74 @@ export class FullScreenFeasibilitySession {
       return this.getSnapshot();
     }
     if (
+      !this.physicalDisplay.confirmed ||
       !(this.physicalDisplay.widthMm > 0) ||
       !(this.physicalDisplay.heightMm > 0) ||
       !(this.physicalDisplay.viewingDistanceMm > 0)
     ) {
       this.phase = "idle";
       this.message =
-        "Enter positive display width/height mm and viewing distance before starting.";
+        "Confirm positive display width/height mm and viewing distance before starting.";
       return this.getSnapshot();
     }
-    this.frozenPlane = { ...this.plane };
+    this.phase = "preparing";
+    return this.getSnapshot();
+  }
+
+  /**
+   * Freeze confirmed fullscreen window + committed plane and begin collecting.
+   * Must not be called with a pre-fullscreen plane.
+   */
+  commitStart(options: {
+    frozenWindow: WindowGeometrySnapshot;
+    frozenPlane: PlaneBounds;
+    devicePixelRatio: number;
+  }): FullscreenSessionSnapshot {
+    if (this.phase !== "preparing") {
+      this.phase = "idle";
+      this.message = "commitStart requires preparing phase.";
+      return this.getSnapshot();
+    }
+    if (!options.frozenWindow.fullscreen || options.frozenWindow.decorations) {
+      return this.invalidate(
+        "commitStart rejected — window is not confirmed borderless fullscreen.",
+      );
+    }
+    if (!isUsableFrameSize(this.liveCameraFrame)) {
+      return this.invalidate(
+        "Camera frame lost before freeze — restart required.",
+      );
+    }
+    if (
+      !(options.frozenPlane.width > 100) ||
+      !(options.frozenPlane.height > 100)
+    ) {
+      return this.invalidate(
+        "Fullscreen plane rect too small / unstable — restart required.",
+      );
+    }
+    this.frozenPlane = { ...options.frozenPlane };
+    this.plane = { ...options.frozenPlane };
     this.frozenCameraFrame = { ...this.liveCameraFrame! };
     this.frozenWindow = { ...options.frozenWindow };
     this.frozenDpr = options.devicePixelRatio;
+    this.message = null;
     this.beginPoint();
     return this.getSnapshot();
+  }
+
+  /** @deprecated Prefer beginPreparing + commitStart. Kept for unit tests. */
+  start(options: {
+    frozenWindow: WindowGeometrySnapshot;
+    devicePixelRatio: number;
+  }): FullscreenSessionSnapshot {
+    const prep = this.beginPreparing();
+    if (prep.phase !== "preparing") return prep;
+    return this.commitStart({
+      frozenWindow: options.frozenWindow,
+      frozenPlane: { ...this.plane },
+      devicePixelRatio: options.devicePixelRatio,
+    });
   }
 
   cancel(): FullscreenSessionSnapshot {
@@ -383,6 +470,7 @@ export class FullScreenFeasibilitySession {
     this.frozenCameraFrame = null;
     this.frozenWindow = null;
     this.bundle = null;
+    this.poseFeedback = null;
     return this.getSnapshot();
   }
 
@@ -413,6 +501,7 @@ export class FullScreenFeasibilitySession {
     this.message = null;
     this.pointShownAtMs = null;
     this.pointRender = null;
+    this.poseFeedback = null;
     this.phase = "settling";
     return this.getSnapshot();
   }
@@ -436,7 +525,9 @@ export class FullScreenFeasibilitySession {
     features: FaceFeaturesV1 | null,
     wallNowMs?: number,
   ): FullscreenSessionSnapshot {
-    if (this.phase === "invalidated") return this.getSnapshot();
+    if (this.phase === "invalidated" || this.phase === "preparing") {
+      return this.getSnapshot();
+    }
     if (this.phase !== "point_collecting" && this.phase !== "settling") {
       return this.getSnapshot();
     }
@@ -500,7 +591,6 @@ export class FullScreenFeasibilitySession {
     if (this.lastAcceptedFace) {
       const motion = irisCentersMotion(this.lastAcceptedFace, features);
       if (motion != null && motion > this.maxIrisMotion) {
-        // Jitter blocks intentionally measure motion — skip unstable gate there.
         if (!isJitterBlockId(target.blockId)) {
           this.recordReject("unstable_fixation");
           if (this.rejectedForPoint >= this.maxRejects) {
@@ -519,6 +609,7 @@ export class FullScreenFeasibilitySession {
       }
       return this.getSnapshot();
     }
+    this.poseVerifyAcceptedCount += 1;
 
     const faceCopy: FaceFeaturesV1 = {
       ...features,
@@ -546,27 +637,25 @@ export class FullScreenFeasibilitySession {
     this.lastAcceptedFeatureTs = featureTs;
     this.lastAcceptedFace = faceCopy;
 
-    if (target.blockId === "neutral_train" && faceCopy.head_pose) {
-      // Running mean baseline for later pose verification.
-      const y = faceCopy.head_pose.yaw;
-      const p = faceCopy.head_pose.pitch;
-      this.neutralYawBaseline =
-        this.neutralYawBaseline == null
-          ? y
-          : 0.9 * this.neutralYawBaseline + 0.1 * y;
-      this.neutralPitchBaseline =
-        this.neutralPitchBaseline == null
-          ? p
-          : 0.9 * this.neutralPitchBaseline + 0.1 * p;
-    }
-
     const done = isJitterBlockId(target.blockId)
-      ? now - settleEndsAt >= JITTER_FIXATION_MS &&
-        this.pointSamples.length >= this.samplesPerPoint
+      ? (() => {
+          const times = this.pointSamples.map((s) => s.featureTimestampMs);
+          const span =
+            times.length >= 2
+              ? Math.max(...times) - Math.min(...times)
+              : 0;
+          return (
+            span >= JITTER_FIXATION_MS &&
+            this.pointSamples.length >= this.samplesPerPoint
+          );
+        })()
       : this.pointSamples.length >= this.samplesPerPoint;
 
     if (done) {
       this.flushPointRejects(target.id);
+      if (target.blockId === "neutral_train") {
+        this.recordNeutralBaseline(target, this.pointSamples);
+      }
       this.allRaw.push(...this.pointSamples);
       this.index += 1;
       if (this.index >= this.targets.length) {
@@ -586,25 +675,143 @@ export class FullScreenFeasibilitySession {
     );
   }
 
+  private recordNeutralBaseline(
+    target: CalibrationTarget,
+    samples: RawHeadPoseObservation[],
+  ): void {
+    const poses = samples
+      .map((s) => s.face.head_pose)
+      .filter(
+        (p): p is NonNullable<typeof p> =>
+          !!p &&
+          Number.isFinite(p.yaw) &&
+          Number.isFinite(p.pitch) &&
+          Number.isFinite(p.roll),
+      );
+    if (!poses.length) return;
+    const key = locationKeyForTarget(target);
+    this.neutralBaselines.set(key, {
+      yaw: poses.reduce((s, p) => s + p.yaw, 0) / poses.length,
+      pitch: poses.reduce((s, p) => s + p.pitch, 0) / poses.length,
+      roll: poses.reduce((s, p) => s + p.roll, 0) / poses.length,
+      n: poses.length,
+      locationKey: key,
+      targetId: target.id,
+    });
+  }
+
+  private matchedBaseline(target: CalibrationTarget): NeutralBaseline | null {
+    if (target.revisitOf) {
+      const src = this.targets.find((t) => t.id === target.revisitOf);
+      if (src) {
+        const byId = [...this.neutralBaselines.values()].find(
+          (b) => b.targetId === src.id,
+        );
+        if (byId) return byId;
+        return this.neutralBaselines.get(locationKeyForTarget(src)) ?? null;
+      }
+    }
+    return this.neutralBaselines.get(locationKeyForTarget(target)) ?? null;
+  }
+
   private acceptPose(
     target: CalibrationTarget,
     features: FaceFeaturesV1,
   ): boolean {
     const expected = expectedPoseForBlock(target.blockId);
-    if (expected.primaryAxis === "none") return true;
-    if (!features.head_pose) return false;
-    const nYaw = this.neutralYawBaseline ?? 0;
-    const nPitch = this.neutralPitchBaseline ?? 0;
-    const dYaw = features.head_pose.yaw - nYaw;
-    const dPitch = features.head_pose.pitch - nPitch;
+    if (expected.primaryAxis === "none") {
+      // Neutral / jitter: require finite pose when present; allow missing only
+      // if extractor omitted pose (gate still records).
+      if (features.head_pose) {
+        const ok =
+          Number.isFinite(features.head_pose.yaw) &&
+          Number.isFinite(features.head_pose.pitch) &&
+          Number.isFinite(features.head_pose.roll);
+        this.poseFeedback = {
+          expectedKind: expected.kind,
+          hasBaseline: true,
+          deltaYaw: 0,
+          deltaPitch: 0,
+          deltaRoll: 0,
+          primaryOk: ok,
+          secondaryOk: ok,
+          message: ok ? "Neutral / no pose cue" : "Non-finite head pose",
+        };
+        return ok;
+      }
+      this.poseFeedback = {
+        expectedKind: expected.kind,
+        hasBaseline: true,
+        deltaYaw: null,
+        deltaPitch: null,
+        deltaRoll: null,
+        primaryOk: null,
+        secondaryOk: null,
+        message: "Neutral — head pose absent on frame",
+      };
+      return true;
+    }
+    if (
+      !features.head_pose ||
+      !Number.isFinite(features.head_pose.yaw) ||
+      !Number.isFinite(features.head_pose.pitch) ||
+      !Number.isFinite(features.head_pose.roll)
+    ) {
+      this.poseFeedback = {
+        expectedKind: expected.kind,
+        hasBaseline: false,
+        deltaYaw: null,
+        deltaPitch: null,
+        deltaRoll: null,
+        primaryOk: false,
+        secondaryOk: false,
+        message: "Missing/non-finite head pose",
+      };
+      return false;
+    }
+    const baseline = this.matchedBaseline(target);
+    if (!baseline) {
+      this.poseFeedback = {
+        expectedKind: expected.kind,
+        hasBaseline: false,
+        deltaYaw: null,
+        deltaPitch: null,
+        deltaRoll: null,
+        primaryOk: false,
+        secondaryOk: false,
+        message: "No matched-location neutral baseline yet",
+      };
+      return false;
+    }
+    const dYaw = features.head_pose.yaw - baseline.yaw;
+    const dPitch = features.head_pose.pitch - baseline.pitch;
+    const dRoll = features.head_pose.roll - baseline.roll;
     const min = Math.max(
       this.poseVerifyMinAbsDeltaDeg,
       expected.minAbsDeltaDeg,
     );
-    if (expected.primaryAxis === "pitch") {
-      return Math.abs(dPitch) >= min && Math.sign(dPitch) === expected.sign;
-    }
-    return Math.abs(dYaw) >= min && Math.sign(dYaw) === expected.sign;
+    const primary =
+      expected.primaryAxis === "pitch" ? dPitch : dYaw;
+    const secondary =
+      expected.primaryAxis === "pitch" ? dYaw : dPitch;
+    const primaryOk =
+      Math.abs(primary) >= min && Math.sign(primary) === expected.sign;
+    const secondaryOk =
+      Math.abs(secondary) <= expected.maxSecondaryAbsDeg &&
+      Math.abs(dRoll) <= expected.maxRollAbsDeg;
+    this.poseFeedback = {
+      expectedKind: expected.kind,
+      hasBaseline: true,
+      deltaYaw: dYaw,
+      deltaPitch: dPitch,
+      deltaRoll: dRoll,
+      primaryOk,
+      secondaryOk,
+      message: primaryOk && secondaryOk
+        ? `Pose ok Δyaw ${dYaw.toFixed(1)} Δpitch ${dPitch.toFixed(1)}`
+        : `Need ${expected.kind}: |Δ${expected.primaryAxis}|≥${min} sign ${expected.sign} (got ${primary.toFixed(1)}); secondary/roll within tol`,
+    };
+    return primaryOk && secondaryOk;
   }
 
   private geometryGuardActive(): boolean {
@@ -622,6 +829,7 @@ export class FullScreenFeasibilitySession {
     this.pointRejectReasons = {};
     this.pointShownAtMs = null;
     this.pointRender = null;
+    this.poseFeedback = null;
     this.phase = "settling";
     this.message = null;
   }
@@ -657,6 +865,10 @@ export class FullScreenFeasibilitySession {
     this.phase = "invalidated";
     this.pointShownAtMs = null;
     this.pointRender = null;
+    this.frozenPlane = null;
+    this.frozenCameraFrame = null;
+    this.frozenWindow = null;
+    this.poseFeedback = null;
     this.message = message;
     return this.getSnapshot();
   }
@@ -677,9 +889,10 @@ export class FullScreenFeasibilitySession {
         physicalDisplay: this.physicalDisplay,
         rejectTallies: [...this.rejectByTarget.values()],
         experimentSeed: this.experimentSeed,
-        meanKeyWidthPx: this.meanKeyWidthPx,
+        meanKeyWidthPx: null,
         settleMs: this.settleMs,
         poseVerifyRejectCount: this.poseVerifyRejectCount,
+        poseVerifyAcceptedCount: this.poseVerifyAcceptedCount,
         dataSource: "session_held_out",
       });
       this.phase = "complete";

@@ -558,7 +558,60 @@ select {
   height: 100vh;
   margin: 0;
   border-radius: 0;
+  border: none;
+  aspect-ratio: auto;
   background: #0c0c0f;
+}
+
+.calibration-target--dot-only {
+  display: block;
+  gap: 0;
+}
+
+.fullscreen-cue {
+  position: absolute;
+  left: 50%;
+  bottom: 4.5rem;
+  transform: translateX(-50%);
+  max-width: min(36rem, 90vw);
+  text-align: center;
+  pointer-events: none;
+  z-index: 2;
+}
+
+.fullscreen-cue-title,
+.fullscreen-cue-pose,
+.fullscreen-cue-feedback {
+  margin: 0.2rem 0;
+  color: var(--ink);
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.8);
+}
+
+.fullscreen-cue-title {
+  font-size: 1rem;
+}
+
+.fullscreen-cue-pose,
+.fullscreen-cue-feedback {
+  font-size: 0.85rem;
+  opacity: 0.9;
+}
+
+.fullscreen-overlay-controls {
+  position: absolute;
+  top: 1rem;
+  right: 1rem;
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+  z-index: 3;
+  pointer-events: auto;
+}
+
+.fullscreen-overlay-progress {
+  font-size: 0.8rem;
+  color: var(--muted, #a8a4b0);
+  margin-left: 0.35rem;
 }
 
 .physical-display-row {
@@ -566,6 +619,7 @@ select {
   flex-wrap: wrap;
   gap: 0.75rem 1rem;
   margin: 0.75rem 0;
+  align-items: end;
 }
 
 .physical-display-row input {

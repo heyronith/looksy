@@ -11,6 +11,7 @@ import {
 } from "./headPoseAffine";
 import { isFitEligibleTargetId } from "./fitCalibration";
 import type { FrameSize } from "./frameGeometry";
+import { toPixelCoords } from "./frameGeometry";
 import {
   analyzeHeadPoseCompensation,
   extractHeadFeats,
@@ -23,13 +24,24 @@ import {
 import {
   isJitterBlockId,
   isHeadTestTargetId,
+  JITTER_FIXATION_MS,
 } from "./fullScreenFeasibilityTargets";
-import {
-  extractMinimalIris,
-  type MinimalIrisFeatures,
-} from "./minimalIrisAffine";
+import { extractMinimalIris } from "./minimalIrisAffine";
+import { MESH } from "./types";
 import { POSE_CONVENTION_VERSION } from "../tracking/headPoseGeometry";
+import { median } from "./linalg";
 import { axisErrorsFromPredictions } from "./signalStats";
+import { buildProtocolAudit } from "./signalAudit";
+import {
+  angularErrorDegrees,
+  axisVisualAngleDegrees,
+  buildAngularGeometryContext,
+  keyWidthPxFromPhysical,
+  pxToVisualDegrees,
+  type AngularGeometryContext,
+  type PhysicalDisplayConfig,
+  type FrozenDisplayGeometry,
+} from "./physicalDisplayGeometry";
 import type {
   ErrorUnitsRow,
   FixationErrorRow,
@@ -37,55 +49,27 @@ import type {
   FullscreenEstimatorId,
   FullscreenEstimatorRow,
   JitterDriftRow,
-  PhysicalDisplayConfig,
-  FrozenDisplayGeometry,
+  SignalGainRow,
 } from "./fullScreenFeasibilityTypes";
 import { FULLSCREEN_FEASIBILITY_KIND } from "./fullScreenFeasibilityTypes";
 import type {
   CalibrationTarget,
   CollectedSample,
+  FaceFeaturesV1,
   PlaneBounds,
   Point2,
 } from "./types";
 
 export type { RawHeadPoseObservation };
+export { pxToVisualDegrees };
 
-/** Convert CSS-pixel error → visual angle (degrees) using operator geometry. */
-export function pxToVisualDegrees(
-  errorPx: number,
-  options: {
-    planeWidthPx: number;
-    displayWidthMm: number;
-    viewingDistanceMm: number;
-  },
-): number | null {
-  if (
-    !(options.planeWidthPx > 0) ||
-    !(options.displayWidthMm > 0) ||
-    !(options.viewingDistanceMm > 0) ||
-    !Number.isFinite(errorPx)
-  ) {
-    return null;
-  }
-  const mmPerPx = options.displayWidthMm / options.planeWidthPx;
-  const errorMm = Math.abs(errorPx) * mmPerPx;
-  return (Math.atan(errorMm / options.viewingDistanceMm) * 180) / Math.PI;
-}
-
-function unitsFrom(
+function unitsFromPxSummary(
   summary: ReturnType<typeof axisErrorsFromPredictions>,
-  plane: PlaneBounds,
-  physical: PhysicalDisplayConfig,
+  degMedian: number | null,
+  degP90: number | null,
   meanKeyWidthPx: number | null,
+  angularQuality: AngularGeometryContext["quality"],
 ): ErrorUnitsRow {
-  const toDeg = (px: number | null) =>
-    px == null
-      ? null
-      : pxToVisualDegrees(px, {
-          planeWidthPx: plane.width,
-          displayWidthMm: physical.widthMm,
-          viewingDistanceMm: physical.viewingDistanceMm,
-        });
   const toKeys = (px: number | null) =>
     px != null && meanKeyWidthPx != null && meanKeyWidthPx > 0
       ? px / meanKeyWidthPx
@@ -93,11 +77,12 @@ function unitsFrom(
   return {
     medianPx: summary.medianPx,
     p90Px: summary.p90Px,
-    medianDeg: toDeg(summary.medianPx),
-    p90Deg: toDeg(summary.p90Px),
+    medianDeg: degMedian,
+    p90Deg: degP90,
     medianKeys: toKeys(summary.medianPx),
     p90Keys: toKeys(summary.p90Px),
     n: summary.n,
+    angularQuality,
   };
 }
 
@@ -128,15 +113,18 @@ function isHeadTestEvalId(id: string): boolean {
   );
 }
 
-function irisUvSeries(
-  raw: RawHeadPoseObservation[],
+function irisCenterPx(
+  face: FaceFeaturesV1,
+  side: "left" | "right",
   frame: FrameSize | null,
-): Array<{ u: number; v: number; t: number } | null> {
-  return raw.map((o) => {
-    const uv = extractMinimalIris(o.face, "eye_width_v", frame);
-    if (!uv) return null;
-    return { u: uv.u, v: uv.v, t: o.featureTimestampMs };
-  });
+): Point2 | null {
+  const idx = side === "left" ? MESH.LEFT_IRIS_CENTER : MESH.RIGHT_IRIS_CENTER;
+  const p = face.face_landmarks[idx];
+  if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y)) return null;
+  if (frame && frame.widthPx > 0 && frame.heightPx > 0) {
+    return toPixelCoords(p, frame);
+  }
+  return { x: p.x, y: p.y };
 }
 
 function rms(xs: number[]): number | null {
@@ -144,12 +132,48 @@ function rms(xs: number[]): number | null {
   return Math.sqrt(xs.reduce((s, x) => s + x * x, 0) / xs.length);
 }
 
-function buildJitterRows(
-  raw: RawHeadPoseObservation[],
-  frame: FrameSize | null,
+function windowMedian(xs: number[]): number | null {
+  if (!xs.length) return null;
+  return median(xs);
+}
+
+function computeEvalDegrees(
+  samples: CollectedSample[],
+  preds: Array<Point2 | null>,
   plane: PlaneBounds,
-  predictUv: ((uv: MinimalIrisFeatures) => Point2 | null) | null,
-): JitterDriftRow[] {
+  ctx: AngularGeometryContext,
+  filter: (id: string) => boolean,
+): { medianDeg: number | null; p90Deg: number | null } {
+  const degs: number[] = [];
+  for (let i = 0; i < samples.length; i += 1) {
+    if (!filter(samples[i]!.targetId)) continue;
+    const p = preds[i];
+    if (!p) continue;
+    const d = angularErrorDegrees({
+      targetNorm: samples[i]!.target,
+      predNorm: p,
+      plane,
+      ctx,
+    });
+    if (d != null) degs.push(d);
+  }
+  if (!degs.length) return { medianDeg: null, p90Deg: null };
+  const sorted = [...degs].sort((a, b) => a - b);
+  const mid = sorted[Math.floor(sorted.length / 2)]!;
+  const p90 = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.9))]!;
+  return { medianDeg: mid, p90Deg: p90 };
+}
+
+type PredictFn = (i: number) => Point2 | null;
+
+function buildJitterRows(options: {
+  raw: RawHeadPoseObservation[];
+  frame: FrameSize | null;
+  plane: PlaneBounds;
+  ctx: AngularGeometryContext;
+  predictors: Array<{ id: FullscreenEstimatorId; predict: PredictFn | null }>;
+}): JitterDriftRow[] {
+  const { raw, frame, plane, ctx, predictors } = options;
   const byTarget = new Map<string, number[]>();
   for (let i = 0; i < raw.length; i += 1) {
     const o = raw[i]!;
@@ -158,78 +182,278 @@ function buildJitterRows(
     list.push(i);
     byTarget.set(o.targetId, list);
   }
-  const uvAll = irisUvSeries(raw, frame);
   const rows: JitterDriftRow[] = [];
   for (const [targetId, idxs] of byTarget) {
     const o0 = raw[idxs[0]!]!;
-    const samples = idxs
-      .map((i) => uvAll[i])
-      .filter((s): s is { u: number; v: number; t: number } => s != null);
-    if (samples.length < 2) {
+    const sorted = [...idxs].sort(
+      (a, b) => raw[a]!.featureTimestampMs - raw[b]!.featureTimestampMs,
+    );
+    const uvSamples: Array<{ u: number; v: number; t: number; i: number }> = [];
+    const leftPx: Point2[] = [];
+    const rightPx: Point2[] = [];
+    const yaws: number[] = [];
+    const pitches: number[] = [];
+    const openness: number[] = [];
+    for (const i of sorted) {
+      const o = raw[i]!;
+      const uv = extractMinimalIris(o.face, "eye_width_v", frame);
+      if (uv) uvSamples.push({ u: uv.u, v: uv.v, t: o.featureTimestampMs, i });
+      const lp = irisCenterPx(o.face, "left", frame);
+      const rp = irisCenterPx(o.face, "right", frame);
+      if (lp) leftPx.push(lp);
+      if (rp) rightPx.push(rp);
+      if (o.face.head_pose) {
+        yaws.push(o.face.head_pose.yaw);
+        pitches.push(o.face.head_pose.pitch);
+      }
+      const op =
+        ((o.face.left_eye_openness ?? 0) + (o.face.right_eye_openness ?? 0)) / 2;
+      if (Number.isFinite(op)) openness.push(op);
+    }
+    const firstT = uvSamples[0]?.t ?? raw[sorted[0]!]!.featureTimestampMs;
+    const lastT =
+      uvSamples[uvSamples.length - 1]?.t ??
+      raw[sorted[sorted.length - 1]!]!.featureTimestampMs;
+    const durationMs = lastT - firstT;
+    const spanCovers10s = durationMs >= JITTER_FIXATION_MS;
+
+    const emptyPred: Partial<Record<FullscreenEstimatorId, number | null>> = {};
+    if (uvSamples.length < 2) {
       rows.push({
         targetId,
         locationKey: `${o0.target.x.toFixed(2)},${o0.target.y.toFixed(2)}`,
-        durationMs:
-          Math.max(...idxs.map((i) => raw[i]!.acceptedAtMs)) -
-          Math.min(...idxs.map((i) => raw[i]!.acceptedAtMs)),
-        sampleCount: samples.length,
+        durationMs,
+        spanCovers10s,
+        sampleCount: uvSamples.length,
+        leftIrisRmsPx: null,
+        rightIrisRmsPx: null,
+        irisURms: null,
+        irisVRms: null,
         irisUvRms: null,
         irisUvPeakToPeak: null,
+        irisUvEarlyLateDrift: null,
         irisUvDrift: null,
-        predRmsPx: null,
-        predDriftPx: null,
+        meanYaw: windowMedian(yaws),
+        meanPitch: windowMedian(pitches),
+        meanOpenness: windowMedian(openness),
+        predRmsPxByEstimator: emptyPred,
+        predDriftPxByEstimator: emptyPred,
+        predRmsDegByEstimator: emptyPred,
       });
       continue;
     }
-    const mu = samples.reduce((s, p) => s + p.u, 0) / samples.length;
-    const mv = samples.reduce((s, p) => s + p.v, 0) / samples.length;
-    const du = samples.map((p) => p.u - mu);
-    const dv = samples.map((p) => p.v - mv);
-    const mags = samples.map((p) => Math.hypot(p.u - mu, p.v - mv));
-    const first = samples[0]!;
-    const last = samples[samples.length - 1]!;
-    let predRmsPx: number | null = null;
-    let predDriftPx: number | null = null;
-    if (predictUv) {
-      const preds = samples
-        .map((s) =>
-          predictUv({ u: s.u, v: s.v, note: "jitter_uv" }),
-        )
-        .filter((p): p is Point2 => p != null);
-      if (preds.length >= 2) {
-        const mx = preds.reduce((s, p) => s + p.x, 0) / preds.length;
-        const my = preds.reduce((s, p) => s + p.y, 0) / preds.length;
-        const errPx = preds.map((p) =>
-          Math.hypot((p.x - mx) * plane.width, (p.y - my) * plane.height),
-        );
-        predRmsPx = rms(errPx);
-        const a = preds[0]!;
-        const b = preds[preds.length - 1]!;
-        predDriftPx = Math.hypot(
-          (b.x - a.x) * plane.width,
-          (b.y - a.y) * plane.height,
-        );
+
+    const mu = uvSamples.reduce((s, p) => s + p.u, 0) / uvSamples.length;
+    const mv = uvSamples.reduce((s, p) => s + p.v, 0) / uvSamples.length;
+    const du = uvSamples.map((p) => p.u - mu);
+    const dv = uvSamples.map((p) => p.v - mv);
+    const mags = uvSamples.map((p) => Math.hypot(p.u - mu, p.v - mv));
+    const first = uvSamples[0]!;
+    const last = uvSamples[uvSamples.length - 1]!;
+    const earlyN = Math.max(1, Math.floor(uvSamples.length * 0.2));
+    const early = uvSamples.slice(0, earlyN);
+    const late = uvSamples.slice(uvSamples.length - earlyN);
+    const earlyU = windowMedian(early.map((p) => p.u));
+    const earlyV = windowMedian(early.map((p) => p.v));
+    const lateU = windowMedian(late.map((p) => p.u));
+    const lateV = windowMedian(late.map((p) => p.v));
+    const earlyLateDrift =
+      earlyU != null && earlyV != null && lateU != null && lateV != null
+        ? Math.hypot(lateU - earlyU, lateV - earlyV)
+        : null;
+
+    const leftRms = (() => {
+      if (leftPx.length < 2) return null;
+      const mx = leftPx.reduce((s, p) => s + p.x, 0) / leftPx.length;
+      const my = leftPx.reduce((s, p) => s + p.y, 0) / leftPx.length;
+      return rms(leftPx.map((p) => Math.hypot(p.x - mx, p.y - my)));
+    })();
+    const rightRms = (() => {
+      if (rightPx.length < 2) return null;
+      const mx = rightPx.reduce((s, p) => s + p.x, 0) / rightPx.length;
+      const my = rightPx.reduce((s, p) => s + p.y, 0) / rightPx.length;
+      return rms(rightPx.map((p) => Math.hypot(p.x - mx, p.y - my)));
+    })();
+
+    const predRmsPxByEstimator: Partial<
+      Record<FullscreenEstimatorId, number | null>
+    > = {};
+    const predDriftPxByEstimator: Partial<
+      Record<FullscreenEstimatorId, number | null>
+    > = {};
+    const predRmsDegByEstimator: Partial<
+      Record<FullscreenEstimatorId, number | null>
+    > = {};
+    for (const pred of predictors) {
+      if (!pred.predict) {
+        predRmsPxByEstimator[pred.id] = null;
+        predDriftPxByEstimator[pred.id] = null;
+        predRmsDegByEstimator[pred.id] = null;
+        continue;
       }
+      const preds = uvSamples
+        .map((s) => pred.predict!(s.i))
+        .filter((p): p is Point2 => p != null);
+      if (preds.length < 2) {
+        predRmsPxByEstimator[pred.id] = null;
+        predDriftPxByEstimator[pred.id] = null;
+        predRmsDegByEstimator[pred.id] = null;
+        continue;
+      }
+      const mx = preds.reduce((s, p) => s + p.x, 0) / preds.length;
+      const my = preds.reduce((s, p) => s + p.y, 0) / preds.length;
+      const errPx = preds.map((p) =>
+        Math.hypot((p.x - mx) * plane.width, (p.y - my) * plane.height),
+      );
+      predRmsPxByEstimator[pred.id] = rms(errPx);
+      const eN = Math.max(1, Math.floor(preds.length * 0.2));
+      const pEarly = preds.slice(0, eN);
+      const pLate = preds.slice(preds.length - eN);
+      const ex = windowMedian(pEarly.map((p) => p.x));
+      const ey = windowMedian(pEarly.map((p) => p.y));
+      const lx = windowMedian(pLate.map((p) => p.x));
+      const ly = windowMedian(pLate.map((p) => p.y));
+      predDriftPxByEstimator[pred.id] =
+        ex != null && ey != null && lx != null && ly != null
+          ? Math.hypot((lx - ex) * plane.width, (ly - ey) * plane.height)
+          : null;
+      const degs = preds
+        .map((p) =>
+          angularErrorDegrees({
+            targetNorm: { x: mx, y: my },
+            predNorm: p,
+            plane,
+            ctx,
+          }),
+        )
+        .filter((d): d is number => d != null);
+      predRmsDegByEstimator[pred.id] = rms(degs);
     }
+
     rows.push({
       targetId,
       locationKey: `${o0.target.x.toFixed(2)},${o0.target.y.toFixed(2)}`,
-      durationMs: last.t - first.t,
-      sampleCount: samples.length,
+      durationMs,
+      spanCovers10s,
+      sampleCount: uvSamples.length,
+      leftIrisRmsPx: leftRms,
+      rightIrisRmsPx: rightRms,
+      irisURms: rms(du),
+      irisVRms: rms(dv),
       irisUvRms: rms(mags),
-      irisUvPeakToPeak:
-        Math.hypot(Math.max(...du) - Math.min(...du), Math.max(...dv) - Math.min(...dv)),
+      irisUvPeakToPeak: Math.hypot(
+        Math.max(...du) - Math.min(...du),
+        Math.max(...dv) - Math.min(...dv),
+      ),
+      irisUvEarlyLateDrift: earlyLateDrift,
       irisUvDrift: Math.hypot(last.u - first.u, last.v - first.v),
-      predRmsPx,
-      predDriftPx,
+      meanYaw: windowMedian(yaws),
+      meanPitch: windowMedian(pitches),
+      meanOpenness: windowMedian(openness),
+      predRmsPxByEstimator,
+      predDriftPxByEstimator,
+      predRmsDegByEstimator,
     });
   }
   return rows;
 }
 
+function buildSignalGain(options: {
+  raw: RawHeadPoseObservation[];
+  frame: FrameSize | null;
+  plane: PlaneBounds;
+  ctx: AngularGeometryContext;
+}): SignalGainRow[] {
+  const { raw, frame, plane, ctx } = options;
+  const neutrals = raw.filter((o) => o.blockId === "neutral_train");
+  const byLoc = new Map<string, Array<{ u: number; v: number; x: number; y: number }>>();
+  for (const o of neutrals) {
+    const uv = extractMinimalIris(o.face, "eye_width_v", frame);
+    if (!uv) continue;
+    const key = `${o.target.x.toFixed(3)},${o.target.y.toFixed(3)}`;
+    const list = byLoc.get(key) ?? [];
+    list.push({ u: uv.u, v: uv.v, x: o.target.x, y: o.target.y });
+    byLoc.set(key, list);
+  }
+  const locs = [...byLoc.entries()].map(([k, samples]) => {
+    const x = samples[0]!.x;
+    const y = samples[0]!.y;
+    return {
+      key: k,
+      x,
+      y,
+      u: samples.reduce((s, p) => s + p.u, 0) / samples.length,
+      v: samples.reduce((s, p) => s + p.v, 0) / samples.length,
+    };
+  });
+
+  const pairGain = (
+    axis: "horizontal" | "vertical",
+    pick: (a: (typeof locs)[0], b: (typeof locs)[0]) => boolean,
+    signal: (a: (typeof locs)[0], b: (typeof locs)[0]) => number,
+  ): SignalGainRow => {
+    const deltas: number[] = [];
+    const angles: number[] = [];
+    for (let i = 0; i < locs.length; i += 1) {
+      for (let j = i + 1; j < locs.length; j += 1) {
+        const a = locs[i]!;
+        const b = locs[j]!;
+        if (!pick(a, b)) continue;
+        const ang = axisVisualAngleDegrees({
+          fromNorm: { x: a.x, y: a.y },
+          toNorm: { x: b.x, y: b.y },
+          axis: axis === "horizontal" ? "x" : "y",
+          plane,
+          ctx,
+        });
+        if (ang == null || !(ang > 1e-6)) continue;
+        deltas.push(Math.abs(signal(a, b)));
+        angles.push(ang);
+      }
+    }
+    if (!deltas.length) {
+      return {
+        axis,
+        targetAngleDeg: null,
+        medianSignalDelta: null,
+        gainPerDeg: null,
+        pairCount: 0,
+        note: "Insufficient neutral location pairs for axis gain.",
+      };
+    }
+    const medDelta = median(deltas);
+    const medAngle = median(angles);
+    return {
+      axis,
+      targetAngleDeg: medAngle,
+      medianSignalDelta: medDelta,
+      gainPerDeg:
+        medDelta != null && medAngle != null && medAngle > 0
+          ? medDelta / medAngle
+          : null,
+      pairCount: deltas.length,
+      note:
+        "Gain = median |ΔUV| / median target visual angle on neutral pairs. Jitter angular equiv. is gain-scaled and not a verified sensor noise floor (fixation/head motion not independently locked).",
+    };
+  };
+
+  return [
+    pairGain(
+      "horizontal",
+      (a, b) => Math.abs(a.y - b.y) < 0.05 && Math.abs(a.x - b.x) > 0.15,
+      (a, b) => a.u - b.u,
+    ),
+    pairGain(
+      "vertical",
+      (a, b) => Math.abs(a.x - b.x) < 0.05 && Math.abs(a.y - b.y) > 0.15,
+      (a, b) => a.v - b.v,
+    ),
+  ];
+}
+
 /**
  * Task 03.11 analysis: fullscreen geometry metadata + UV vs head-affine on
- * identical pose-diverse train; jitter/drift; angular + key-normalized errors.
+ * identical pose-diverse train; jitter/drift; ray-based angular + key errors.
  */
 export function analyzeFullScreenFeasibility(options: {
   raw: RawHeadPoseObservation[];
@@ -243,27 +467,77 @@ export function analyzeFullScreenFeasibility(options: {
   meanKeyWidthPx?: number | null;
   settleMs?: number;
   poseVerifyRejectCount?: number;
+  poseVerifyAcceptedCount?: number;
   dataSource: FullScreenFeasibilityBundle["dataSource"];
   nowMs?: number;
 }): FullScreenFeasibilityBundle {
   const plane = options.frozenDisplay.plane;
   const frame = options.frozenDisplay.camera;
   const settleMs = options.settleMs ?? 600;
+  const angularGeometry = buildAngularGeometryContext({
+    physical: options.physicalDisplay,
+    frozen: options.frozenDisplay,
+  });
+  const keyFromPhysical = keyWidthPxFromPhysical(
+    options.physicalDisplay,
+    angularGeometry,
+  );
   const meanKeyWidthPx =
-    options.meanKeyWidthPx != null &&
-    Number.isFinite(options.meanKeyWidthPx) &&
-    options.meanKeyWidthPx > 0
-      ? options.meanKeyWidthPx
-      : null;
+    keyFromPhysical != null
+      ? keyFromPhysical
+      : options.meanKeyWidthPx != null &&
+          Number.isFinite(options.meanKeyWidthPx) &&
+          options.meanKeyWidthPx > 0
+        ? options.meanKeyWidthPx
+        : null;
 
-  // Reuse 03.9 analyzer for protocol + train pose coverage on non-jitter rows
-  // that share the same observation schema, then layer fullscreen metrics.
-  const headBundle = analyzeHeadPoseCompensation({
-    raw: options.raw.filter((o) => !isJitterBlockId(o.blockId)),
-    targets: options.targets.filter((t) => !isJitterBlockId(t.blockId)),
+  // Full protocol including jitter — then head-pose analysis on non-jitter.
+  const protocol = buildProtocolAudit({
+    raw: options.raw.map((o) => ({
+      targetId: o.targetId,
+      target: { ...o.target },
+      revisitOf: o.revisitOf,
+      displayedAtMs: o.displayedAtMs,
+      settleEndsAtMs: o.settleEndsAtMs,
+      acceptedAtMs: o.acceptedAtMs,
+      featureTimestampMs: o.featureTimestampMs,
+      render: o.render,
+      face: o.face,
+    })),
+    targets: options.targets,
     frozenPlane: plane,
+    frozenKeyboardPlane: null,
     frozenCameraFrame: frame,
     rejectTallies: options.rejectTallies ?? [],
+    settleMs,
+  });
+
+  const jitterTargets = options.targets.filter((t) =>
+    isJitterBlockId(t.blockId),
+  );
+  const jitterAccepted = options.raw.filter((o) => isJitterBlockId(o.blockId));
+  const jitterRejectCount = (options.rejectTallies ?? [])
+    .filter((t) => jitterTargets.some((j) => j.id === t.targetId))
+    .reduce((s, t) => s + t.rejectCount, 0);
+  const jitterProtocol = {
+    targetCount: jitterTargets.length,
+    acceptedObservationCount: jitterAccepted.length,
+    rejectCount: jitterRejectCount,
+    note: `Jitter kept out of fits; protocol visitOrder covers all ${options.targets.length} targets including ${jitterTargets.length} jitter sites.`,
+  };
+
+  const nonJitterRaw = options.raw.filter((o) => !isJitterBlockId(o.blockId));
+  const nonJitterTargets = options.targets.filter(
+    (t) => !isJitterBlockId(t.blockId),
+  );
+  const headBundle = analyzeHeadPoseCompensation({
+    raw: nonJitterRaw,
+    targets: nonJitterTargets,
+    frozenPlane: plane,
+    frozenCameraFrame: frame,
+    rejectTallies: (options.rejectTallies ?? []).filter(
+      (t) => !jitterTargets.some((j) => j.id === t.targetId),
+    ),
     experimentSeed: options.experimentSeed,
     meanKeyWidthPx,
     settleMs,
@@ -298,9 +572,12 @@ export function analyzeFullScreenFeasibility(options: {
   const headTestFilter = (id: string) => isHeadTestEvalId(id);
   const empty = axisErrorsFromPredictions([]);
   const estimators: FullscreenEstimatorRow[] = [];
-  let predictUv: ((uv: MinimalIrisFeatures) => Point2 | null) | null = null;
   let uvModel: ReturnType<typeof fitStandardizedMinimalAffine> | null = null;
   let headModel: ReturnType<typeof fitHeadCompensatedAffine> | null = null;
+
+  const baselineCenter =
+    headBundle.estimators.find((e) => e.id === "std_affine_pose_train")
+      ?.baselineCenter ?? empty;
 
   const push = (
     id: FullscreenEstimatorId,
@@ -308,6 +585,8 @@ export function analyzeFullScreenFeasibility(options: {
     available: boolean,
     held: ReturnType<typeof axisErrorsFromPredictions>,
     headHeld: ReturnType<typeof axisErrorsFromPredictions>,
+    heldDeg: { medianDeg: number | null; p90Deg: number | null },
+    headDeg: { medianDeg: number | null; p90Deg: number | null },
     trainSampleCount: number | null,
     note: string,
   ) => {
@@ -318,17 +597,20 @@ export function analyzeFullScreenFeasibility(options: {
       trainSet: "pose_diverse",
       heldOut: held,
       headTestHeldOut: headHeld,
-      heldOutUnits: unitsFrom(
+      baselineCenter,
+      heldOutUnits: unitsFromPxSummary(
         held,
-        plane,
-        options.physicalDisplay,
+        heldDeg.medianDeg,
+        heldDeg.p90Deg,
         meanKeyWidthPx,
+        angularGeometry.quality,
       ),
-      headTestUnits: unitsFrom(
+      headTestUnits: unitsFromPxSummary(
         headHeld,
-        plane,
-        options.physicalDisplay,
+        headDeg.medianDeg,
+        headDeg.p90Deg,
         meanKeyWidthPx,
+        angularGeometry.quality,
       ),
       trainSampleCount,
       sharedObservationCount: sharedIdx.length,
@@ -355,6 +637,7 @@ export function analyzeFullScreenFeasibility(options: {
       evalTargetFilter: headTestFilter,
       calibrationPlane: plane,
     });
+    const heldPreds = uvShared.map((f) => predictStandardizedAffine(uvModel!, f));
     const heldSum = {
       medianAbsDxPx: held.heldOutMedianAbsDxPx,
       medianAbsDyPx: held.heldOutMedianAbsDyPx,
@@ -380,10 +663,17 @@ export function analyzeFullScreenFeasibility(options: {
       ok,
       heldSum,
       headSum,
+      computeEvalDegrees(samplesShared, heldPreds, plane, angularGeometry, valFilter),
+      computeEvalDegrees(
+        samplesShared,
+        heldPreds,
+        plane,
+        angularGeometry,
+        headTestFilter,
+      ),
       uvModel.trainSampleCount,
       ok ? held.note : `${held.note} ${headBundle.trainPoseCoverage.unavailableReason}`,
     );
-    predictUv = (uv) => predictStandardizedAffine(uvModel!, uv);
   } catch (err) {
     push(
       "std_affine_pose_train",
@@ -391,6 +681,8 @@ export function analyzeFullScreenFeasibility(options: {
       false,
       empty,
       empty,
+      { medianDeg: null, p90Deg: null },
+      { medianDeg: null, p90Deg: null },
       null,
       err instanceof Error ? err.message : String(err),
     );
@@ -415,6 +707,9 @@ export function analyzeFullScreenFeasibility(options: {
       evalTargetFilter: headTestFilter,
       calibrationPlane: plane,
     });
+    const heldPreds = featsShared.map((f) =>
+      predictHeadCompensatedAffine(headModel!, f),
+    );
     const heldSum = {
       medianAbsDxPx: held.heldOutMedianAbsDxPx,
       medianAbsDyPx: held.heldOutMedianAbsDyPx,
@@ -440,6 +735,14 @@ export function analyzeFullScreenFeasibility(options: {
       ok,
       heldSum,
       headSum,
+      computeEvalDegrees(samplesShared, heldPreds, plane, angularGeometry, valFilter),
+      computeEvalDegrees(
+        samplesShared,
+        heldPreds,
+        plane,
+        angularGeometry,
+        headTestFilter,
+      ),
       headModel.trainSampleCount,
       ok ? held.note : `${held.note} ${headBundle.trainPoseCoverage.unavailableReason}`,
     );
@@ -450,23 +753,17 @@ export function analyzeFullScreenFeasibility(options: {
       false,
       empty,
       empty,
+      { medianDeg: null, p90Deg: null },
+      { medianDeg: null, p90Deg: null },
       null,
       err instanceof Error ? err.message : String(err),
     );
   }
 
-  const jitterDrift = buildJitterRows(
-    options.raw,
-    frame,
-    plane,
-    predictUv,
-  );
-
-  const fixationErrors: FixationErrorRow[] = [];
   const predictors: Array<{
     id: FullscreenEstimatorId;
     available: boolean;
-    predict: ((i: number) => Point2 | null) | null;
+    predict: PredictFn | null;
   }> = [
     {
       id: "std_affine_pose_train",
@@ -490,6 +787,24 @@ export function analyzeFullScreenFeasibility(options: {
     },
   ];
 
+  const jitterDrift = buildJitterRows({
+    raw: options.raw,
+    frame,
+    plane,
+    ctx: angularGeometry,
+    predictors: predictors.map((p) => ({
+      id: p.id,
+      predict: p.available ? p.predict : null,
+    })),
+  });
+  const signalGain = buildSignalGain({
+    raw: options.raw,
+    frame,
+    plane,
+    ctx: angularGeometry,
+  });
+
+  const fixationErrors: FixationErrorRow[] = [];
   for (const pred of predictors) {
     const byTarget = new Map<string, number[]>();
     for (const i of sharedIdx) {
@@ -512,32 +827,37 @@ export function analyzeFullScreenFeasibility(options: {
         });
         continue;
       }
-      const errs: number[] = [];
+      const errsPx: number[] = [];
+      const errsDeg: number[] = [];
       for (const i of idxs) {
         const p = pred.predict(i);
         if (!p) continue;
         const t = options.raw[i]!.target;
-        errs.push(
+        errsPx.push(
           Math.hypot((p.x - t.x) * plane.width, (p.y - t.y) * plane.height),
         );
+        const d = angularErrorDegrees({
+          targetNorm: t,
+          predNorm: p,
+          plane,
+          ctx: angularGeometry,
+        });
+        if (d != null) errsDeg.push(d);
       }
       const meanPx =
-        errs.length > 0
-          ? errs.reduce((a, b) => a + b, 0) / errs.length
+        errsPx.length > 0
+          ? errsPx.reduce((a, b) => a + b, 0) / errsPx.length
+          : null;
+      const meanDeg =
+        errsDeg.length > 0
+          ? errsDeg.reduce((a, b) => a + b, 0) / errsDeg.length
           : null;
       fixationErrors.push({
         estimatorId: pred.id,
         targetId,
         blockId: options.raw[idxs[0]!]!.blockId ?? "unknown",
         meanAbsErrorPx: meanPx,
-        meanAbsErrorDeg:
-          meanPx == null
-            ? null
-            : pxToVisualDegrees(meanPx, {
-                planeWidthPx: plane.width,
-                displayWidthMm: options.physicalDisplay.widthMm,
-                viewingDistanceMm: options.physicalDisplay.viewingDistanceMm,
-              }),
+        meanAbsErrorDeg: meanDeg,
         meanAbsErrorKeys:
           meanPx != null && meanKeyWidthPx != null && meanKeyWidthPx > 0
             ? meanPx / meanKeyWidthPx
@@ -547,25 +867,49 @@ export function analyzeFullScreenFeasibility(options: {
     }
   }
 
-  const lateRep = headBundle.repeatabilitySummaries.find(
+  // Map 03.9 repeatability / matched shifts onto the two fullscreen estimators.
+  const estIds = new Set<string>([
+    "std_affine_pose_train",
+    "head_yaw_pitch_affine",
+  ]);
+  const repeatability = headBundle.repeatability.filter((r) =>
+    estIds.has(r.estimatorId),
+  );
+  const repeatabilitySummaries = headBundle.repeatabilitySummaries.filter((r) =>
+    estIds.has(r.estimatorId),
+  );
+  const matchedPoseShifts = headBundle.matchedPoseShifts.filter((r) =>
+    estIds.has(r.estimatorId),
+  );
+  const matchedPoseShiftSummaries =
+    headBundle.matchedPoseShiftSummaries.filter((r) => estIds.has(r.estimatorId));
+
+  const lateRep = repeatabilitySummaries.find(
     (s) => s.estimatorId === "std_affine_pose_train",
   );
   const repeatabilityMedianPx = lateRep?.medianPredDeltaMagPx ?? null;
   const repeatabilityMedianDeg =
-    repeatabilityMedianPx == null
+    repeatabilityMedianPx == null || angularGeometry.quality === "unsupported"
       ? null
-      : pxToVisualDegrees(repeatabilityMedianPx, {
-          planeWidthPx: plane.width,
-          displayWidthMm: options.physicalDisplay.widthMm,
-          viewingDistanceMm: options.physicalDisplay.viewingDistanceMm,
-        });
+      : (() => {
+          // Convert displacement at plane center via ray angle to a 1px-scaled
+          // offset along x — avoids width-only atan on aggregated magnitude.
+          const half = repeatabilityMedianPx / (2 * plane.width);
+          return angularErrorDegrees({
+            targetNorm: { x: 0.5 - half, y: 0.5 },
+            predNorm: { x: 0.5 + half, y: 0.5 },
+            plane,
+            ctx: angularGeometry,
+          });
+        })();
 
   const notes = [
     "Task 03.11 fullscreen gaze feasibility — no polynomial λ sweep, no adaptive val correction.",
     `Pose convention: ${POSE_CONVENTION_VERSION}.`,
+    `Angular geometry: ${angularGeometry.quality} — ${angularGeometry.note}`,
     "UV-only vs UV+yaw/pitch trained on identical pose-diverse train observations.",
-    "Jitter/drift from dedicated 10s fixations; test/val never enter fit/norm.",
-    "Angular degrees use operator-entered display mm + viewing distance.",
+    "Jitter/drift from dedicated ≥10s fixations; test/val never enter fit/norm.",
+    "Degrees are per-frame ray angles when geometry is supported; keys use confirmed keyWidthMm or null.",
     ...headBundle.notes.filter((n) => n.includes("camera") || n.includes("key")),
   ];
 
@@ -585,15 +929,24 @@ export function analyzeFullScreenFeasibility(options: {
       devicePixelRatio: options.frozenDisplay.devicePixelRatio,
     },
     physicalDisplay: { ...options.physicalDisplay },
+    angularGeometry,
     meanKeyWidthPx,
     settleMs,
-    protocol: headBundle.protocol,
+    protocol,
+    jitterProtocol,
     rejectionCoverage: headBundle.rejectionCoverage,
     trainPoseCoverage: headBundle.trainPoseCoverage,
+    fixationPoseAchievements: headBundle.fixationPoseAchievements,
     poseVerifyRejectCount: options.poseVerifyRejectCount ?? 0,
+    poseVerifyAcceptedCount: options.poseVerifyAcceptedCount ?? 0,
     estimators,
     jitterDrift,
+    signalGain,
     fixationErrors,
+    matchedPoseShifts,
+    matchedPoseShiftSummaries,
+    repeatability,
+    repeatabilitySummaries,
     repeatabilityMedianPx,
     repeatabilityMedianDeg,
     defectHypothesisNotes: [

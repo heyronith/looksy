@@ -1,6 +1,6 @@
 /**
  * Main-window geometry helpers for Task 03.11 fullscreen feasibility.
- * Restores prior layout after the experiment. No-ops outside Tauri.
+ * Restores prior layout after the experiment. Real experiments require Tauri.
  */
 
 export type WindowGeometrySnapshot = {
@@ -19,6 +19,10 @@ const isTauri = () =>
   typeof window !== "undefined" &&
   ("__TAURI_INTERNALS__" in window || "__TAURI__" in window);
 
+export function isTauriRuntime(): boolean {
+  return isTauri();
+}
+
 async function currentWindow() {
   const { getCurrentWindow } = await import("@tauri-apps/api/window");
   return getCurrentWindow();
@@ -27,17 +31,8 @@ async function currentWindow() {
 /** Read outer/inner size, position, DPR, fullscreen, and decorations. */
 export async function readWindowGeometry(): Promise<WindowGeometrySnapshot | null> {
   if (!isTauri()) {
-    return {
-      outerX: 0,
-      outerY: 0,
-      outerWidth: window.innerWidth,
-      outerHeight: window.innerHeight,
-      innerWidth: window.innerWidth,
-      innerHeight: window.innerHeight,
-      scaleFactor: window.devicePixelRatio || 1,
-      fullscreen: false,
-      decorations: true,
-    };
+    // Browser / vitest: geometry reads are unsupported for real experiments.
+    return null;
   }
   try {
     const win = await currentWindow();
@@ -66,25 +61,44 @@ export async function readWindowGeometry(): Promise<WindowGeometrySnapshot | nul
   }
 }
 
-/** Enter borderless fullscreen for the feasibility plane. */
+/** Enter borderless fullscreen for the feasibility plane. Fails closed off-Tauri. */
 export async function enterFeasibilityFullscreen(): Promise<{
   ok: boolean;
   prior: WindowGeometrySnapshot | null;
+  confirmed: WindowGeometrySnapshot | null;
   error?: string;
 }> {
-  const prior = await readWindowGeometry();
   if (!isTauri()) {
-    return { ok: true, prior };
+    return {
+      ok: false,
+      prior: null,
+      confirmed: null,
+      error:
+        "Fullscreen feasibility requires the native Tauri desktop shell — browser/fake fullscreen is not accepted.",
+    };
   }
+  const prior = await readWindowGeometry();
   try {
     const win = await currentWindow();
     await win.setDecorations(false);
     await win.setFullscreen(true);
-    return { ok: true, prior };
+    // Confirm native state after the transition.
+    const confirmed = await readWindowGeometry();
+    if (!confirmed?.fullscreen || confirmed.decorations) {
+      return {
+        ok: false,
+        prior,
+        confirmed,
+        error:
+          "Native fullscreen not confirmed after setFullscreen (decorations/fullscreen mismatch).",
+      };
+    }
+    return { ok: true, prior, confirmed };
   } catch (err) {
     return {
       ok: false,
       prior,
+      confirmed: null,
       error: err instanceof Error ? err.message : String(err),
     };
   }
@@ -102,7 +116,6 @@ export async function restoreWindowGeometry(
     );
     await win.setFullscreen(false);
     await win.setDecorations(prior.decorations);
-    // Outer size/position are physical in Tauri 2 get APIs; set via logical.
     const sf = prior.scaleFactor > 0 ? prior.scaleFactor : 1;
     await win.setSize(
       new LogicalSize(prior.outerWidth / sf, prior.outerHeight / sf),
@@ -133,5 +146,26 @@ export function geometrySnapshotsDiffer(
     Math.abs(a.scaleFactor - b.scaleFactor) > scaleTol ||
     a.fullscreen !== b.fullscreen ||
     a.decorations !== b.decorations
+  );
+}
+
+/** Plane fills the confirmed fullscreen inner viewport (CSS px). */
+export function planeMatchesFullscreenViewport(
+  plane: { left: number; top: number; width: number; height: number },
+  windowGeo: WindowGeometrySnapshot,
+  options?: { posTolPx?: number; sizeTolPx?: number },
+): boolean {
+  const posTol = options?.posTolPx ?? 3;
+  const sizeTol = options?.sizeTolPx ?? 4;
+  // Plane is in CSS/layout px; Tauri inner size may be physical — compare via
+  // logical inner when scaleFactor known.
+  const sf = windowGeo.scaleFactor > 0 ? windowGeo.scaleFactor : 1;
+  const innerW = windowGeo.innerWidth / sf;
+  const innerH = windowGeo.innerHeight / sf;
+  return (
+    Math.abs(plane.left) <= posTol &&
+    Math.abs(plane.top) <= posTol &&
+    Math.abs(plane.width - innerW) <= sizeTol &&
+    Math.abs(plane.height - innerH) <= sizeTol
   );
 }
