@@ -1,6 +1,7 @@
 export * from "./types";
 export * from "./clock";
 export * from "./extractFeatures";
+export * from "./frameGeometry";
 export * from "./targets";
 export * from "./fitCalibration";
 export * from "./evaluateCalibration";
@@ -19,3 +20,7 @@ export * from "./buildDiagnostics";
 export * from "./diagnosticExport";
 export * from "./fitConfig";
 export * from "./saveDiagnosticsFile";
+export * from "./featureNorm";
+export * from "./featureMasks";
+export * from "./featureAblation";
+export * from "./targetGroupedCv";

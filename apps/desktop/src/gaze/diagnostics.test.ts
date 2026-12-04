@@ -113,7 +113,7 @@ describe("Task 03.5 diagnostics (synthetic fixtures — not real-webcam claims)"
     expect(identity.deltaMedianPx).toBe(0);
   });
 
-  it("compares affine vs polynomial λ sweep on the same held-out set", () => {
+  it("compares affine/poly/λ/subset via fit-target CV (held-out exploratory)", () => {
     const { train, validation } = makeTrainVal();
     const rows = compareCalibrationModels({
       trainSamples: train,
@@ -128,9 +128,16 @@ describe("Task 03.5 diagnostics (synthetic fixtures — not real-webcam claims)"
     expect(
       rows.every(
         (r) =>
-          r.validationMedianPx == null || Number.isFinite(r.validationMedianPx),
+          r.cvMedianPx == null || Number.isFinite(r.cvMedianPx),
       ),
     ).toBe(true);
+    expect(
+      rows.every(
+        (r) =>
+          r.heldOutMedianPx == null || Number.isFinite(r.heldOutMedianPx),
+      ),
+    ).toBe(true);
+    expect(rows.every((r) => r.foldsAttempted >= r.foldsSucceeded)).toBe(true);
   });
 
   it("probes temporal smoothing with theoretical lag (not measured delay)", () => {
@@ -204,7 +211,11 @@ describe("Task 03.5 diagnostics (synthetic fixtures — not real-webcam claims)"
       calibrationPlane: plane,
       meanKeyWidthPx: 70,
       dataSource: "synthetic_fixture",
-      fitConfig: { basisKind: "polynomial", ridgeLambda: 0.08 },
+      fitConfig: {
+        basisKind: "polynomial",
+        ridgeLambda: 0.08,
+        featureSubset: "combined",
+      },
       nowMs: 42,
     });
     // In-memory scatter data remains available for the UI.
@@ -212,7 +223,12 @@ describe("Task 03.5 diagnostics (synthetic fixtures — not real-webcam claims)"
     expect(bundle.fitConfig).toEqual({
       basisKind: "polynomial",
       ridgeLambda: 0.08,
+      featureSubset: "combined",
     });
+    expect(bundle.featureSchemaVersion).toBeGreaterThanOrEqual(2);
+    expect(bundle.featureAblation.length).toBeGreaterThanOrEqual(3);
+    expect(bundle.targetGroupedCv).not.toBeNull();
+    expect(bundle.selectedCandidate).not.toBeNull();
 
     const exp = buildDiagnosticExport({
       diagnostics: bundle,
@@ -228,11 +244,29 @@ describe("Task 03.5 diagnostics (synthetic fixtures — not real-webcam claims)"
         (row) => !("predictions" in row),
       ),
     ).toBe(true);
+    expect(exp.diagnostics.featureSchemaVersion).toBe(bundle.featureSchemaVersion);
+    expect(exp.diagnostics.featureAblation.length).toBe(
+      bundle.featureAblation.length,
+    );
+    expect(exp.diagnostics.targetGroupedCv?.foldsAttempted).toBe(
+      bundle.targetGroupedCv?.foldsAttempted,
+    );
+    expect(exp.diagnostics.selectedCandidate?.id).toBe(
+      bundle.selectedCandidate?.id,
+    );
 
     const json = diagnosticExportJson(exp);
     expect(json).not.toMatch(/"predictions"/);
     expect(json).not.toMatch(/face_landmarks/);
+    expect(json).not.toMatch(/"betaX"/);
+    expect(json).not.toMatch(/"featureNorm"/);
+    expect(json).not.toMatch(/"mean":\s*\[/);
     expect(json).toMatch(/"fitConfig"/);
+    expect(json).toMatch(/"featureSchemaVersion"/);
+    expect(json).toMatch(/"featureAblation"/);
+    expect(json).toMatch(/"targetGroupedCv"/);
+    expect(json).toMatch(/"selectedCandidate"/);
+    expect(json).toMatch(/"foldsSucceeded"/);
     const parsed = JSON.parse(json) as typeof exp;
     expect(parsed.privacy.includes_sample_predictions).toBe(false);
     for (const row of parsed.diagnostics.perTarget) {
@@ -260,8 +294,13 @@ describe("Task 03.5 diagnostics (synthetic fixtures — not real-webcam claims)"
 
   it("applies selected fit config to the actual session model (Run B executable)", () => {
     let now = 0;
-    const run = (basisKind: "affine" | "polynomial", ridgeLambda: number) => {
+    const run = (
+      basisKind: "affine" | "polynomial",
+      ridgeLambda: number,
+      featureSubset: "iris" | "head" | "combined" = "combined",
+    ) => {
       now = 0;
+      const fitConfig = { basisKind, ridgeLambda, featureSubset };
       const session = new CalibrationSession({
         samplesPerPoint: 1,
         settleMs: 0,
@@ -269,10 +308,11 @@ describe("Task 03.5 diagnostics (synthetic fixtures — not real-webcam claims)"
         maxIrisMotion: 10,
         nowMs: () => now,
         includeExtras: false,
-        fitConfig: { basisKind, ridgeLambda },
+        fitConfig,
       });
       session.setPlane({ left: 0, top: 0, width: 640, height: 360 });
-      session.start({ fitConfig: { basisKind, ridgeLambda } });
+      session.setCameraFrame({ widthPx: 1280, heightPx: 720 });
+      session.start({ fitConfig });
       const total = session.getSnapshot().targets.length;
       for (let i = 0; i < total; i += 1) {
         now += 1;
@@ -285,22 +325,27 @@ describe("Task 03.5 diagnostics (synthetic fixtures — not real-webcam claims)"
       const snap = session.getSnapshot();
       expect(snap.phase).toBe("complete");
       expect(snap.model).not.toBeNull();
-      expect(snap.fitConfig).toEqual({ basisKind, ridgeLambda });
+      expect(snap.fitConfig).toEqual(fitConfig);
       expect(snap.model!.basisKind).toBe(basisKind);
       expect(snap.model!.ridgeLambda).toBe(ridgeLambda);
-      expect(snap.diagnostics?.fitConfig).toEqual({ basisKind, ridgeLambda });
+      expect(snap.model!.featureSubset).toBe(featureSubset);
+      expect(snap.diagnostics?.fitConfig).toEqual(fitConfig);
+      expect(snap.diagnostics?.selectedCandidate).not.toBeNull();
       return snap.model!;
     };
 
     const poly = run("polynomial", 0.08);
     const affine = run("affine", 0.08);
     const polyTight = run("polynomial", 0.01);
+    const irisOnly = run("polynomial", 0.08, "iris");
 
     expect(poly.basisKind).toBe("polynomial");
     expect(affine.basisKind).toBe("affine");
     expect(polyTight.ridgeLambda).toBe(0.01);
+    expect(irisOnly.featureSubset).toBe("iris");
     // Selection must change the fitted coefficients (not just labels).
     expect(poly.betaX.length).toBeGreaterThan(affine.betaX.length);
     expect(poly.betaX).not.toEqual(polyTight.betaX);
+    expect(poly.betaX).not.toEqual(irisOnly.betaX);
   });
 });

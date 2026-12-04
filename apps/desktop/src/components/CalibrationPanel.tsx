@@ -20,10 +20,12 @@ import {
 import { formatAccuracySummary } from "../gaze/evaluateCalibration";
 import {
   DEFAULT_FIT_CONFIG,
+  FEATURE_SUBSET_CHOICES,
   FIT_LAMBDA_CHOICES,
   formatFitConfig,
   type CalibrationFitConfig,
 } from "../gaze/fitConfig";
+import type { FeatureSubset } from "../gaze/featureMasks";
 import type { BasisKind, CalibrationModelV1, PlaneBounds } from "../gaze/types";
 import type { KeyboardLayout } from "../lib/types";
 import type { FaceFeaturesV1, TrackingMetrics, TrackingState } from "../tracking/types";
@@ -100,6 +102,9 @@ export function CalibrationPanel({
   const [includeExtras, setIncludeExtras] = useState(false);
   const [fitBasis, setFitBasis] = useState<BasisKind>(DEFAULT_FIT_CONFIG.basisKind);
   const [fitLambda, setFitLambda] = useState<number>(DEFAULT_FIT_CONFIG.ridgeLambda);
+  const [fitSubset, setFitSubset] = useState<FeatureSubset>(
+    DEFAULT_FIT_CONFIG.featureSubset,
+  );
   const [displayNote] = useState<string | null>(() => {
     const policy = assessDisplayPolicy();
     return policy.supported ? null : policy.reason;
@@ -147,6 +152,14 @@ export function CalibrationPanel({
     });
   }, [layout, keyboardPlane, metrics.inferenceFps, metrics.latencyMs]);
 
+  useEffect(() => {
+    const w = metrics.cameraWidth;
+    const h = metrics.cameraHeight;
+    sessionRef.current.setCameraFrame(
+      w > 1 && h > 1 ? { widthPx: w, heightPx: h } : null,
+    );
+  }, [metrics.cameraWidth, metrics.cameraHeight]);
+
   const awaitingDisplay = session.awaitingDisplay;
   const currentTargetId = session.current?.id ?? null;
 
@@ -189,12 +202,18 @@ export function CalibrationPanel({
   const trackingLive =
     trackingState === "tracking" || trackingState === "no_face";
 
+  const cameraFrame =
+    metrics.cameraWidth > 1 && metrics.cameraHeight > 1
+      ? { widthPx: metrics.cameraWidth, heightPx: metrics.cameraHeight }
+      : null;
+
   const estimate = estimateGaze({
     features,
     model,
     calibrationPlane,
     keyboardPlane,
     crossWindow: false,
+    cameraFrame,
   });
 
   function refreshSession() {
@@ -202,7 +221,11 @@ export function CalibrationPanel({
   }
 
   function selectedFitConfig(): CalibrationFitConfig {
-    return { basisKind: fitBasis, ridgeLambda: fitLambda };
+    return {
+      basisKind: fitBasis,
+      ridgeLambda: fitLambda,
+      featureSubset: fitSubset,
+    };
   }
 
   function onStart() {
@@ -352,10 +375,30 @@ export function CalibrationPanel({
             ))}
           </select>
         </label>
+        <label className="fit-config-field">
+          <span className="fine-print">Features</span>
+          <select
+            value={fitSubset}
+            disabled={active}
+            onChange={(e) => {
+              const v = e.target.value;
+              setFitSubset(
+                v === "iris" || v === "head" || v === "combined" ? v : "combined",
+              );
+            }}
+            aria-label="Feature subset"
+          >
+            {FEATURE_SUBSET_CHOICES.map((s) => (
+              <option key={s} value={s}>
+                {s === DEFAULT_FIT_CONFIG.featureSubset ? `${s} (default)` : s}
+              </option>
+            ))}
+          </select>
+        </label>
         <p className="fine-print fit-config-note">
-          Applied to the actual fit ({formatFitConfig(selectedFitConfig())}). Run A
-          model-compare scores are exploratory — evaluate a candidate on a fresh Run B
-          validation trial.
+          Applied to the actual fit ({formatFitConfig(selectedFitConfig())}). Pick
+          basis/λ/subset from fit-target CV (eligible folds only). Held-out scores are
+          exploratory — re-validate on a fresh Run B trial.
         </p>
       </div>
 

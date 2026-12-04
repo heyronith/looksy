@@ -73,7 +73,11 @@ function makeBundle() {
     validationSamples: validation,
     calibrationPlane: { left: 0, top: 0, width: 800, height: 450 },
     dataSource: "synthetic_fixture",
-    fitConfig: { basisKind: "polynomial", ridgeLambda: 0.08 },
+    fitConfig: {
+      basisKind: "polynomial",
+      ridgeLambda: 0.08,
+      featureSubset: "combined",
+    },
     nowMs: 1234,
   });
 }

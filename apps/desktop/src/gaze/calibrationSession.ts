@@ -7,6 +7,8 @@ import {
   type CalibrationFitConfig,
 } from "./fitConfig";
 import { fitCalibrationModel, withValidationQuality } from "./fitCalibration";
+import type { FrameSize } from "./frameGeometry";
+import { isUsableFrameSize } from "./frameGeometry";
 import { defaultCalibrationPlan } from "./targets";
 import type {
   AccuracyReport,
@@ -116,6 +118,10 @@ export class CalibrationSession {
   private pointSamples: CollectedSample[] = [];
   private allSamples: CollectedSample[] = [];
   private rejectedForPoint = 0;
+  /** Frames rejected during fit-target collection (never stored in allSamples). */
+  private rejectedTrainTotal = 0;
+  /** Frames rejected during validation-target collection. */
+  private rejectedValidationTotal = 0;
   private message: string | null = null;
   private model: CalibrationModelV1 | null = null;
   private report: AccuracyReport | null = null;
@@ -125,6 +131,8 @@ export class CalibrationSession {
   private frozenPlane: PlaneBounds | null = null;
   private planeDriftWarning = false;
   private accuracyExtras: AccuracyExtras = {};
+  /** Camera frame size for isotropic eye geometry (matches live inference). */
+  private cameraFrame: FrameSize | null = null;
 
   /** Monotonic time when the current target became visible (null until notified). */
   private pointShownAtMs: number | null = null;
@@ -199,6 +207,18 @@ export class CalibrationSession {
     this.accuracyExtras = extras;
   }
 
+  /**
+   * Propagate actual camera frame dimensions so collection uses the same
+   * eye-geometry convention as live `estimateGaze`.
+   */
+  setCameraFrame(frame: FrameSize | null): void {
+    this.cameraFrame = isUsableFrameSize(frame) ? { ...frame! } : null;
+  }
+
+  getCameraFrame(): FrameSize | null {
+    return this.cameraFrame ? { ...this.cameraFrame } : null;
+  }
+
   getSnapshot(): SessionSnapshot {
     const current = this.targets[this.index] ?? null;
     const donePoints = Math.min(this.index, this.targets.length);
@@ -259,6 +279,8 @@ export class CalibrationSession {
     this.pointSamples = [];
     this.allSamples = [];
     this.rejectedForPoint = 0;
+    this.rejectedTrainTotal = 0;
+    this.rejectedValidationTotal = 0;
     this.message = null;
     this.model = null;
     this.report = null;
@@ -266,6 +288,16 @@ export class CalibrationSession {
     this.planeDriftWarning = false;
     this.frozenPlane = { ...this.plane };
     this.beginPoint();
+  }
+
+  private recordReject(): void {
+    this.rejectedForPoint += 1;
+    const target = this.targets[this.index];
+    if (target?.validationOnly || target?.id.startsWith("val-")) {
+      this.rejectedValidationTotal += 1;
+    } else {
+      this.rejectedTrainTotal += 1;
+    }
   }
 
   /**
@@ -339,9 +371,11 @@ export class CalibrationSession {
     }
     this.phase = "point_collecting";
 
-    const extracted = extractGazeFeatures(features);
+    const extracted = extractGazeFeatures(features, {
+      frame: this.cameraFrame,
+    });
     if (!isUsableForCalibration(extracted) || !extracted.vector) {
-      this.rejectedForPoint += 1;
+      this.recordReject();
       if (this.rejectedForPoint >= this.maxRejects) {
         this.failPoint(target, extracted.validity);
       }
@@ -351,7 +385,7 @@ export class CalibrationSession {
     const featureTs = extracted.timestamp_ms;
     // Frame capture time predates settle end (shared monotonic domain).
     if (featureTs < settleEndsAt) {
-      this.rejectedForPoint += 1;
+      this.recordReject();
       if (this.rejectedForPoint >= this.maxRejects) {
         this.failPoint(target, "pre_settle_frame");
       }
@@ -362,7 +396,7 @@ export class CalibrationSession {
       this.lastAcceptedFeatureTs != null &&
       featureTs <= this.lastAcceptedFeatureTs
     ) {
-      this.rejectedForPoint += 1;
+      this.recordReject();
       if (this.rejectedForPoint >= this.maxRejects) {
         this.failPoint(target, "stale_frame");
       }
@@ -385,7 +419,7 @@ export class CalibrationSession {
       }
       motion = Math.sqrt(motion);
       if (motion > this.maxIrisMotion) {
-        this.rejectedForPoint += 1;
+        this.recordReject();
         if (this.rejectedForPoint >= this.maxRejects) {
           this.failPoint(target, "unstable_fixation");
         }
@@ -437,9 +471,16 @@ export class CalibrationSession {
       );
       const planeForReport = this.frozenPlane ?? this.plane;
       const fitConfig = { ...this.fitConfig };
+      const sessionRejected = {
+        train: this.rejectedTrainTotal,
+        validation: this.rejectedValidationTotal,
+      };
       let model = fitCalibrationModel(trainSamples, {
         basisKind: fitConfig.basisKind,
         ridgeLambda: fitConfig.ridgeLambda,
+        featureSubset: fitConfig.featureSubset,
+        rejectedSampleCount:
+          sessionRejected.train + sessionRejected.validation,
       });
       const report = buildAccuracyReport({
         model,
@@ -449,6 +490,7 @@ export class CalibrationSession {
         meanKeyWidthPx: this.accuracyExtras.meanKeyWidthPx ?? null,
         inferenceFps: this.accuracyExtras.inferenceFps,
         inferenceLatencyMs: this.accuracyExtras.inferenceLatencyMs,
+        sessionRejected,
       });
       model = withValidationQuality(model, report.validation.medianNorm);
       this.model = model;

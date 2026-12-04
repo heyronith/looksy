@@ -197,9 +197,11 @@ describe("CalibrationSession plane freeze", () => {
     expect(fast.getSnapshot().fitConfig).toEqual({
       basisKind: "polynomial",
       ridgeLambda: 0.08,
+      featureSubset: "combined",
     });
     expect(fast.getSnapshot().model?.basisKind).toBe("polynomial");
     expect(fast.getSnapshot().model?.ridgeLambda).toBe(0.08);
+    expect(fast.getSnapshot().model?.featureSubset).toBe("combined");
     fast.setPlane({ left: 0, top: 50, width: 640, height: 360 });
     expect(fast.getSnapshot().planeDriftWarning).toBe(true);
     expect(fast.getSnapshot().message).toMatch(/moved after fitting/i);
@@ -245,5 +247,38 @@ describe("CalibrationSession sampling protocol", () => {
     expect(session.getSnapshot().collected).toBe(1);
     expect(session.getSnapshot().phase).toBe("point_failed");
     expect(session.getSnapshot().message).toMatch(/unstable_fixation/);
+  });
+
+  it("reflects session rejects in the accuracy report (not always zero)", () => {
+    let now = 0;
+    const session = new CalibrationSession({
+      samplesPerPoint: 1,
+      settleMs: 0,
+      minSampleSpacingMs: 0,
+      maxIrisMotion: 10,
+      maxRejectsPerPoint: 100,
+      nowMs: () => now,
+      includeExtras: false,
+    });
+    session.setPlane({ left: 0, top: 0, width: 640, height: 360 });
+    session.start();
+    const total = session.getSnapshot().targets.length;
+    for (let i = 0; i < total; i += 1) {
+      now += 1;
+      session.notifyTargetDisplayed(now);
+      now += 1;
+      // One unusable frame per target before the good sample.
+      session.ingestFeatures(null, now);
+      now += 1;
+      session.ingestFeatures(goodFace(now), now);
+    }
+    const snap = session.getSnapshot();
+    expect(snap.phase).toBe("complete");
+    expect(snap.report).not.toBeNull();
+    expect(snap.model?.rejectedSampleCount).toBeGreaterThan(0);
+    const rejected =
+      (snap.report!.train.rejected ?? 0) + (snap.report!.validation.rejected ?? 0);
+    expect(rejected).toBe(total);
+    expect(snap.report!.validation.rejected).toBeGreaterThan(0);
   });
 });

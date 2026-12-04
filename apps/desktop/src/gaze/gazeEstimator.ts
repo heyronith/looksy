@@ -1,5 +1,6 @@
 import { extractGazeFeatures } from "./extractFeatures";
 import { applyModel } from "./fitCalibration";
+import type { FrameSize } from "./frameGeometry";
 import {
   calibrationToSameWindowKeyboard,
   calibrationToSettingsCss,
@@ -48,8 +49,15 @@ export function estimateGaze(options: {
   keyboardPlane: PlaneBounds | null;
   /** When true, refuse keyboard mapping (cross-window). */
   crossWindow?: boolean;
+  /**
+   * Actual camera frame size in pixels. Must match the size used during
+   * calibration collection for consistent eye geometry.
+   */
+  cameraFrame?: FrameSize | null;
 }): GazeEstimate {
-  const sourceFeatures = extractGazeFeatures(options.features);
+  const sourceFeatures = extractGazeFeatures(options.features, {
+    frame: options.cameraFrame,
+  });
   const baseInvalid = (
     reason: string,
   ): GazeEstimate => ({

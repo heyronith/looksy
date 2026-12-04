@@ -63,11 +63,34 @@ Bounds refresh on resize **and** scroll.
   (`mean(key.width) * keyboardPlane.width`). If that measurement is missing →
   **unavailable** (never invent a nominal normalized key width).
 
+## Task 03.6 — Gaze feature correction
+
+- **Gaze-centric iris u/v:** both eyes use image-relative axes (+u right, +v down)
+  so conjugate movements agree in sign. These are **not** physical screen-gaze /
+  optical-axis angles.
+- **Camera aspect:** when tracking metrics expose frame width/height, eye geometry
+  is computed in **pixel-equivalent** coordinates (isotropic). Absent frame size
+  uses an explicit per-axis normalized convention (never `hypot` across mixed
+  axes). Partial eyelid closure floors vertical scale vs eye width; degenerate
+  lids fall back without amplifying noise.
+- **Basis standardization:** expanded ridge features are z-scored from **train
+  rows only**; stats persist on the model; near-zero variance uses an eps floor.
+- **CV selection:** basis / λ / feature subset are ranked by leave-one-fit-target-out
+  CV only. Incomplete candidates (failed/skipped folds) are ineligible. Final
+  `val-*` held-out is never used for selection (exploratory label only). The best
+  eligible candidate is exposed as `selectedCandidate` for the Run B selector.
+- **Feature subset:** iris / head / combined persist on the model and are applied
+  consistently at fit and prediction time.
+- **Feature schema v2:** incompatible saved calibrations are invalidated on load.
+- **Rejection accounting:** session-tracked rejects (not only invalid stored rows)
+  appear in accuracy reports and `rejectedSampleCount`.
+
 ## Task 03.5 — Accuracy diagnostics
 
-Before starting, choose **basis** and **ridge λ** in the Settings panel (default
-**polynomial λ=0.08**). That configuration is applied to the **actual** session
-fit and is labeled in the accuracy report, diagnostics bundle, and export.
+Before starting, choose **basis**, **ridge λ**, and **feature subset** in the
+Settings panel (default **polynomial · λ=0.08 · combined**). That configuration is
+applied to the **actual** session fit and is labeled in the accuracy report,
+diagnostics bundle, and export.
 
 After a calibration completes, the Settings panel shows a **diagnostics** section
 built only from held-out validation residuals (no camera frames recorded):
@@ -77,17 +100,21 @@ built only from held-out validation residuals (no camera frames recorded):
 3. **Geometry / feature hypotheses** — probes for axis swap, mirroring, iris sign
    flips, and left/right eye swaps. A winning hypothesis is a diagnostic signal,
    not an automatic fix.
-4. **Model comparison** — affine vs polynomial ridge plus a small λ sweep on the
-   **same** train/validation split. Treat as **exploratory selection**; evaluate a
-   candidate on a **fresh Run B** validation trial (do not reuse the Run A score).
-5. **Temporal smoothing probe** — per-target causal moving-average (history resets
+4. **Model comparison** — affine vs polynomial × λ × subset grid scored by
+   **fit-target CV** (eligible folds only). Held-out medians are exploratory labels.
+   Apply an eligible candidate via the selector, then evaluate on a **fresh Run B**
+   validation trial.
+5. **Feature ablation / target-grouped CV** — iris/head/combined with fold
+   success/attempt counts; exported in the aggregate JSON.
+6. **Temporal smoothing probe** — per-target causal moving-average (history resets
    at target boundaries). `theoreticalLagMs` ≈ window/2 is filter lag theory, not
    measured processing delay. Fixation-only gains often **do not** transfer to
    continuous swipe decoding.
-6. **Opt-in export** — native macOS Save dialog (Settings window only) writes
-   aggregate statistics (counts, medians, biases, dispersion, model-compare,
-   hypotheses). Success is shown only after the file is written. No video,
-   landmarks, feature vectors, or sample-level `predictions` arrays.
+7. **Opt-in export** — native macOS Save dialog (Settings window only) writes
+   aggregate statistics including `featureSchemaVersion`, `featureAblation`,
+   `targetGroupedCv`, `selectedCandidate`, and CV model-compare rows. Success is
+   shown only after the file is written. No video, landmarks, feature vectors,
+   coefficients, normalization parameters, or sample-level `predictions` arrays.
 
 `dataSource` on the diagnostic bundle is either `session_held_out` (real run) or
 `synthetic_fixture` (CI). Never treat synthetic fixture wins as real-webcam

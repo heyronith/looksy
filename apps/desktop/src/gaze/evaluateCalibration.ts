@@ -93,6 +93,15 @@ export function buildAccuracyReport(options: {
   inferenceFps?: number | null;
   inferenceLatencyMs?: number | null;
   headMovementNote?: string;
+  /**
+   * Session-tracked rejects (frames never stored in sample arrays).
+   * When set, overrides array-derived rejected counts so reports reflect
+   * real collection rejects.
+   */
+  sessionRejected?: {
+    train: number;
+    validation: number;
+  };
 }): AccuracyReport {
   const train = errorsFor(
     options.model,
@@ -112,6 +121,12 @@ export function buildAccuracyReport(options: {
     options.calibrationPlane,
     "center",
   );
+
+  if (options.sessionRejected) {
+    train.rejected = options.sessionRejected.train;
+    validation.rejected = options.sessionRejected.validation;
+    baselineCenter.rejected = options.sessionRejected.validation;
+  }
 
   return {
     train,

@@ -1,10 +1,13 @@
 import type {
   AccuracyReport,
   DiagnosticBundle,
+  FeatureAblationRow,
   GeometryHypothesisResult,
   ModelCompareRow,
   PerTargetErrorSummary,
+  SelectedCandidate,
   SmoothingProbe,
+  TargetGroupedCvSummary,
 } from "./types";
 
 /** Aggregate per-target stats for export — no sample-level predictions. */
@@ -24,10 +27,14 @@ export type DiagnosticExportBundle = {
   schema_version: 1;
   created_at_ms: number;
   dataSource: DiagnosticBundle["dataSource"];
+  featureSchemaVersion: number;
   fitConfig: DiagnosticBundle["fitConfig"];
+  selectedCandidate: SelectedCandidate | null;
   perTarget: PerTargetExportSummary[];
   geometryHypotheses: GeometryHypothesisResult[];
   modelCompare: ModelCompareRow[];
+  featureAblation: FeatureAblationRow[];
+  targetGroupedCv: TargetGroupedCvSummary | null;
   smoothing: SmoothingProbe | null;
   primaryMedianPx: number | null;
   notes: string[];
@@ -71,10 +78,18 @@ export function toExportBundle(diagnostics: DiagnosticBundle): DiagnosticExportB
     schema_version: diagnostics.schema_version,
     created_at_ms: diagnostics.created_at_ms,
     dataSource: diagnostics.dataSource,
+    featureSchemaVersion: diagnostics.featureSchemaVersion,
     fitConfig: { ...diagnostics.fitConfig },
+    selectedCandidate: diagnostics.selectedCandidate
+      ? { ...diagnostics.selectedCandidate }
+      : null,
     perTarget: diagnostics.perTarget.map(stripPredictions),
     geometryHypotheses: diagnostics.geometryHypotheses,
     modelCompare: diagnostics.modelCompare,
+    featureAblation: diagnostics.featureAblation,
+    targetGroupedCv: diagnostics.targetGroupedCv
+      ? { ...diagnostics.targetGroupedCv }
+      : null,
     smoothing: diagnostics.smoothing,
     primaryMedianPx: diagnostics.primaryMedianPx,
     notes: [...diagnostics.notes],
@@ -95,7 +110,7 @@ export function buildDiagnosticExport(options: {
       includes_feature_vectors: false,
       includes_sample_predictions: false,
       note:
-        "Aggregate residuals, biases, dispersion, model-compare rows, and hypothesis scores only — no sample-level predictions.",
+        "Aggregate residuals, biases, dispersion, model-compare / ablation CV rows, and hypothesis scores only — no sample-level predictions, coefficients, or normalization parameters.",
     },
     accuracy: options.accuracy ?? null,
     diagnostics: toExportBundle(options.diagnostics),

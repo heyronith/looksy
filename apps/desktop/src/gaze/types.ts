@@ -11,11 +11,21 @@ import type { FaceFeaturesV1 } from "../tracking/types";
 export const MESH = {
   LEFT_EYE_OUTER: 33,
   LEFT_EYE_INNER: 133,
+  LEFT_EYE_UPPER: 159,
+  LEFT_EYE_LOWER: 145,
   RIGHT_EYE_INNER: 362,
   RIGHT_EYE_OUTER: 263,
+  RIGHT_EYE_UPPER: 386,
+  RIGHT_EYE_LOWER: 374,
   LEFT_IRIS_CENTER: 468,
   RIGHT_IRIS_CENTER: 473,
 } as const;
+
+/**
+ * Bump when feature semantics or FEATURE_NAMES change incompatibly.
+ * Task 03.6: gaze-centric iris u/v (+u right, +v down) + basis standardization.
+ */
+export const FEATURE_SCHEMA_VERSION = 2 as const;
 
 export type Point2 = { x: number; y: number };
 
@@ -83,19 +93,37 @@ export type CollectedSample = {
 
 export type BasisKind = "affine" | "polynomial";
 
+export type FeatureSubsetId = "iris" | "head" | "combined";
+
+/** Train-only mean/std for expanded basis columns (persisted with the model). */
+export type FeatureNormV1 = {
+  mean: number[];
+  std: number[];
+  eps: number;
+};
+
 export type CalibrationModelV1 = {
   schema_version: 1;
   created_at_ms: number;
+  /**
+   * Feature representation version. Must match FEATURE_SCHEMA_VERSION to load.
+   * Missing / mismatched → storage invalidates the save.
+   */
+  featureSchemaVersion: number;
   /** Ridge regularization strength used at fit time. */
   ridgeLambda: number;
   /** Which feature expansion was used to fit beta. */
   basisKind: BasisKind;
+  /** Feature channel subset used at fit / apply time. */
+  featureSubset: FeatureSubsetId;
   /** Expanded feature names (bias + basis). */
   basisNames: string[];
   /** Coefficients for screen/calibration-plane x and y. */
   betaX: number[];
   betaY: number[];
   featureNames: readonly string[];
+  /** Standardization of expanded basis from training rows only. */
+  featureNorm: FeatureNormV1;
   trainPointCount: number;
   trainSampleCount: number;
   rejectedSampleCount: number;
@@ -220,9 +248,56 @@ export type ModelCompareRow = {
   id: string;
   basisKind: BasisKind;
   ridgeLambda: number;
-  validationMedianPx: number | null;
-  validationP90Px: number | null;
+  featureSubset: FeatureSubsetId;
+  /** Fit-target leave-one-out CV median — used for selection. */
+  cvMedianPx: number | null;
+  cvP90Px: number | null;
+  foldsAttempted: number;
+  foldsSucceeded: number;
+  /** True only when all attempted folds succeeded. */
+  eligible: boolean;
+  /**
+   * Exploratory held-out median — NOT used for selection.
+   * Labeled for diagnostics only.
+   */
+  heldOutMedianPx: number | null;
+  heldOutP90Px: number | null;
   trainRmse: number;
+  note: string;
+};
+
+export type FeatureAblationRow = {
+  id: FeatureSubsetId;
+  label: string;
+  /** Target-grouped CV median error on fit targets (not final validation). */
+  cvMedianPx: number | null;
+  foldsAttempted: number;
+  foldsSucceeded: number;
+  eligible: boolean;
+  /** Held-out final validation median (separate from CV selection). */
+  heldOutMedianPx: number | null;
+  note: string;
+};
+
+export type TargetGroupedCvSummary = {
+  foldsAttempted: number;
+  foldsSucceeded: number;
+  /** foldsSucceeded / foldsAttempted (0 when none attempted). */
+  foldCoverage: number;
+  medianPx: number | null;
+  p90Px: number | null;
+  note: string;
+};
+
+/** Executable configuration chosen from fit-target CV. */
+export type SelectedCandidate = {
+  id: string;
+  basisKind: BasisKind;
+  ridgeLambda: number;
+  featureSubset: FeatureSubsetId;
+  cvMedianPx: number;
+  foldsSucceeded: number;
+  foldsAttempted: number;
   note: string;
 };
 
@@ -243,14 +318,20 @@ export type DiagnosticBundle = {
   created_at_ms: number;
   /** Explicitly marks that numbers may be synthetic or real — set by caller. */
   dataSource: "synthetic_fixture" | "session_held_out";
+  featureSchemaVersion: number;
   /** Configuration used for the primary fitted model in this session. */
   fitConfig: {
     basisKind: BasisKind;
     ridgeLambda: number;
+    featureSubset: FeatureSubsetId;
   };
+  /** Best eligible CV candidate (may differ from the session's applied fitConfig). */
+  selectedCandidate: SelectedCandidate | null;
   perTarget: PerTargetErrorSummary[];
   geometryHypotheses: GeometryHypothesisResult[];
   modelCompare: ModelCompareRow[];
+  featureAblation: FeatureAblationRow[];
+  targetGroupedCv: TargetGroupedCvSummary | null;
   smoothing: SmoothingProbe | null;
   primaryMedianPx: number | null;
   notes: string[];
