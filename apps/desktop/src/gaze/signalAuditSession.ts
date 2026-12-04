@@ -155,12 +155,7 @@ export class SignalAuditSession {
 
   setPlane(plane: PlaneBounds): AuditSessionSnapshot {
     this.plane = plane;
-    if (
-      this.frozenPlane &&
-      (this.phase === "settling" ||
-        this.phase === "point_collecting" ||
-        this.phase === "analyzing")
-    ) {
+    if (this.frozenPlane && this.geometryGuardActive()) {
       if (planesDiffer(this.frozenPlane, plane, this.planeMoveTolerancePx)) {
         return this.invalidate(
           "Calibration plane moved during audit — session invalidated. Restart required.",
@@ -177,9 +172,7 @@ export class SignalAuditSession {
   setCameraFrame(frame: FrameSize | null): AuditSessionSnapshot {
     const usable = isUsableFrameSize(frame) ? { ...frame! } : null;
     this.liveCameraFrame = usable;
-    const active =
-      this.phase === "settling" || this.phase === "point_collecting";
-    if (this.frozenCameraFrame && active) {
+    if (this.frozenCameraFrame && this.geometryGuardActive()) {
       if (!usable) {
         return this.invalidate(
           "Camera frame lost during audit — session invalidated. Restart required.",
@@ -270,30 +263,31 @@ export class SignalAuditSession {
 
   start(): AuditSessionSnapshot {
     this.clearRaw();
+    this.clearFrozenGeometry();
     this.auditSeed =
       this.seedOverride != null
         ? this.seedOverride
         : freshAuditSeed(this.nowMs());
     this.targets = signalAuditPlan({ seed: this.auditSeed });
     this.index = 0;
-    this.pointSamples = [];
-    this.allRaw = [];
     this.rejectByTarget = new Map();
     this.rejectedForPoint = 0;
     this.pointRejectReasons = {};
     this.message = null;
     this.audit = null;
     this.pointRender = null;
-    this.frozenPlane = { ...this.plane };
-    this.frozenKeyboardPlane = this.keyboardPlane
-      ? { ...this.keyboardPlane }
-      : null;
+    this.pointShownAtMs = null;
     if (!isUsableFrameSize(this.liveCameraFrame)) {
-      this.phase = "point_failed";
+      // Not retryable: retryPoint must not collect under unknown geometry.
+      this.phase = "idle";
       this.message =
         "Signal audit requires a known camera frame size. Start tracking first.";
       return this.getSnapshot();
     }
+    this.frozenPlane = { ...this.plane };
+    this.frozenKeyboardPlane = this.keyboardPlane
+      ? { ...this.keyboardPlane }
+      : null;
     this.frozenCameraFrame = { ...this.liveCameraFrame! };
     this.beginPoint();
     return this.getSnapshot();
@@ -317,6 +311,7 @@ export class SignalAuditSession {
 
   /**
    * Recoverable point failure only. Geometry invalidation is terminal.
+   * Requires known frozen + live camera dimensions before collecting again.
    */
   retryPoint(): AuditSessionSnapshot {
     if (this.phase === "invalidated") {
@@ -327,13 +322,25 @@ export class SignalAuditSession {
     if (this.phase !== "point_failed") {
       return this.getSnapshot();
     }
-    // Keep cumulative rejectByTarget; only reset the in-progress attempt.
-    this.pointSamples = [];
+    if (
+      !this.frozenPlane ||
+      !isUsableFrameSize(this.frozenCameraFrame) ||
+      !isUsableFrameSize(this.liveCameraFrame)
+    ) {
+      return this.invalidate(
+        "Camera or plane geometry unknown during retry — session invalidated. Restart required.",
+      );
+    }
+    if (framesDiffer(this.frozenCameraFrame!, this.liveCameraFrame!)) {
+      return this.invalidate(
+        "Camera frame size changed before retry — geometry freeze violated. Restart required.",
+      );
+    }
+    // Keep cumulative rejectByTarget + completed allRaw; discard attempt state.
+    this.discardInProgressPointObservations();
     this.rejectedForPoint = 0;
     this.pointRejectReasons = {};
     this.message = null;
-    this.lastAcceptedFeatureTs = null;
-    this.lastAcceptedFace = null;
     this.pointShownAtMs = null;
     this.pointRender = null;
     this.phase = "settling";
@@ -474,15 +481,27 @@ export class SignalAuditSession {
   }
 
   hasRawObservations(): boolean {
-    return this.allRaw.length > 0 || this.pointSamples.length > 0;
+    return (
+      this.allRaw.length > 0 ||
+      this.pointSamples.length > 0 ||
+      this.lastAcceptedFace != null
+    );
+  }
+
+  /** Geometry must stay frozen across collection, recoverable failure, and analyze. */
+  private geometryGuardActive(): boolean {
+    return (
+      this.phase === "settling" ||
+      this.phase === "point_collecting" ||
+      this.phase === "point_failed" ||
+      this.phase === "analyzing"
+    );
   }
 
   private beginPoint(): void {
-    this.pointSamples = [];
+    this.discardInProgressPointObservations();
     this.rejectedForPoint = 0;
     this.pointRejectReasons = {};
-    this.lastAcceptedFeatureTs = null;
-    this.lastAcceptedFace = null;
     this.pointShownAtMs = null;
     this.pointRender = null;
     this.phase = "settling";
@@ -510,6 +529,8 @@ export class SignalAuditSession {
 
   private failPoint(target: CalibrationTarget, reason: string): void {
     this.flushPointRejects(target.id);
+    // Discard incomplete attempt observations; keep completed allRaw for retry.
+    this.discardInProgressPointObservations();
     this.phase = "point_failed";
     this.message = `Audit point ${target.id} failed (${reason}). Retry when fixation is stable.`;
   }
@@ -519,9 +540,6 @@ export class SignalAuditSession {
     this.phase = "invalidated";
     this.pointShownAtMs = null;
     this.pointRender = null;
-    this.pointSamples = [];
-    this.lastAcceptedFeatureTs = null;
-    this.lastAcceptedFace = null;
     this.message = message;
     return this.getSnapshot();
   }
@@ -555,8 +573,23 @@ export class SignalAuditSession {
     }
   }
 
+  /** Drop incomplete per-point samples + last accepted face; keep completed allRaw. */
+  private discardInProgressPointObservations(): void {
+    this.pointSamples = [];
+    this.lastAcceptedFeatureTs = null;
+    this.lastAcceptedFace = null;
+  }
+
+  private clearFrozenGeometry(): void {
+    this.frozenPlane = null;
+    this.frozenCameraFrame = null;
+    this.frozenKeyboardPlane = null;
+  }
+
   private clearRaw(): void {
     this.allRaw = [];
     this.pointSamples = [];
+    this.lastAcceptedFeatureTs = null;
+    this.lastAcceptedFace = null;
   }
 }

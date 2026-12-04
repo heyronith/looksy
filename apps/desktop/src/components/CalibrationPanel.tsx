@@ -10,6 +10,7 @@ import {
   SignalAuditSession,
   type AuditSessionSnapshot,
 } from "../gaze/signalAuditSession";
+import { measureTargetAgainstFrozenPlane } from "../gaze/signalAudit";
 import { estimateGaze } from "../gaze/gazeEstimator";
 import {
   assessDisplayPolicy,
@@ -235,29 +236,32 @@ export function CalibrationPanel({
     const id = requestAnimationFrame(() => {
       if (runMode === "audit") {
         const clock = auditRef.current.clock();
+        const frozen = auditRef.current.getSnapshot().frozenPlane;
         const planeEl = planeRef.current;
         const targetEl = planeEl?.querySelector(
           ".calibration-target.is-current",
         ) as HTMLElement | null;
         let measurement = null;
-        if (planeEl && targetEl) {
-          const pr = planeEl.getBoundingClientRect();
+        if (frozen && targetEl) {
           const tr = targetEl.getBoundingClientRect();
-          if (pr.width > 1 && pr.height > 1) {
-            measurement = {
-              measuredCenterNorm: {
-                x: (tr.left + tr.width / 2 - pr.left) / pr.width,
-                y: (tr.top + tr.height / 2 - pr.top) / pr.height,
-              },
-              measuredRectCss: {
-                left: tr.left,
-                top: tr.top,
-                width: tr.width,
-                height: tr.height,
-              },
-              acknowledgementKind: "raf_ack" as const,
-            };
-          }
+          const live = planeEl?.getBoundingClientRect() ?? null;
+          measurement = measureTargetAgainstFrozenPlane({
+            frozenPlane: frozen,
+            targetRect: {
+              left: tr.left,
+              top: tr.top,
+              width: tr.width,
+              height: tr.height,
+            },
+            livePlaneRect: live
+              ? {
+                  left: live.left,
+                  top: live.top,
+                  width: live.width,
+                  height: live.height,
+                }
+              : null,
+          });
         }
         setAuditSession(
           auditRef.current.notifyTargetDisplayed(clock(), measurement),

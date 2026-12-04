@@ -6,6 +6,7 @@ import { isFitEligibleTargetId } from "./fitCalibration";
 import { percentile } from "./linalg";
 import {
   analyzeSignalAudit,
+  measureTargetAgainstFrozenPlane,
   type RawAuditObservation,
 } from "./signalAudit";
 import {
@@ -16,6 +17,27 @@ import {
 import { SignalAuditSession } from "./signalAuditSession";
 import { axisErrorsFromPredictions } from "./signalStats";
 import { MESH, type FaceFeaturesV1 } from "./types";
+
+function measuredRender(
+  x: number,
+  y: number,
+  plane = { left: 0, top: 0, width: 640, height: 360 },
+) {
+  return {
+    measuredCenterNorm: { x, y },
+    measuredRectCss: {
+      left: plane.left + x * plane.width - 7,
+      top: plane.top + y * plane.height - 7,
+      width: 14,
+      height: 14,
+    },
+    frozenPlaneUsed: { ...plane },
+    livePlaneRectCss: { ...plane },
+    planeRectDeltaPx: 0,
+    measurementStatus: "measured" as const,
+    acknowledgementKind: "raf_ack" as const,
+  };
+}
 
 function meshForGaze(uBias: number, vBias: number, t = 1): FaceFeaturesV1 {
   const face = Array.from({ length: 478 }, () => ({ x: 0.5, y: 0.5 }));
@@ -80,6 +102,10 @@ function makeRawFromPlan(
             y: target.y + (opts?.mismatch ? 0.02 : 0),
           },
           measuredRectCss: { left: 10, top: 10, width: 14, height: 14 },
+          frozenPlaneUsed: { left: 0, top: 0, width: 800, height: 450 },
+          livePlaneRectCss: { left: 0, top: 0, width: 800, height: 450 },
+          planeRectDeltaPx: 0,
+          measurementStatus: "measured",
           acknowledgementKind: "raf_ack",
         },
         face,
@@ -250,11 +276,7 @@ describe("Task 03.7 signal audit review corrections", () => {
     session.setCameraFrame({ widthPx: 1280, heightPx: 720 });
     session.start();
     now += 1;
-    session.notifyTargetDisplayed(now, {
-      measuredCenterNorm: { x: 0.1, y: 0.1 },
-      measuredRectCss: { left: 0, top: 0, width: 14, height: 14 },
-      acknowledgementKind: "raf_ack",
-    });
+    session.notifyTargetDisplayed(now, measuredRender(0.1, 0.1));
     const snap = session.setCameraFrame(null);
     expect(snap.phase).toBe("invalidated");
     expect(session.hasRawObservations()).toBe(false);
@@ -352,11 +374,7 @@ describe("Task 03.7 signal audit review corrections", () => {
     for (let i = 0; i < total; i += 1) {
       now += 1;
       const cur = session.getSnapshot().current!;
-      session.notifyTargetDisplayed(now, {
-        measuredCenterNorm: { x: cur.x, y: cur.y },
-        measuredRectCss: { left: 0, top: 0, width: 14, height: 14 },
-        acknowledgementKind: "raf_ack",
-      });
+      session.notifyTargetDisplayed(now, measuredRender(cur.x, cur.y));
       now += 1;
       session.ingestFeatures(meshForGaze(cur.x - 0.5, cur.y - 0.5, now), now);
     }
@@ -364,6 +382,150 @@ describe("Task 03.7 signal audit review corrections", () => {
     expect(session.getSnapshot().audit?.auditSeed).toBe(7);
     expect(session.hasRawObservations()).toBe(false);
     void centered;
+  });
+
+  it("start without camera frame stays idle (not retryable point_failed)", () => {
+    let now = 0;
+    const session = new SignalAuditSession({
+      samplesPerPoint: 2,
+      settleMs: 0,
+      nowMs: () => now,
+      auditSeed: 3,
+    });
+    session.setPlane({ left: 0, top: 0, width: 640, height: 360 });
+    const snap = session.start();
+    expect(snap.phase).toBe("idle");
+    expect(snap.frozenCameraFrame).toBeNull();
+    expect(snap.frozenPlane).toBeNull();
+    // retry must not unlock collection under unknown geometry
+    const retry = session.retryPoint();
+    expect(retry.phase).toBe("idle");
+    session.setCameraFrame({ widthPx: 1280, heightPx: 720 });
+    const started = session.start();
+    expect(started.phase).toBe("settling");
+    expect(started.frozenCameraFrame).toEqual({
+      widthPx: 1280,
+      heightPx: 720,
+    });
+  });
+
+  it("invalidates on geometry loss/change during point_failed before retry", () => {
+    let now = 0;
+    const session = new SignalAuditSession({
+      samplesPerPoint: 8,
+      maxRejectsPerPoint: 2,
+      settleMs: 0,
+      minSampleSpacingMs: 0,
+      maxIrisMotion: 10,
+      nowMs: () => now,
+      auditSeed: 5,
+    });
+    session.setPlane({ left: 0, top: 0, width: 640, height: 360 });
+    session.setCameraFrame({ widthPx: 1280, heightPx: 720 });
+    session.start();
+    now += 1;
+    session.notifyTargetDisplayed(now, measuredRender(0.1, 0.1));
+    now += 10;
+    session.ingestFeatures(null, now);
+    now += 10;
+    session.ingestFeatures(null, now);
+    expect(session.getSnapshot().phase).toBe("point_failed");
+    expect(session.hasRawObservations()).toBe(false);
+
+    const lost = session.setCameraFrame(null);
+    expect(lost.phase).toBe("invalidated");
+    expect(session.retryPoint().phase).toBe("invalidated");
+  });
+
+  it("invalidates on plane move during point_failed", () => {
+    let now = 0;
+    const session = new SignalAuditSession({
+      samplesPerPoint: 8,
+      maxRejectsPerPoint: 2,
+      settleMs: 0,
+      minSampleSpacingMs: 0,
+      maxIrisMotion: 10,
+      nowMs: () => now,
+      auditSeed: 6,
+    });
+    session.setPlane({ left: 0, top: 0, width: 640, height: 360 });
+    session.setCameraFrame({ widthPx: 1280, heightPx: 720 });
+    session.start();
+    now += 1;
+    session.notifyTargetDisplayed(now, measuredRender(0.2, 0.2));
+    now += 10;
+    session.ingestFeatures(null, now);
+    now += 10;
+    session.ingestFeatures(null, now);
+    expect(session.getSnapshot().phase).toBe("point_failed");
+    const moved = session.setPlane({ left: 40, top: 0, width: 640, height: 360 });
+    expect(moved.phase).toBe("invalidated");
+  });
+
+  it("normalizes target measurement against frozen plane, not live", () => {
+    const frozen = { left: 100, top: 50, width: 800, height: 450 };
+    const live = { left: 120, top: 60, width: 800, height: 450 };
+    // Target painted at intended (0.25, 0.5) of frozen plane.
+    const cx = frozen.left + 0.25 * frozen.width;
+    const cy = frozen.top + 0.5 * frozen.height;
+    const m = measureTargetAgainstFrozenPlane({
+      frozenPlane: frozen,
+      targetRect: { left: cx - 7, top: cy - 7, width: 14, height: 14 },
+      livePlaneRect: live,
+    });
+    expect(m).not.toBeNull();
+    expect(m!.measuredCenterNorm.x).toBeCloseTo(0.25, 5);
+    expect(m!.measuredCenterNorm.y).toBeCloseTo(0.5, 5);
+    expect(m!.planeRectDeltaPx).toBeGreaterThan(20);
+    // Live-normalized coords would be wrong:
+    const liveNormX = (cx - live.left) / live.width;
+    expect(liveNormX).not.toBeCloseTo(0.25, 2);
+  });
+
+  it("marks missing measurements and refuses clean-protocol claim", () => {
+    const { raw, targets } = makeRawFromPlan(19);
+    for (const o of raw) {
+      o.render = null;
+    }
+    const bundle = analyzeSignalAudit({
+      raw,
+      targets,
+      frozenPlane: { left: 0, top: 0, width: 800, height: 450 },
+      frozenCameraFrame: { widthPx: 1280, heightPx: 720 },
+      rejectTallies: [],
+      auditSeed: 19,
+      dataSource: "synthetic_fixture",
+    });
+    expect(
+      bundle.protocol.points.every((p) => p.measurementStatus === "missing"),
+    ).toBe(true);
+    expect(
+      bundle.protocol.notes.some((n) =>
+        n.includes("cannot claim clean DOM positioning"),
+      ),
+    ).toBe(true);
+    expect(
+      bundle.defectHypothesisNotes.some((n) =>
+        n.includes("lack rendered-target measurements"),
+      ),
+    ).toBe(true);
+  });
+
+  it("export deep-clones nested aggregates away from live audit", () => {
+    const { raw, targets } = makeRawFromPlan(23);
+    const bundle = analyzeSignalAudit({
+      raw,
+      targets,
+      frozenPlane: { left: 0, top: 0, width: 800, height: 450 },
+      frozenCameraFrame: { widthPx: 1280, heightPx: 720 },
+      rejectTallies: [],
+      auditSeed: 23,
+      dataSource: "synthetic_fixture",
+    });
+    const exported = allowlistSignalAudit(bundle);
+    expect(exported.protocol).not.toBe(bundle.protocol);
+    exported.protocol.notes.push("mutated-export-only");
+    expect(bundle.protocol.notes).not.toContain("mutated-export-only");
   });
 
   it("analysis failure yields invalidated (not retryable point_failed)", () => {

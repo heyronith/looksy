@@ -40,6 +40,52 @@ import type {
 /** Weak |correlation| threshold on the *intended* axis only. */
 export const WEAK_CORR_THRESHOLD = 0.3;
 
+/**
+ * Normalize a painted target against the **frozen** plane rect (not the live
+ * plane). Live plane is recorded only to quantify freeze drift.
+ */
+export function measureTargetAgainstFrozenPlane(options: {
+  frozenPlane: PlaneBounds;
+  targetRect: { left: number; top: number; width: number; height: number };
+  livePlaneRect?: {
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+  } | null;
+}): TargetRenderMeasurement | null {
+  const fp = options.frozenPlane;
+  if (!(fp.width > 1) || !(fp.height > 1)) return null;
+  const tr = options.targetRect;
+  const live = options.livePlaneRect ?? null;
+  let planeRectDeltaPx: number | null = null;
+  if (live) {
+    planeRectDeltaPx = Math.hypot(
+      live.left - fp.left,
+      live.top - fp.top,
+      live.width - fp.width,
+      live.height - fp.height,
+    );
+  }
+  return {
+    measuredCenterNorm: {
+      x: (tr.left + tr.width / 2 - fp.left) / fp.width,
+      y: (tr.top + tr.height / 2 - fp.top) / fp.height,
+    },
+    measuredRectCss: {
+      left: tr.left,
+      top: tr.top,
+      width: tr.width,
+      height: tr.height,
+    },
+    frozenPlaneUsed: { ...fp },
+    livePlaneRectCss: live ? { ...live } : null,
+    planeRectDeltaPx,
+    measurementStatus: "measured",
+    acknowledgementKind: "raf_ack",
+  };
+}
+
 export type RawAuditObservation = {
   targetId: string;
   target: { x: number; y: number };
@@ -243,7 +289,7 @@ function buildProtocol(options: {
     const render = first?.render ?? null;
     let positionMismatchNorm: number | null = null;
     let positionMismatchPx: number | null = null;
-    if (render) {
+    if (render?.measurementStatus === "measured") {
       const dx = render.measuredCenterNorm.x - t.x;
       const dy = render.measuredCenterNorm.y - t.y;
       positionMismatchNorm = Math.hypot(dx, dy);
@@ -267,8 +313,11 @@ function buildProtocol(options: {
       visitOrder: order[t.id] ?? 0,
       intended: { x: t.x, y: t.y },
       measuredCenterNorm: render?.measuredCenterNorm ?? null,
+      measurementStatus:
+        render?.measurementStatus === "measured" ? "measured" : "missing",
       positionMismatchNorm,
       positionMismatchPx,
+      planeRectDeltaPx: render?.planeRectDeltaPx ?? null,
       revisitOf: t.revisitOf ?? null,
       displayedAtMs: first?.displayedAtMs ?? null,
       settleEndsAtMs: settleEnds,
@@ -292,14 +341,33 @@ function buildProtocol(options: {
     };
   });
 
+  const missingMeasurements = points.filter(
+    (p) => p.measurementStatus === "missing",
+  ).length;
+  const planeDeltas = points
+    .map((p) => p.planeRectDeltaPx)
+    .filter((d): d is number => d != null);
+  const maxPlaneDeltaPx = planeDeltas.length ? Math.max(...planeDeltas) : null;
+
   const notes = [
     "All audit timestamps use one monotonic clock domain (session nowMs / feature timestamp_ms).",
     "Target display acknowledgement is rAF-based — not physical photon presentation.",
     "Collection uses an extractor-independent gate; v1/v2/minimal validity is tallied separately.",
+    "Rendered-target centers are normalized against the frozen plane rect, not the live plane.",
     options.frozenCameraFrame
       ? `Camera geometry frozen at ${options.frozenCameraFrame.widthPx}×${options.frozenCameraFrame.heightPx}px.`
       : "Camera frame size was unknown at audit start.",
   ];
+  if (missingMeasurements > 0) {
+    notes.push(
+      `Rendered-target measurement missing for ${missingMeasurements}/${points.length} point(s); protocol cannot claim clean DOM positioning.`,
+    );
+  }
+  if (maxPlaneDeltaPx != null && maxPlaneDeltaPx > 2) {
+    notes.push(
+      `Live plane drifted from frozen plane (max Δ=${maxPlaneDeltaPx.toFixed(1)} px); mismatch uses frozen rect.`,
+    );
+  }
 
   return {
     clockDomain: "monotonic",
@@ -821,6 +889,11 @@ export function analyzeSignalAudit(options: {
   ) {
     defectHypothesisNotes.push(
       `Protocol suspect: median rendered-target mismatch ${protocol.medianPositionMismatchPx.toFixed(1)} px vs intended.`,
+    );
+  }
+  if (protocol.points.some((p) => p.measurementStatus === "missing")) {
+    defectHypothesisNotes.push(
+      "Protocol suspect: one or more points lack rendered-target measurements; no clean protocol claim.",
     );
   }
   if (!protocol.cameraFreezeEnforced) {

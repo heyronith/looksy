@@ -59,6 +59,11 @@ export const SIGNAL_AUDIT_EXPORT_KEYS = [
   "notes",
 ] as const;
 
+/** Deep-clone allowlisted nested aggregates (no shared references to live audit). */
+function cloneAggregate<T>(value: T): T {
+  return structuredClone(value);
+}
+
 export function allowlistSignalAudit(
   audit: SignalAuditBundle,
 ): SignalAuditExportV1["audit"] {
@@ -67,13 +72,13 @@ export function allowlistSignalAudit(
     created_at_ms: audit.created_at_ms,
     dataSource: audit.dataSource,
     auditSeed: audit.auditSeed,
-    collectionGate: audit.collectionGate,
+    collectionGate: cloneAggregate(audit.collectionGate),
     visitOrder: { ...audit.visitOrder },
-    protocol: audit.protocol,
-    correlations: audit.correlations,
-    estimators: audit.estimators,
-    rejectionCoverage: audit.rejectionCoverage,
-    drift: audit.drift,
+    protocol: cloneAggregate(audit.protocol),
+    correlations: cloneAggregate(audit.correlations),
+    estimators: cloneAggregate(audit.estimators),
+    rejectionCoverage: cloneAggregate(audit.rejectionCoverage),
+    drift: cloneAggregate(audit.drift),
     weakAxisNotes: [...audit.weakAxisNotes],
     defectHypothesisNotes: [...audit.defectHypothesisNotes],
     notes: [...audit.notes],

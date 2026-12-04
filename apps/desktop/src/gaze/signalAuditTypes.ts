@@ -7,6 +7,18 @@ import type { PlaneBounds } from "./types";
 export type TargetRenderMeasurement = {
   measuredCenterNorm: { x: number; y: number };
   measuredRectCss: { left: number; top: number; width: number; height: number };
+  /** Plane used for normalization — must be the session frozen rect. */
+  frozenPlaneUsed: PlaneBounds;
+  /** Live plane CSS rect at ack, for drift vs freeze reporting. */
+  livePlaneRectCss: {
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+  } | null;
+  /** Hypotenuse of live−frozen plane rect deltas (px). */
+  planeRectDeltaPx: number | null;
+  measurementStatus: "measured";
   acknowledgementKind: "raf_ack";
 };
 
@@ -15,8 +27,10 @@ export type ProtocolPointAudit = {
   visitOrder: number;
   intended: { x: number; y: number };
   measuredCenterNorm: { x: number; y: number } | null;
+  measurementStatus: "measured" | "missing";
   positionMismatchNorm: number | null;
   positionMismatchPx: number | null;
+  planeRectDeltaPx: number | null;
   revisitOf: string | null;
   displayedAtMs: number | null;
   settleEndsAtMs: number | null;
