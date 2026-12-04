@@ -3,6 +3,7 @@ import { ridgeRegression, rmse } from "./linalg";
 import {
   FEATURE_NAMES,
   QUALITY_THRESHOLDS,
+  type BasisKind,
   type CalibrationModelV1,
   type CalibrationQuality,
   type CollectedSample,
@@ -11,6 +12,7 @@ import {
 
 export type FitOptions = {
   ridgeLambda?: number;
+  basisKind?: BasisKind;
   nowMs?: number;
 };
 
@@ -26,24 +28,19 @@ export function qualityFromMedianNorm(medianNorm: number | null): CalibrationQua
 }
 
 /**
- * Fit a regularized polynomial mapping from gaze features → calibration-plane
- * normalized coordinates. This is per-user personalization via ridge regression,
- * not neural-network training.
+ * Fit a regularized mapping from gaze features → calibration-plane coordinates.
+ * CPU ridge regression — not neural-network training.
  */
 export function fitCalibrationModel(
   samples: CollectedSample[],
   options: FitOptions = {},
 ): CalibrationModelV1 {
   const ridgeLambda = options.ridgeLambda ?? 0.08;
-  const train = usable(samples.filter((s) => !s.targetId.startsWith("val-")));
-  // Also accept explicit validationOnly flag
+  const basisKind: BasisKind = options.basisKind ?? "polynomial";
   const trainFiltered = usable(
-    samples.filter((s) => {
-      // Prefer id prefix; callers should mark validation targets accordingly.
-      return !s.targetId.startsWith("val-");
-    }),
+    samples.filter((s) => !s.targetId.startsWith("val-")),
   );
-  const rows = trainFiltered.length ? trainFiltered : train;
+  const rows = trainFiltered;
   const rejected = samples.length - usable(samples).length;
 
   if (rows.length < 6) {
@@ -58,7 +55,7 @@ export function fitCalibrationModel(
   let basisNames: string[] = [];
 
   for (const row of rows) {
-    const expanded = expandBasis(row.features.vector!);
+    const expanded = expandBasis(row.features.vector!, basisKind);
     basisNames = expanded.names;
     phi.push(expanded.values);
     yx.push(row.target.x);
@@ -81,6 +78,7 @@ export function fitCalibrationModel(
     schema_version: 1,
     created_at_ms: options.nowMs ?? Date.now(),
     ridgeLambda,
+    basisKind,
     basisNames,
     betaX,
     betaY,
@@ -97,7 +95,8 @@ export function applyModel(
   model: CalibrationModelV1,
   vector: number[],
 ): Point2 {
-  const { values } = expandBasis(vector);
+  const kind = model.basisKind ?? "polynomial";
+  const { values } = expandBasis(vector, kind);
   return {
     x: predictFromBasis(values, model.betaX),
     y: predictFromBasis(values, model.betaY),

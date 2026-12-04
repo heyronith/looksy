@@ -26,6 +26,10 @@ export function loadCalibrationLocally(
     if (!Array.isArray(parsed.model.betaX) || !Array.isArray(parsed.model.betaY)) {
       return null;
     }
+    // Older saves may omit basisKind — treat as polynomial.
+    if (!parsed.model.basisKind) {
+      parsed.model.basisKind = "polynomial";
+    }
     return parsed;
   } catch {
     return null;

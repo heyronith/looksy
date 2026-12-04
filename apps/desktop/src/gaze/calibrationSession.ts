@@ -1,6 +1,11 @@
+import { buildDiagnosticBundle } from "./buildDiagnostics";
 import { monotonicNow } from "./clock";
 import { extractGazeFeatures, isUsableForCalibration } from "./extractFeatures";
 import { buildAccuracyReport } from "./evaluateCalibration";
+import {
+  DEFAULT_FIT_CONFIG,
+  type CalibrationFitConfig,
+} from "./fitConfig";
 import { fitCalibrationModel, withValidationQuality } from "./fitCalibration";
 import { defaultCalibrationPlan } from "./targets";
 import type {
@@ -8,6 +13,7 @@ import type {
   CalibrationModelV1,
   CalibrationTarget,
   CollectedSample,
+  DiagnosticBundle,
   FaceFeaturesV1,
   PlaneBounds,
 } from "./types";
@@ -36,6 +42,9 @@ export type SessionSnapshot = {
   message: string | null;
   model: CalibrationModelV1 | null;
   report: AccuracyReport | null;
+  diagnostics: DiagnosticBundle | null;
+  /** Fit configuration that will be / was used for this session. */
+  fitConfig: CalibrationFitConfig;
   progress: number;
   /** Plane frozen at session start; null when idle. */
   frozenPlane: PlaneBounds | null;
@@ -63,6 +72,8 @@ export type CalibrationSessionOptions = {
    * notifyTargetDisplayed / ingestFeatures (default: monotonicNow / performance.now).
    */
   nowMs?: () => number;
+  /** Ridge basis/λ for the actual session fit (default polynomial λ=0.08). */
+  fitConfig?: CalibrationFitConfig;
 };
 
 type AccuracyExtras = {
@@ -108,6 +119,8 @@ export class CalibrationSession {
   private message: string | null = null;
   private model: CalibrationModelV1 | null = null;
   private report: AccuracyReport | null = null;
+  private diagnostics: DiagnosticBundle | null = null;
+  private fitConfig: CalibrationFitConfig = { ...DEFAULT_FIT_CONFIG };
   private plane: PlaneBounds = { left: 0, top: 0, width: 800, height: 450 };
   private frozenPlane: PlaneBounds | null = null;
   private planeDriftWarning = false;
@@ -126,9 +139,19 @@ export class CalibrationSession {
     this.maxIrisMotion = options.maxIrisMotion ?? 0.1;
     this.planeMoveTolerancePx = options.planeMoveTolerancePx ?? 2;
     this.nowMs = options.nowMs ?? monotonicNow;
+    this.fitConfig = { ...(options.fitConfig ?? DEFAULT_FIT_CONFIG) };
     this.targets = defaultCalibrationPlan({
       includeExtras: options.includeExtras ?? false,
     });
+  }
+
+  /** Ridge basis/λ applied at finish(); default remains polynomial λ=0.08. */
+  setFitConfig(config: CalibrationFitConfig): void {
+    this.fitConfig = { ...config };
+  }
+
+  getFitConfig(): CalibrationFitConfig {
+    return { ...this.fitConfig };
   }
 
   /** Current monotonic clock (same domain as settle/display). */
@@ -214,15 +237,23 @@ export class CalibrationSession {
       message: this.message,
       model: this.model,
       report: this.report,
+      diagnostics: this.diagnostics,
+      fitConfig: { ...this.fitConfig },
       progress: this.targets.length ? donePoints / this.targets.length : 0,
       frozenPlane: this.frozenPlane ? { ...this.frozenPlane } : null,
       planeDriftWarning: this.planeDriftWarning,
     };
   }
 
-  start(options?: { includeExtras?: boolean }): void {
+  start(options?: {
+    includeExtras?: boolean;
+    fitConfig?: CalibrationFitConfig;
+  }): void {
     if (options?.includeExtras != null) {
       this.targets = defaultCalibrationPlan({ includeExtras: options.includeExtras });
+    }
+    if (options?.fitConfig) {
+      this.fitConfig = { ...options.fitConfig };
     }
     this.index = 0;
     this.pointSamples = [];
@@ -231,6 +262,7 @@ export class CalibrationSession {
     this.message = null;
     this.model = null;
     this.report = null;
+    this.diagnostics = null;
     this.planeDriftWarning = false;
     this.frozenPlane = { ...this.plane };
     this.beginPoint();
@@ -404,7 +436,11 @@ export class CalibrationSession {
         s.targetId.startsWith("val-"),
       );
       const planeForReport = this.frozenPlane ?? this.plane;
-      let model = fitCalibrationModel(trainSamples);
+      const fitConfig = { ...this.fitConfig };
+      let model = fitCalibrationModel(trainSamples, {
+        basisKind: fitConfig.basisKind,
+        ridgeLambda: fitConfig.ridgeLambda,
+      });
       const report = buildAccuracyReport({
         model,
         trainSamples,
@@ -417,6 +453,15 @@ export class CalibrationSession {
       model = withValidationQuality(model, report.validation.medianNorm);
       this.model = model;
       this.report = report;
+      this.diagnostics = buildDiagnosticBundle({
+        model,
+        trainSamples,
+        validationSamples,
+        calibrationPlane: planeForReport,
+        meanKeyWidthPx: this.accuracyExtras.meanKeyWidthPx ?? null,
+        dataSource: "session_held_out",
+        fitConfig,
+      });
       this.phase = "complete";
       this.pointShownAtMs = null;
       this.message =
