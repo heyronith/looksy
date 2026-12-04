@@ -82,7 +82,7 @@ describe("headPoseGeometry (Task 03.10)", () => {
     expectPoseClose(pose, { yaw, pitch, roll }, 1e-4);
   });
 
-  it("rejects malformed matrices", () => {
+  it("rejects malformed and degenerate matrices", () => {
     expect(matrixToHeadPose(undefined)).toBeNull();
     expect(matrixToHeadPose(null)).toBeNull();
     expect(matrixToHeadPose({ data: [] })).toBeNull();
@@ -121,6 +121,26 @@ describe("headPoseGeometry (Task 03.10)", () => {
       }),
     ).toBeNull();
     expect(readRotation3x3({ rows: 2, columns: 2, data: [1, 0, 0, 1] })).toBeNull();
+    // Near-zero / collapsed rotation (det ≈ 0).
+    expect(
+      matrixToHeadPose(
+        facialMatrixFromRotation3x3([
+          [0.01, 0, 0],
+          [0, 0.01, 0],
+          [0, 0, 0.01],
+        ]),
+      ),
+    ).toBeNull();
+    // Strongly non-orthogonal columns.
+    expect(
+      matrixToHeadPose(
+        facialMatrixFromRotation3x3([
+          [1, 0.9, 0],
+          [0, 1, 0],
+          [0, 0, 1],
+        ]),
+      ),
+    ).toBeNull();
   });
 
   it("does not cyclically mislabel axes like the pre-03.10 formula", () => {

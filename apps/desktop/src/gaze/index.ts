@@ -55,3 +55,11 @@ export {
 } from "./headPoseCompensation";
 export * from "./headPoseSession";
 export * from "./headPoseExport";
+export * from "./fullScreenFeasibilityTargets";
+export * from "./fullScreenFeasibilityTypes";
+export {
+  analyzeFullScreenFeasibility,
+  pxToVisualDegrees,
+} from "./fullScreenFeasibility";
+export * from "./fullScreenFeasibilitySession";
+export * from "./fullScreenFeasibilityExport";

@@ -44,9 +44,58 @@ export function columnMajorIndex(
   return col * rows + row;
 }
 
+/** Pose-convention id embedded in Task 03.11+ exports. */
+export const POSE_CONVENTION_VERSION =
+  "yxz_v1_mediapipe_tasks_vision_0.10.21" as const;
+
+/** Minimum |det(R)| and column norms for a usable rotation. */
+export const MIN_ROTATION_DET = 0.5;
+export const MIN_COLUMN_NORM = 0.5;
+export const MAX_COLUMN_DOT = 0.35;
+
+function columnNorm(r: number[][], col: number): number {
+  return Math.hypot(r[0]![col]!, r[1]![col]!, r[2]![col]!);
+}
+
+function columnDot(r: number[][], a: number, b: number): number {
+  return (
+    r[0]![a]! * r[0]![b]! + r[1]![a]! * r[1]![b]! + r[2]![a]! * r[2]![b]!
+  );
+}
+
+function det3(r: number[][]): number {
+  return (
+    r[0]![0]! * (r[1]![1]! * r[2]![2]! - r[1]![2]! * r[2]![1]!) -
+    r[0]![1]! * (r[1]![0]! * r[2]![2]! - r[1]![2]! * r[2]![0]!) +
+    r[0]![2]! * (r[1]![0]! * r[2]![1]! - r[1]![1]! * r[2]![0]!)
+  );
+}
+
+/**
+ * Reject degenerate / non-orthonormal 3×3 blocks (near-zero det, collapsed
+ * columns, or strongly non-orthogonal axes).
+ */
+export function isUsableRotation3x3(r: number[][]): boolean {
+  if (r.length !== 3 || r.some((row) => row.length !== 3)) return false;
+  for (const row of r) {
+    for (const v of row) {
+      if (!Number.isFinite(v)) return false;
+    }
+  }
+  const d = Math.abs(det3(r));
+  if (!(d >= MIN_ROTATION_DET)) return false;
+  for (let c = 0; c < 3; c += 1) {
+    if (!(columnNorm(r, c) >= MIN_COLUMN_NORM)) return false;
+  }
+  if (Math.abs(columnDot(r, 0, 1)) > MAX_COLUMN_DOT) return false;
+  if (Math.abs(columnDot(r, 0, 2)) > MAX_COLUMN_DOT) return false;
+  if (Math.abs(columnDot(r, 1, 2)) > MAX_COLUMN_DOT) return false;
+  return true;
+}
+
 /**
  * Read the 3×3 rotation from a MediaPipe facial transformation matrix.
- * Returns null when dimensions/data are missing or non-finite.
+ * Returns null when dimensions/data are missing, non-finite, or degenerate.
  */
 export function readRotation3x3(
   matrix: FacialTransformMatrix | null | undefined,
@@ -69,6 +118,7 @@ export function readRotation3x3(
       r[row]![col] = v;
     }
   }
+  if (!isUsableRotation3x3(r)) return null;
   return r;
 }
 

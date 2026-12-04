@@ -108,6 +108,24 @@ After Task 03.8 (better median, poor temporal stability), use **Start head-pose*
 `test-*`, `late-*`, `revisit-*`, and `val-*` never enter fitting or feature norm.
 No λ sweep and no adaptive correction from validation labels.
 
+## Task 03.11 — Full-screen gaze feasibility
+
+Use **Start fullscreen feasibility** after entering physical display width/height
+(mm) and viewing distance (mm):
+
+1. Start tracking so camera WxH is known.
+2. The Settings window enters borderless fullscreen; the fixation plane covers the
+   intended keyboard operating area (full viewport).
+3. Geometry freeze: window position/size, DPR, camera resolution — any change
+   invalidates the session (full restart).
+4. Complete 10s iris jitter/drift fixations at three positions, then pose-diverse
+   train/test (achieved yaw/pitch verified), late neutral, and untouched `val-*`.
+5. Review UV-only vs UV+yaw/pitch (same train), errors in px / degrees / key widths,
+   and per-fixation summaries. Export aggregate JSON only.
+
+Exports include `poseConventionVersion` (`yxz_v1_mediapipe_tasks_vision_0.10.21`).
+No λ sweep / neural training / Task 04.
+
 ## Task 03.10 — Head-pose geometry correction
 
 Corrected Euler extraction from MediaPipe’s column-major facial transformation

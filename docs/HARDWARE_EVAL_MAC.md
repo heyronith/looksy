@@ -89,6 +89,14 @@ Do **not** pick a new λ from model-compare. Instead:
 4. Tilt ear to shoulder — roll should dominate.
 5. Confirm no cloud calls; offline assets only.
 
+## Task 03.11 — Fullscreen gaze feasibility
+
+1. Measure display width/height (mm) and viewing distance; enter in Settings.
+2. Start tracking; click **Start fullscreen feasibility**.
+3. Hold 10s fixations for jitter/drift; follow pose cues (verify Orientation check).
+4. Export aggregate JSON. Confirm geometry invalidates if window/DPR/camera changes.
+5. No Task 04 / NN / cloud.
+
 ## Run B — second Mac evaluation (same conditions)
 
 Purpose: compare baseline vs a **candidate** basis/λ chosen from Run A’s
