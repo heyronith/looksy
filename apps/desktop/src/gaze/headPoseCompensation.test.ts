@@ -79,10 +79,10 @@ function poseForBlock(
       return { yaw: 0, pitch: -14 };
     case "train_yaw_left":
     case "test_yaw_left":
-      return { yaw: -16, pitch: 0 };
+      return { yaw: 16, pitch: 0 };
     case "train_yaw_right":
     case "test_yaw_right":
-      return { yaw: 16, pitch: 0 };
+      return { yaw: -16, pitch: 0 };
     default:
       return { yaw: 0, pitch: 0 };
   }

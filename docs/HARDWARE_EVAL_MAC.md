@@ -95,7 +95,8 @@ Do **not** pick a new λ from model-compare. Instead:
 2. Start tracking; **Start fullscreen feasibility** (native fullscreen only).
 3. Wait for prepare→freeze; use in-overlay Cancel/Retry; hold ≥10s jitter (5 sites).
 4. **Signed smoke:** confirm chin up/down and yaw left/right match Orientation
-   check signs (chin up → −pitch, chin down → +pitch; yaw left → −yaw). Remap if
+   check signs (chin up → −pitch, chin down → +pitch; turn left → +yaw, turn
+   right → −yaw). Hardware-verified 2026-12-04 on M4 MacBook Air. Remap if
    mirrored before the full trial.
 5. Export aggregate JSON. Confirm restore after invalidate/cancel. No Task 04 / NN.
 

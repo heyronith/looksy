@@ -22,7 +22,12 @@ import {
   buildAngularGeometryContext,
 } from "./physicalDisplayGeometry";
 import { evaluateFullscreenFreezeReady } from "../lib/fullscreenLifecycle";
-import { POSE_CONVENTION_VERSION } from "../tracking/headPoseGeometry";
+import {
+  composeYxzDegrees,
+  facialMatrixFromRotation3x3,
+  matrixToHeadPose,
+  POSE_CONVENTION_VERSION,
+} from "../tracking/headPoseGeometry";
 import { MESH, type FaceFeaturesV1 } from "./types";
 
 function meshForGaze(
@@ -70,13 +75,13 @@ function meshForGaze(
   };
 }
 
-/** Geometry-derived signs: pitch_up → −pitch, pitch_down → +pitch. */
+/** Geometry-derived signs: pitch_up → −pitch; turn left → +yaw. */
 function poseForBlock(blockId: string | null | undefined) {
   if (!blockId) return { yaw: 0, pitch: 0 };
   if (blockId.includes("pitch_up")) return { yaw: 0, pitch: -14 };
   if (blockId.includes("pitch_down")) return { yaw: 0, pitch: 14 };
-  if (blockId.includes("yaw_left")) return { yaw: -16, pitch: 0 };
-  if (blockId.includes("yaw_right")) return { yaw: 16, pitch: 0 };
+  if (blockId.includes("yaw_left")) return { yaw: 16, pitch: 0 };
+  if (blockId.includes("yaw_right")) return { yaw: -16, pitch: 0 };
   return { yaw: 0, pitch: 0 };
 }
 
@@ -168,6 +173,36 @@ describe("Task 03.11 fullscreen gaze feasibility", () => {
   it("uses geometry-derived pitch signs (up = negative pitch)", () => {
     expect(expectedPoseForBlock("train_pitch_up").sign).toBe(-1);
     expect(expectedPoseForBlock("train_pitch_down").sign).toBe(1);
+  });
+
+  it("pose cue signs match anatomy from composeYxzDegrees nose direction", () => {
+    // Pure rotations; nose = R·(0,0,1). +x ⇒ subject's left (unmirrored);
+    // −y ⇒ chin down.
+    const cases: Array<{
+      kind: "pitch_up" | "pitch_down" | "yaw_left" | "yaw_right";
+      yaw: number;
+      pitch: number;
+      anatomic: "left" | "right" | "chin_up" | "chin_down";
+    }> = [
+      { kind: "yaw_left", yaw: 15, pitch: 0, anatomic: "left" },
+      { kind: "yaw_right", yaw: -15, pitch: 0, anatomic: "right" },
+      { kind: "pitch_down", yaw: 0, pitch: 15, anatomic: "chin_down" },
+      { kind: "pitch_up", yaw: 0, pitch: -15, anatomic: "chin_up" },
+    ];
+    for (const c of cases) {
+      const R = composeYxzDegrees(c.yaw, c.pitch, 0);
+      const noseX = R[0]![0]! * 0 + R[0]![1]! * 0 + R[0]![2]! * 1;
+      const noseY = R[1]![0]! * 0 + R[1]![1]! * 0 + R[1]![2]! * 1;
+      if (c.anatomic === "left") expect(noseX).toBeGreaterThan(0);
+      if (c.anatomic === "right") expect(noseX).toBeLessThan(0);
+      if (c.anatomic === "chin_down") expect(noseY).toBeLessThan(0);
+      if (c.anatomic === "chin_up") expect(noseY).toBeGreaterThan(0);
+      const pose = matrixToHeadPose(facialMatrixFromRotation3x3(R));
+      expect(pose).not.toBeNull();
+      const axis = c.kind.startsWith("yaw") ? pose!.yaw : pose!.pitch;
+      const derivedSign = (Math.sign(axis) || 0) as 1 | -1 | 0;
+      expect(expectedPoseForBlock(`train_${c.kind}`).sign).toBe(derivedSign);
+    }
   });
 
   it("ray-based angular error uses both axes and differs off-center", () => {
@@ -385,6 +420,85 @@ describe("Task 03.11 fullscreen gaze feasibility", () => {
     );
     expect(session.getSnapshot().frozenWindow?.fullscreen).toBe(true);
     expect(session.hasRawObservations()).toBe(false);
+  });
+
+  it("accepts +yaw and rejects −yaw with wrong-direction on train_yaw_left", () => {
+    let now = 0;
+    const session = new FullScreenFeasibilitySession({
+      // Keep >1 so an accepted frame leaves poseFeedback before point completes.
+      samplesPerPoint: 2,
+      settleMs: 0,
+      minSampleSpacingMs: 0,
+      maxIrisMotion: 10,
+      poseVerifyMinAbsDeltaDeg: 6,
+      nowMs: () => now,
+      experimentSeed: 11,
+      physicalDisplay: physical,
+    });
+    session.setPlane(frozenDisplay.plane);
+    session.setCameraFrame({ widthPx: 1280, heightPx: 720 });
+    session.beginPreparing();
+    session.commitStart({
+      frozenWindow: frozenDisplay.window,
+      frozenPlane: frozenDisplay.plane,
+      devicePixelRatio: 2,
+    });
+
+    const advanceToYawLeft = () => {
+      while (true) {
+        const snap = session.getSnapshot();
+        const cur = snap.current;
+        if (!cur) throw new Error("session ended before train_yaw_left");
+        if (cur.blockId === "train_yaw_left") return cur;
+        now += 1;
+        session.notifyTargetDisplayed(now);
+        const need = session.getSnapshot().needed;
+        for (let k = 0; k < need; k += 1) {
+          now += isJitterBlockId(cur.blockId) ? 300 : 1;
+          session.ingestFeatures(
+            meshForGaze(
+              cur.x - 0.5,
+              cur.y - 0.5,
+              now,
+              poseForBlock(cur.blockId),
+            ),
+            now,
+          );
+        }
+      }
+    };
+
+    const yawLeft = advanceToYawLeft();
+    expect(yawLeft.blockId).toBe("train_yaw_left");
+    now += 1;
+    session.notifyTargetDisplayed(now);
+
+    now += 1;
+    let snap = session.ingestFeatures(
+      meshForGaze(yawLeft.x - 0.5, yawLeft.y - 0.5, now, {
+        yaw: -8,
+        pitch: 0,
+      }),
+      now,
+    );
+    expect(snap.current?.id).toBe(yawLeft.id);
+    expect(snap.poseFeedback?.primaryOk).toBe(false);
+    expect(snap.poseFeedback?.message).toBe(
+      "Wrong direction — turn left (Δyaw -8.0°)",
+    );
+
+    now += 1;
+    snap = session.ingestFeatures(
+      meshForGaze(yawLeft.x - 0.5, yawLeft.y - 0.5, now, {
+        yaw: 8,
+        pitch: 0,
+      }),
+      now,
+    );
+    expect(snap.current?.id).toBe(yawLeft.id);
+    expect(snap.poseFeedback?.primaryOk).toBe(true);
+    expect(snap.poseFeedback?.message).toMatch(/^Pose ok/);
+    expect(snap.collected).toBe(1);
   });
 
   it("invalidates when window geometry drifts (incl. inner size)", () => {

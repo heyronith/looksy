@@ -799,6 +799,32 @@ export class FullScreenFeasibilitySession {
     const secondaryOk =
       Math.abs(secondary) <= expected.maxSecondaryAbsDeg &&
       Math.abs(dRoll) <= expected.maxRollAbsDeg;
+    const plainCue =
+      expected.kind === "yaw_left"
+        ? "turn left"
+        : expected.kind === "yaw_right"
+          ? "turn right"
+          : expected.kind === "pitch_up"
+            ? "chin up"
+            : expected.kind === "pitch_down"
+              ? "chin down"
+              : expected.kind;
+    let message: string;
+    if (primaryOk && secondaryOk) {
+      message = `Pose ok Δyaw ${dYaw.toFixed(1)} Δpitch ${dPitch.toFixed(1)}`;
+    } else if (
+      Math.sign(primary) !== expected.sign &&
+      Math.abs(primary) >= 2
+    ) {
+      message = `Wrong direction — ${plainCue} (Δ${expected.primaryAxis} ${primary.toFixed(1)}°)`;
+    } else if (
+      Math.sign(primary) === expected.sign &&
+      Math.abs(primary) < min
+    ) {
+      message = `Need ${(min - Math.abs(primary)).toFixed(1)}° more ${expected.primaryAxis}`;
+    } else {
+      message = `Need ${expected.kind}: |Δ${expected.primaryAxis}|≥${min} sign ${expected.sign} (got ${primary.toFixed(1)}); secondary/roll within tol`;
+    }
     this.poseFeedback = {
       expectedKind: expected.kind,
       hasBaseline: true,
@@ -807,9 +833,7 @@ export class FullScreenFeasibilitySession {
       deltaRoll: dRoll,
       primaryOk,
       secondaryOk,
-      message: primaryOk && secondaryOk
-        ? `Pose ok Δyaw ${dYaw.toFixed(1)} Δpitch ${dPitch.toFixed(1)}`
-        : `Need ${expected.kind}: |Δ${expected.primaryAxis}|≥${min} sign ${expected.sign} (got ${primary.toFixed(1)}); secondary/roll within tol`,
+      message,
     };
     return primaryOk && secondaryOk;
   }
