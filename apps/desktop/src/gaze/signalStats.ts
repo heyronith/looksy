@@ -1,6 +1,6 @@
-import { median } from "./linalg";
+import { median, percentile } from "./linalg";
 
-/** Pearson correlation; null if undefined (constant / too few points). */
+/** Pearson correlation; null if unavailable (constant / too few points). */
 export function pearson(xs: number[], ys: number[]): number | null {
   const n = Math.min(xs.length, ys.length);
   if (n < 3) return null;
@@ -54,15 +54,14 @@ export function axisErrorsFromPredictions(
   const absDy = rows.map((r) => Math.abs(r.dyPx));
   const hyp = rows.map((r) => Math.hypot(r.dxPx, r.dyPx));
   const mean = (xs: number[]) => xs.reduce((a, b) => a + b, 0) / xs.length;
-  const sorted = [...hyp].sort((a, b) => a - b);
-  const p90 = sorted[Math.min(sorted.length - 1, Math.floor(0.9 * (sorted.length - 1)))];
   return {
     medianAbsDxPx: median(absDx),
     medianAbsDyPx: median(absDy),
     signedBiasDxPx: mean(rows.map((r) => r.dxPx)),
     signedBiasDyPx: mean(rows.map((r) => r.dyPx)),
     medianPx: median(hyp),
-    p90Px: p90 ?? null,
+    // Same nearest-rank helper as evaluateCalibration / minimal iris.
+    p90Px: percentile(hyp, 90),
     n: rows.length,
   };
 }

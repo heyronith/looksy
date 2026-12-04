@@ -36,9 +36,8 @@ function revisitTarget(
 /**
  * Task 03.7 audit plan:
  * - Shuffle 9 fit targets (seeded).
- * - Interleave revisits of distinct locations through the session,
- *   including after validation — avoids confounding location with order.
- * - Validation targets stay held-out; revisits never enter fit/norm.
+ * - Interleave revisits only **after** their source first visit (every seed).
+ * - Include revisits after validation; never put revisits/val in fit/norm.
  */
 export function signalAuditPlan(options?: {
   seed?: number;
@@ -48,7 +47,6 @@ export function signalAuditPlan(options?: {
   const fit = shuffleInPlace([...ninePointTargets()], rand);
   const vals = [...validationTargets()];
 
-  // Three geometrically distinct revisit sources from the shuffled fit list.
   const center =
     fit.find((t) => Math.abs(t.x - 0.5) < 1e-9 && Math.abs(t.y - 0.5) < 1e-9) ??
     fit[4]!;
@@ -65,26 +63,67 @@ export function signalAuditPlan(options?: {
   const r1 = revisitTarget(cornerA, 1);
   const r2 = revisitTarget(center, 2);
   const r3 = revisitTarget(cornerB, 3);
-  const r4 = revisitTarget(cornerA, 4); // same location as r1, late in session
+  const r4 = revisitTarget(cornerA, 4);
 
-  // Blocks: early fit → revisit → mid fit → revisit → late fit →
-  // partial val → revisit → remaining val → late revisit.
-  const a = fit.slice(0, 3);
-  const b = fit.slice(3, 6);
-  const c = fit.slice(6);
-  return [
-    ...a,
-    r1,
-    ...b,
-    r2,
-    ...c,
-    vals[0]!,
-    vals[1]!,
-    r3,
-    vals[2]!,
-    vals[3]!,
-    r4,
-  ];
+  const plan: CalibrationTarget[] = [];
+  const seen = new Set<string>();
+  let fitEmitted = 0;
+  let insertedR1 = false;
+  let insertedR2 = false;
+
+  const flushEarlyRevisits = () => {
+    if (!insertedR1 && seen.has(cornerA.id) && fitEmitted >= 3) {
+      plan.push(r1);
+      insertedR1 = true;
+    }
+    if (!insertedR2 && seen.has(center.id) && fitEmitted >= 6) {
+      plan.push(r2);
+      insertedR2 = true;
+    }
+  };
+
+  for (const t of fit) {
+    plan.push(t);
+    seen.add(t.id);
+    fitEmitted += 1;
+    flushEarlyRevisits();
+  }
+  // Sources are all emitted; ensure early revisits exist before validation.
+  if (!insertedR1) {
+    plan.push(r1);
+    insertedR1 = true;
+  }
+  if (!insertedR2) {
+    plan.push(r2);
+    insertedR2 = true;
+  }
+
+  plan.push(vals[0]!, vals[1]!, r3, vals[2]!, vals[3]!, r4);
+
+  // Invariant: every revisit appears after its source.
+  const indexOf = (id: string) => plan.findIndex((t) => t.id === id);
+  for (const t of plan) {
+    if (!t.revisitOf) continue;
+    const src = indexOf(t.revisitOf);
+    const rev = indexOf(t.id);
+    if (src < 0 || rev < 0 || src >= rev) {
+      throw new Error(
+        `Audit plan invariant violated: revisit ${t.id} before source ${t.revisitOf}`,
+      );
+    }
+  }
+  return plan;
+}
+
+/** Visit order metadata for export (1-based presentation index). */
+export function visitOrderMap(
+  targets: CalibrationTarget[],
+): Record<string, number> {
+  const out: Record<string, number> = {};
+  targets.forEach((t, i) => {
+    out[t.id] = i + 1;
+  });
+  return out;
 }
 
 export function isRevisitTargetId(id: string): boolean {
@@ -93,4 +132,9 @@ export function isRevisitTargetId(id: string): boolean {
 
 export function isValidationTargetId(id: string): boolean {
   return id.startsWith("val-");
+}
+
+/** New seed per session; tests inject explicitly. */
+export function freshAuditSeed(nowMs: number = Date.now()): number {
+  return (Math.floor(nowMs) ^ (Math.floor(Math.random() * 0xffffffff) >>> 0)) >>> 0;
 }

@@ -49,8 +49,15 @@ export function SignalAuditPanel({ audit }: Props) {
       </h3>
       <p className="panel-copy">
         Controlled diagnostic — not a λ sweep. Source:{" "}
-        <strong>{audit.dataSource}</strong> · seed {audit.auditSeed}. Camera freeze:{" "}
-        {audit.protocol.cameraFreezeEnforced ? "yes" : "no"}.
+        <strong>{audit.dataSource}</strong> · recorded seed{" "}
+        <strong>{audit.auditSeed}</strong> · collection gate{" "}
+        {audit.collectionGate}. Camera freeze:{" "}
+        {audit.protocol.cameraFreezeEnforced ? "yes" : "no"}. Median target
+        mismatch:{" "}
+        {audit.protocol.medianPositionMismatchPx == null
+          ? "—"
+          : `${audit.protocol.medianPositionMismatchPx.toFixed(1)} px`}
+        .
       </p>
 
       <h4 className="diag-heading">Estimator comparison (held-out)</h4>

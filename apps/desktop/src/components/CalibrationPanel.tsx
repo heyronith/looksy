@@ -81,8 +81,9 @@ const emptyAudit: AuditSessionSnapshot = {
   progress: 0,
   frozenPlane: null,
   frozenCameraFrame: null,
-  auditSeed: 307,
+  auditSeed: 0,
   rawObservationCount: 0,
+  requiresRestart: false,
 };
 
 function observeBounds(
@@ -125,7 +126,6 @@ export function CalibrationPanel({
       samplesPerPoint: 8,
       settleMs: 600,
       minSampleSpacingMs: 80,
-      auditSeed: 307,
     }),
   );
   const [session, setSession] = useState<SessionSnapshot>(emptySession);
@@ -170,14 +170,17 @@ export function CalibrationPanel({
     return observeBounds(el, (bounds) => {
       setCalibrationPlane(bounds);
       sessionRef.current.setPlane(bounds);
-      auditRef.current.setPlane(bounds);
+      setAuditSession(auditRef.current.setPlane(bounds));
     });
   }, []);
 
   useEffect(() => {
     const planeEl = resolveKeyboardPlaneElement(keyboardHostEl);
     if (!planeEl) return;
-    return observeBounds(planeEl, setKeyboardPlane);
+    return observeBounds(planeEl, (bounds) => {
+      setKeyboardPlane(bounds);
+      auditRef.current.setKeyboardPlane(bounds);
+    });
   }, [keyboardHostEl, layout]);
 
   useEffect(() => {
@@ -195,8 +198,30 @@ export function CalibrationPanel({
     const h = metrics.cameraHeight;
     const frame = w > 1 && h > 1 ? { widthPx: w, heightPx: h } : null;
     sessionRef.current.setCameraFrame(frame);
-    auditRef.current.setCameraFrame(frame);
+    setAuditSession(auditRef.current.setCameraFrame(frame));
   }, [metrics.cameraWidth, metrics.cameraHeight]);
+
+  // Cancel audit and clear volatile raw if tracking stops.
+  useEffect(() => {
+    if (trackingState === "tracking" || trackingState === "no_face") return;
+    if (runMode !== "audit") return;
+    const phase = auditRef.current.getSnapshot().phase;
+    if (
+      phase === "settling" ||
+      phase === "point_collecting" ||
+      phase === "point_failed" ||
+      phase === "analyzing"
+    ) {
+      setAuditSession(auditRef.current.dispose());
+    }
+  }, [trackingState, runMode]);
+
+  useEffect(() => {
+    const audit = auditRef.current;
+    return () => {
+      audit.dispose();
+    };
+  }, []);
 
   const activeUi =
     runMode === "audit" ? auditSession : session;
@@ -204,13 +229,39 @@ export function CalibrationPanel({
   const currentTargetId = activeUi.current?.id ?? null;
 
   // Mark target displayed after paint; settling uses the session monotonic clock.
+  // Audit measures DOM center vs frozen plane (rAF ack ≠ physical presentation).
   useEffect(() => {
     if (!awaitingDisplay || !currentTargetId) return;
     const id = requestAnimationFrame(() => {
       if (runMode === "audit") {
         const clock = auditRef.current.clock();
-        auditRef.current.notifyTargetDisplayed(clock());
-        setAuditSession(auditRef.current.getSnapshot());
+        const planeEl = planeRef.current;
+        const targetEl = planeEl?.querySelector(
+          ".calibration-target.is-current",
+        ) as HTMLElement | null;
+        let measurement = null;
+        if (planeEl && targetEl) {
+          const pr = planeEl.getBoundingClientRect();
+          const tr = targetEl.getBoundingClientRect();
+          if (pr.width > 1 && pr.height > 1) {
+            measurement = {
+              measuredCenterNorm: {
+                x: (tr.left + tr.width / 2 - pr.left) / pr.width,
+                y: (tr.top + tr.height / 2 - pr.top) / pr.height,
+              },
+              measuredRectCss: {
+                left: tr.left,
+                top: tr.top,
+                width: tr.width,
+                height: tr.height,
+              },
+              acknowledgementKind: "raf_ack" as const,
+            };
+          }
+        }
+        setAuditSession(
+          auditRef.current.notifyTargetDisplayed(clock(), measurement),
+        );
       } else {
         const clock = sessionRef.current.clock();
         sessionRef.current.notifyTargetDisplayed(clock());
@@ -361,6 +412,8 @@ export function CalibrationPanel({
         session.phase === "point_collecting" ||
         session.phase === "point_failed" ||
         session.phase === "fitting";
+
+  const auditNeedsRestart = auditSession.phase === "invalidated";
 
   const planeTargets =
     runMode === "audit" && (active || auditSession.targets.length)
@@ -564,9 +617,16 @@ export function CalibrationPanel({
         </label>
       </div>
       <p className="fine-print">
-        Signal audit freezes camera geometry, randomizes/revisits targets, and
-        compares v1 vs v2 features under the same regression — no λ sweep.
+        Signal audit freezes camera geometry, randomizes/revisits targets
+        (seed recorded), and compares v1 vs v2 under the same regression — no λ
+        sweep. Geometry invalidation requires a full restart.
       </p>
+      {auditNeedsRestart ? (
+        <p className="error-text" role="alert">
+          {auditSession.message ??
+            "Signal audit invalidated — click Start signal audit to restart."}
+        </p>
+      ) : null}
 
       {planeMessage ? (
         <p

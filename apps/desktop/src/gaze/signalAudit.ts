@@ -1,4 +1,4 @@
-import { isValidationTargetId } from "./auditTargets";
+import { isValidationTargetId, visitOrderMap } from "./auditTargets";
 import { extractGazeFeatures } from "./extractFeatures";
 import { extractGazeFeaturesV1 } from "./extractFeaturesV1";
 import {
@@ -7,11 +7,11 @@ import {
   isFitEligibleTargetId,
 } from "./fitCalibration";
 import type { FrameSize } from "./frameGeometry";
+import { median } from "./linalg";
 import {
   evaluateMinimalIrisAffine,
   extractMinimalIris,
   fitMinimalIrisAffine,
-  type MinimalIrisFeatures,
   type MinimalIrisVariant,
 } from "./minimalIrisAffine";
 import {
@@ -27,6 +27,7 @@ import type {
   ProtocolPointAudit,
   RejectionCoverageCompare,
   SignalAuditBundle,
+  TargetRenderMeasurement,
 } from "./signalAuditTypes";
 import type {
   CalibrationTarget,
@@ -36,22 +37,20 @@ import type {
   PlaneBounds,
 } from "./types";
 
-/** Weak |correlation| threshold (heuristic — not optical-gaze proof). */
+/** Weak |correlation| threshold on the *intended* axis only. */
 export const WEAK_CORR_THRESHOLD = 0.3;
 
 export type RawAuditObservation = {
   targetId: string;
   target: { x: number; y: number };
   revisitOf: string | null;
-  /** Monotonic display timestamp. */
   displayedAtMs: number;
-  /** Monotonic accept timestamp (session clock). */
+  settleEndsAtMs: number;
   acceptedAtMs: number;
-  /** Feature timestamp_ms from the frame (same monotonic domain). */
   featureTimestampMs: number;
+  render: TargetRenderMeasurement | null;
   /** Volatile only — never export. */
   face: FaceFeaturesV1;
-  rejectReasonBeforeAccept?: string;
 };
 
 export type PointRejectTally = {
@@ -74,25 +73,20 @@ function toCollected(
 function coverage(
   raw: RawAuditObservation[],
   extract: (f: FaceFeaturesV1) => GazeFeatureSample,
-): RejectionCoverageCompare & { samples: CollectedSample[] } {
-  const samples: CollectedSample[] = [];
+  extractor: RejectionCoverageCompare["extractor"],
+): RejectionCoverageCompare {
   let accepted = 0;
   let rejected = 0;
   for (const o of raw) {
     const feat = extract(o.face);
-    if (feat.validity === "valid" && feat.vector) {
-      accepted += 1;
-      samples.push(toCollected(o, feat));
-    } else {
-      rejected += 1;
-    }
+    if (feat.validity === "valid" && feat.vector) accepted += 1;
+    else rejected += 1;
   }
   return {
-    extractor: "v2",
+    extractor,
     acceptedCount: accepted,
     rejectedCount: rejected,
     acceptRate: raw.length ? accepted / raw.length : 0,
-    samples,
   };
 }
 
@@ -152,51 +146,53 @@ function correlationsFor(
   samples: CollectedSample[],
   channelIndex: number,
   channelName: string,
+  intendedAxis: "x" | "y",
 ): CorrelationBlock {
-  const frames: Array<{
+  const framesX: Array<{
     targetId: string;
     feature: number;
     targetAxis: number;
-    axis: "x" | "y";
+  }> = [];
+  const framesY: Array<{
+    targetId: string;
+    feature: number;
+    targetAxis: number;
   }> = [];
   for (const s of samples) {
     if (!isFitEligibleTargetId(s.targetId) || !s.features.vector) continue;
     const f = s.features.vector[channelIndex]!;
-    frames.push({
-      targetId: s.targetId,
-      feature: f,
-      targetAxis: s.target.x,
-      axis: "x",
-    });
-    frames.push({
-      targetId: s.targetId,
-      feature: f,
-      targetAxis: s.target.y,
-      axis: "y",
-    });
+    framesX.push({ targetId: s.targetId, feature: f, targetAxis: s.target.x });
+    framesY.push({ targetId: s.targetId, feature: f, targetAxis: s.target.y });
   }
-  const fx = frames.filter((f) => f.axis === "x");
-  const fy = frames.filter((f) => f.axis === "y");
-  const fixX = perFixationMeans(fx);
-  const fixY = perFixationMeans(fy);
+  const fixX = perFixationMeans(framesX);
+  const fixY = perFixationMeans(framesY);
+  const frameVsTargetX = pearson(
+    framesX.map((f) => f.feature),
+    framesX.map((f) => f.targetAxis),
+  );
+  const frameVsTargetY = pearson(
+    framesY.map((f) => f.feature),
+    framesY.map((f) => f.targetAxis),
+  );
+  const fixationVsTargetX = pearson(
+    fixX.map((f) => f.feature),
+    fixX.map((f) => f.targetAxis),
+  );
+  const fixationVsTargetY = pearson(
+    fixY.map((f) => f.feature),
+    fixY.map((f) => f.targetAxis),
+  );
+  const intendedFixationCorr =
+    intendedAxis === "x" ? fixationVsTargetX : fixationVsTargetY;
   return {
     channel: channelName,
-    frameVsTargetX: pearson(
-      fx.map((f) => f.feature),
-      fx.map((f) => f.targetAxis),
-    ),
-    frameVsTargetY: pearson(
-      fy.map((f) => f.feature),
-      fy.map((f) => f.targetAxis),
-    ),
-    fixationVsTargetX: pearson(
-      fixX.map((f) => f.feature),
-      fixX.map((f) => f.targetAxis),
-    ),
-    fixationVsTargetY: pearson(
-      fixY.map((f) => f.feature),
-      fixY.map((f) => f.targetAxis),
-    ),
+    intendedAxis,
+    frameVsTargetX,
+    frameVsTargetY,
+    fixationVsTargetX,
+    fixationVsTargetY,
+    intendedFixationCorr,
+    intendedCorrAvailable: intendedFixationCorr != null,
   };
 }
 
@@ -204,15 +200,19 @@ function buildProtocol(options: {
   raw: RawAuditObservation[];
   targets: CalibrationTarget[];
   frozenPlane: PlaneBounds;
+  frozenKeyboardPlane: PlaneBounds | null;
   frozenCameraFrame: FrameSize | null;
   rejectTallies: PointRejectTally[];
+  settleMs: number;
 }): ProtocolAuditSummary {
+  const order = visitOrderMap(options.targets);
   const byTarget = new Map<string, RawAuditObservation[]>();
   for (const o of options.raw) {
     const list = byTarget.get(o.targetId) ?? [];
     list.push(o);
     byTarget.set(o.targetId, list);
   }
+  // Cumulative tallies already merged by session — index by targetId.
   const rejectMap = new Map(
     options.rejectTallies.map((t) => [t.targetId, t] as const),
   );
@@ -222,8 +222,12 @@ function buildProtocol(options: {
       reasonCounts[r] = (reasonCounts[r] ?? 0) + c;
     }
   }
+
+  const mismatchPxAll: number[] = [];
   const points: ProtocolPointAudit[] = options.targets.map((t) => {
-    const obs = byTarget.get(t.id) ?? [];
+    const obs = [...(byTarget.get(t.id) ?? [])].sort(
+      (a, b) => a.featureTimestampMs - b.featureTimestampMs,
+    );
     const tallies = rejectMap.get(t.id);
     let topRejectReason: string | null = null;
     if (tallies) {
@@ -236,31 +240,73 @@ function buildProtocol(options: {
       }
     }
     const first = obs[0] ?? null;
-    const settleToFirst =
-      first != null ? first.acceptedAtMs - first.displayedAtMs : null;
+    const render = first?.render ?? null;
+    let positionMismatchNorm: number | null = null;
+    let positionMismatchPx: number | null = null;
+    if (render) {
+      const dx = render.measuredCenterNorm.x - t.x;
+      const dy = render.measuredCenterNorm.y - t.y;
+      positionMismatchNorm = Math.hypot(dx, dy);
+      positionMismatchPx = Math.hypot(
+        dx * options.frozenPlane.width,
+        dy * options.frozenPlane.height,
+      );
+      mismatchPxAll.push(positionMismatchPx);
+    }
+    const spacings: number[] = [];
+    for (let i = 1; i < obs.length; i += 1) {
+      spacings.push(
+        obs[i]!.featureTimestampMs - obs[i - 1]!.featureTimestampMs,
+      );
+    }
+    const settleEnds =
+      first?.settleEndsAtMs ??
+      (first != null ? first.displayedAtMs + options.settleMs : null);
     return {
       targetId: t.id,
-      x: t.x,
-      y: t.y,
+      visitOrder: order[t.id] ?? 0,
+      intended: { x: t.x, y: t.y },
+      measuredCenterNorm: render?.measuredCenterNorm ?? null,
+      positionMismatchNorm,
+      positionMismatchPx,
       revisitOf: t.revisitOf ?? null,
       displayedAtMs: first?.displayedAtMs ?? null,
+      settleEndsAtMs: settleEnds,
+      firstFeatureTimestampMs: first?.featureTimestampMs ?? null,
       firstAcceptedAtMs: first?.acceptedAtMs ?? null,
-      settleToFirstAcceptMs: settleToFirst,
+      featureAfterSettleMs:
+        first != null && settleEnds != null
+          ? first.featureTimestampMs - settleEnds
+          : null,
+      featureToAcceptDelayMs:
+        first != null
+          ? first.acceptedAtMs - first.featureTimestampMs
+          : null,
+      settleToFirstAcceptMs:
+        first != null ? first.acceptedAtMs - first.displayedAtMs : null,
+      medianSampleSpacingMs: median(spacings),
       acceptedCount: obs.length,
       rejectCount: tallies?.rejectCount ?? 0,
       topRejectReason,
+      acknowledgementKind: render?.acknowledgementKind ?? null,
     };
   });
+
   const notes = [
     "All audit timestamps use one monotonic clock domain (session nowMs / feature timestamp_ms).",
-    "Do not mix Date.now() into settle/accept gaps.",
+    "Target display acknowledgement is rAF-based — not physical photon presentation.",
+    "Collection uses an extractor-independent gate; v1/v2/minimal validity is tallied separately.",
     options.frozenCameraFrame
       ? `Camera geometry frozen at ${options.frozenCameraFrame.widthPx}×${options.frozenCameraFrame.heightPx}px.`
-      : "Camera frame size was unknown at audit start — aspect-isotropic geometry unavailable.",
+      : "Camera frame size was unknown at audit start.",
   ];
+
   return {
     clockDomain: "monotonic",
     frozenPlane: { ...options.frozenPlane },
+    frozenKeyboardPlane: options.frozenKeyboardPlane
+      ? { ...options.frozenKeyboardPlane }
+      : null,
     frozenCameraFrame: options.frozenCameraFrame
       ? { ...options.frozenCameraFrame }
       : null,
@@ -269,15 +315,47 @@ function buildProtocol(options: {
     totalAccepted: options.raw.length,
     totalRejected: options.rejectTallies.reduce((s, t) => s + t.rejectCount, 0),
     rejectReasonCounts: reasonCounts,
+    medianPositionMismatchPx: median(mismatchPxAll),
+    maxPositionMismatchPx: mismatchPxAll.length
+      ? Math.max(...mismatchPxAll)
+      : null,
     notes,
   };
 }
 
+function visitDispersion(
+  samples: CollectedSample[],
+  model: Parameters<typeof applyModel>[0],
+  plane: PlaneBounds,
+): number | null {
+  if (!samples.length) return null;
+  let sx = 0;
+  let sy = 0;
+  let n = 0;
+  const preds: Array<{ x: number; y: number }> = [];
+  for (const s of samples) {
+    if (!s.features.vector) continue;
+    const p = applyModel(model, s.features.vector);
+    preds.push(p);
+    sx += p.x;
+    sy += p.y;
+    n += 1;
+  }
+  if (!n) return null;
+  const mx = sx / n;
+  const my = sy / n;
+  const ds = preds.map((p) =>
+    Math.hypot((p.x - mx) * plane.width, (p.y - my) * plane.height),
+  );
+  return ds.reduce((a, b) => a + b, 0) / ds.length;
+}
+
 function driftRows(
   raw: RawAuditObservation[],
-  v2Samples: CollectedSample[],
+  sharedSamples: CollectedSample[],
   plane: PlaneBounds,
   model: Parameters<typeof applyModel>[0] | null,
+  visitOrder: Record<string, number>,
 ): DriftRow[] {
   const byId = new Map<string, RawAuditObservation[]>();
   for (const o of raw) {
@@ -286,7 +364,7 @@ function driftRows(
     byId.set(o.targetId, list);
   }
   const sampleById = new Map<string, CollectedSample[]>();
-  for (const s of v2Samples) {
+  for (const s of sharedSamples) {
     const list = sampleById.get(s.targetId) ?? [];
     list.push(s);
     sampleById.set(s.targetId, list);
@@ -302,12 +380,15 @@ function driftRows(
     const firstObs = byId.get(rev.revisitOf)?.[0];
     const revObs = byId.get(rev.targetId)?.[0];
     if (!firstObs || !revObs) continue;
+    const gapMs = revObs.acceptedAtMs - firstObs.acceptedAtMs;
+    if (gapMs <= 0) continue;
 
     const firstSamples = sampleById.get(rev.revisitOf) ?? [];
     const revSamples = sampleById.get(rev.targetId) ?? [];
 
     let predDelta: { x: number; y: number } | null = null;
-    let within: number | null = null;
+    let dispFirst: number | null = null;
+    let dispRev: number | null = null;
     if (model && firstSamples.length && revSamples.length) {
       const meanPred = (ss: CollectedSample[]) => {
         let sx = 0;
@@ -330,18 +411,8 @@ function driftRows(
           y: (b.y - a.y) * plane.height,
         };
       }
-      const dispersions: number[] = [];
-      for (const s of firstSamples) {
-        if (!s.features.vector || !a) continue;
-        const p = applyModel(model, s.features.vector);
-        dispersions.push(
-          Math.hypot((p.x - a.x) * plane.width, (p.y - a.y) * plane.height),
-        );
-      }
-      within =
-        dispersions.length > 0
-          ? dispersions.reduce((s, e) => s + e, 0) / dispersions.length
-          : null;
+      dispFirst = visitDispersion(firstSamples, model, plane);
+      dispRev = visitDispersion(revSamples, model, plane);
     }
 
     const meanFeat = (ss: CollectedSample[], idx: number) => {
@@ -356,24 +427,27 @@ function driftRows(
     const v0 = meanFeat(firstSamples, 5);
     const u1 = meanFeat(revSamples, 4);
     const v1 = meanFeat(revSamples, 5);
+    const refDisp = Math.max(dispFirst ?? 0, dispRev ?? 0);
 
     rows.push({
       locationKey: `${rev.target.x.toFixed(2)},${rev.target.y.toFixed(2)}`,
       firstTargetId: rev.revisitOf,
       revisitTargetId: rev.targetId,
-      gapMs: revObs.acceptedAtMs - firstObs.acceptedAtMs,
+      firstVisitOrder: visitOrder[rev.revisitOf] ?? 0,
+      revisitVisitOrder: visitOrder[rev.targetId] ?? 0,
+      gapMs,
       predDeltaPx: predDelta,
       featureDelta:
         u0 != null && v0 != null && u1 != null && v1 != null
           ? { meanIrisU: u1 - u0, meanIrisV: v1 - v0 }
           : null,
-      withinVisitDispersionPx: within,
+      withinVisitDispersionFirstPx: dispFirst,
+      withinVisitDispersionRevisitPx: dispRev,
       note:
-        within != null &&
         predDelta != null &&
-        Math.hypot(predDelta.x, predDelta.y) > within * 2 + 5
+        Math.hypot(predDelta.x, predDelta.y) > refDisp * 2 + 5
           ? "Revisit shift exceeds within-visit dispersion — possible temporal drift / protocol issue."
-          : "Revisit vs first-visit comparison (fit targets excluded from this probe's labels).",
+          : "Revisit vs first-visit comparison (fit/norm never see revisit ids).",
     });
   }
   return rows;
@@ -388,8 +462,7 @@ function estimatorRow(options: {
   heldOut: ReturnType<typeof evalAxis>;
   baseline: ReturnType<typeof baselineAxis>;
   meanKeyWidthPx?: number | null;
-  acceptedCount: number;
-  rejectedCount: number;
+  sharedObservationCount: number;
   note: string;
 }): EstimatorCompareRow {
   const k = keysFrom(
@@ -407,8 +480,7 @@ function estimatorRow(options: {
     baselineCenter: options.baseline,
     heldOutMedianKeys: k.med,
     heldOutP90Keys: k.p90,
-    acceptedCount: options.acceptedCount,
-    rejectedCount: options.rejectedCount,
+    sharedObservationCount: options.sharedObservationCount,
     note: options.note,
   };
 }
@@ -421,25 +493,47 @@ export function analyzeSignalAudit(options: {
   raw: RawAuditObservation[];
   targets: CalibrationTarget[];
   frozenPlane: PlaneBounds;
+  frozenKeyboardPlane?: PlaneBounds | null;
   frozenCameraFrame: FrameSize | null;
   rejectTallies: PointRejectTally[];
   auditSeed: number;
   meanKeyWidthPx?: number | null;
+  settleMs?: number;
   dataSource: SignalAuditBundle["dataSource"];
   nowMs?: number;
 }): SignalAuditBundle {
   const frame = options.frozenCameraFrame;
-  const extractV2 = (f: FaceFeaturesV1) =>
-    extractGazeFeatures(f, { frame });
+  const settleMs = options.settleMs ?? 600;
+  const extractV2 = (f: FaceFeaturesV1) => extractGazeFeatures(f, { frame });
   const extractV1 = (f: FaceFeaturesV1) => extractGazeFeaturesV1(f);
+  const uvEyelid = options.raw.map((o) =>
+    extractMinimalIris(o.face, "eyelid_v", frame),
+  );
+  const uvWidth = options.raw.map((o) =>
+    extractMinimalIris(o.face, "eye_width_v", frame),
+  );
 
-  const v2cov = coverage(options.raw, extractV2);
-  v2cov.extractor = "v2";
-  const v1cov = coverage(options.raw, extractV1);
-  v1cov.extractor = "v1";
+  const v1cov = coverage(options.raw, extractV1, "v1");
+  const v2cov = coverage(options.raw, extractV2, "v2");
+  const minLidCov: RejectionCoverageCompare = {
+    extractor: "minimal_iris_eyelid_v",
+    acceptedCount: uvEyelid.filter(Boolean).length,
+    rejectedCount: options.raw.length - uvEyelid.filter(Boolean).length,
+    acceptRate: options.raw.length
+      ? uvEyelid.filter(Boolean).length / options.raw.length
+      : 0,
+  };
+  const minWidthCov: RejectionCoverageCompare = {
+    extractor: "minimal_iris_eye_width_v",
+    acceptedCount: uvWidth.filter(Boolean).length,
+    rejectedCount: options.raw.length - uvWidth.filter(Boolean).length,
+    acceptRate: options.raw.length
+      ? uvWidth.filter(Boolean).length / options.raw.length
+      : 0,
+  };
 
-  // Shared index set: frames accepted by BOTH extractors (identical obs compare).
-  const bothIdx: number[] = [];
+  // Shared indices: valid for v1, v2, AND both minimal variants.
+  const sharedIdx: number[] = [];
   for (let i = 0; i < options.raw.length; i += 1) {
     const a = extractV1(options.raw[i]!.face);
     const b = extractV2(options.raw[i]!.face);
@@ -447,23 +541,50 @@ export function analyzeSignalAudit(options: {
       a.validity === "valid" &&
       a.vector &&
       b.validity === "valid" &&
-      b.vector
+      b.vector &&
+      uvEyelid[i] &&
+      uvWidth[i]
     ) {
-      bothIdx.push(i);
+      sharedIdx.push(i);
     }
   }
-  const v1Shared = bothIdx.map((i) =>
+
+  const v1Shared = sharedIdx.map((i) =>
     toCollected(options.raw[i]!, extractV1(options.raw[i]!.face)),
   );
-  const v2Shared = bothIdx.map((i) =>
+  const v2Shared = sharedIdx.map((i) =>
     toCollected(options.raw[i]!, extractV2(options.raw[i]!.face)),
   );
+  const sharedCount = sharedIdx.length;
 
   const plane = options.frozenPlane;
   const valFilter = (id: string) => isValidationTargetId(id);
   const estimators: EstimatorCompareRow[] = [];
+  const sharedN = sharedCount;
 
-  // 1) Complete legacy v1 pipeline (features + no-norm poly ridge).
+  const pushErr = (
+    id: string,
+    label: string,
+    extractor: EstimatorCompareRow["extractor"],
+    regression: EstimatorCompareRow["regression"],
+    err: unknown,
+    minimalVariant?: MinimalIrisVariant,
+  ) => {
+    estimators.push(
+      estimatorRow({
+        id,
+        label,
+        extractor,
+        regression,
+        minimalVariant,
+        heldOut: axisErrorsFromPredictions([]),
+        baseline: axisErrorsFromPredictions([]),
+        sharedObservationCount: sharedN,
+        note: err instanceof Error ? err.message : String(err),
+      }),
+    );
+  };
+
   try {
     const legacy = fitCalibrationModel(v1Shared, {
       basisKind: "polynomial",
@@ -480,28 +601,20 @@ export function analyzeSignalAudit(options: {
         heldOut: evalAxis(legacy, v1Shared, plane, valFilter),
         baseline: baselineAxis(v1Shared, plane, valFilter),
         meanKeyWidthPx: options.meanKeyWidthPx,
-        acceptedCount: v1cov.acceptedCount,
-        rejectedCount: v1cov.rejectedCount,
-        note: "Full pre–03.6 pipeline reproduction.",
+        sharedObservationCount: sharedN,
+        note: "Full pre–03.6 pipeline on shared observation set.",
       }),
     );
   } catch (err) {
-    estimators.push(
-      estimatorRow({
-        id: "v1_legacy_pipeline",
-        label: "Legacy v1 extract + legacy regression (no featureNorm)",
-        extractor: "v1",
-        regression: "legacy_no_norm_poly",
-        heldOut: axisErrorsFromPredictions([]),
-        baseline: axisErrorsFromPredictions([]),
-        acceptedCount: v1cov.acceptedCount,
-        rejectedCount: v1cov.rejectedCount,
-        note: err instanceof Error ? err.message : String(err),
-      }),
+    pushErr(
+      "v1_legacy_pipeline",
+      "Legacy v1 extract + legacy regression (no featureNorm)",
+      "v1",
+      "legacy_no_norm_poly",
+      err,
     );
   }
 
-  // 2) Same regression config: v1 features vs v2 features (isolate feature change).
   const sameCfg = {
     basisKind: "polynomial" as const,
     ridgeLambda: 0.08,
@@ -519,24 +632,17 @@ export function analyzeSignalAudit(options: {
         heldOut: evalAxis(m1, v1Shared, plane, valFilter),
         baseline: baselineAxis(v1Shared, plane, valFilter),
         meanKeyWidthPx: options.meanKeyWidthPx,
-        acceptedCount: bothIdx.length,
-        rejectedCount: options.raw.length - bothIdx.length,
-        note: "Same regression as v2 path — feature representation isolated.",
+        sharedObservationCount: sharedN,
+        note: "Same regression + identical shared obs as v2 path.",
       }),
     );
   } catch (err) {
-    estimators.push(
-      estimatorRow({
-        id: "v1_features_v2_regression",
-        label: "v1 features + v2 regression (norm + poly λ0.08)",
-        extractor: "v1",
-        regression: "v2_norm_poly",
-        heldOut: axisErrorsFromPredictions([]),
-        baseline: axisErrorsFromPredictions([]),
-        acceptedCount: bothIdx.length,
-        rejectedCount: options.raw.length - bothIdx.length,
-        note: err instanceof Error ? err.message : String(err),
-      }),
+    pushErr(
+      "v1_features_v2_regression",
+      "v1 features + v2 regression (norm + poly λ0.08)",
+      "v1",
+      "v2_norm_poly",
+      err,
     );
   }
 
@@ -552,58 +658,49 @@ export function analyzeSignalAudit(options: {
         heldOut: evalAxis(v2Model, v2Shared, plane, valFilter),
         baseline: baselineAxis(v2Shared, plane, valFilter),
         meanKeyWidthPx: options.meanKeyWidthPx,
-        acceptedCount: bothIdx.length,
-        rejectedCount: options.raw.length - bothIdx.length,
-        note: "Current Task 03.6 feature + regression path on shared observations.",
+        sharedObservationCount: sharedN,
+        note: "Current Task 03.6 path on shared observations.",
       }),
     );
   } catch (err) {
-    estimators.push(
-      estimatorRow({
-        id: "v2_features_v2_regression",
-        label: "v2 features + v2 regression (norm + poly λ0.08)",
-        extractor: "v2",
-        regression: "v2_norm_poly",
-        heldOut: axisErrorsFromPredictions([]),
-        baseline: axisErrorsFromPredictions([]),
-        acceptedCount: bothIdx.length,
-        rejectedCount: options.raw.length - bothIdx.length,
-        note: err instanceof Error ? err.message : String(err),
-      }),
+    pushErr(
+      "v2_features_v2_regression",
+      "v2 features + v2 regression (norm + poly λ0.08)",
+      "v2",
+      "v2_norm_poly",
+      err,
     );
   }
 
-  // 3) Minimal iris affine variants (eyelid v vs eye-width v).
   for (const variant of ["eyelid_v", "eye_width_v"] as const) {
-    const uv: Array<MinimalIrisFeatures | null> = options.raw.map((o) =>
-      extractMinimalIris(o.face, variant, frame),
-    );
-    // Align collected samples 1:1 with raw for eval helpers.
-    const aligned: CollectedSample[] = options.raw.map((o, i) => {
-      const f = uv[i];
+    const uvAll = variant === "eyelid_v" ? uvEyelid : uvWidth;
+    const uvShared = sharedIdx.map((i) => uvAll[i]!);
+    const samplesShared = sharedIdx.map((i) => {
+      const o = options.raw[i]!;
+      const f = uvAll[i]!;
       return {
         targetId: o.targetId,
         target: { ...o.target },
         features: {
           timestamp_ms: o.featureTimestampMs,
-          validity: f ? "valid" : "degenerate_eye",
-          vector: f ? [f.u, f.v, 0, 0, f.u, f.v, 0, 0, 0, 0, 0, 0, 0, 0] : null,
+          validity: "valid" as const,
+          vector: [f.u, f.v, 0, 0, f.u, f.v, 0, 0, 0, 0, 0, 0, 0, 0],
           leftIris: null,
           rightIris: null,
-          notes: f ? [f.note] : [],
+          notes: [f.note],
         },
       };
     });
     try {
       const model = fitMinimalIrisAffine({
-        samples: aligned,
-        uv,
+        samples: samplesShared,
+        uv: uvShared,
         variant,
       });
       const held = evaluateMinimalIrisAffine({
         model,
-        samples: aligned,
-        uv,
+        samples: samplesShared,
+        uv: uvShared,
         evalTargetFilter: valFilter,
         calibrationPlane: plane,
       });
@@ -614,11 +711,8 @@ export function analyzeSignalAudit(options: {
         signedBiasDyPx: held.signedBiasDyPx,
         medianPx: held.heldOutMedianPx,
         p90Px: held.heldOutP90Px,
-        n: aligned.filter((s) => valFilter(s.targetId) && s.features.vector)
-          .length,
+        n: samplesShared.filter((s) => valFilter(s.targetId)).length,
       };
-      const base = baselineAxis(aligned, plane, valFilter);
-      const accepted = uv.filter((u) => u != null).length;
       estimators.push(
         estimatorRow({
           id: `minimal_iris_${variant}`,
@@ -630,82 +724,113 @@ export function analyzeSignalAudit(options: {
           regression: "minimal_affine",
           minimalVariant: variant,
           heldOut: heldAxis,
-          baseline: base,
+          baseline: baselineAxis(samplesShared, plane, valFilter),
           meanKeyWidthPx: options.meanKeyWidthPx,
-          acceptedCount: accepted,
-          rejectedCount: options.raw.length - accepted,
+          sharedObservationCount: sharedN,
           note: held.note,
         }),
       );
     } catch (err) {
-      estimators.push(
-        estimatorRow({
-          id: `minimal_iris_${variant}`,
-          label: `Minimal iris affine (${variant})`,
-          extractor: "minimal_iris",
-          regression: "minimal_affine",
-          minimalVariant: variant,
-          heldOut: axisErrorsFromPredictions([]),
-          baseline: axisErrorsFromPredictions([]),
-          acceptedCount: 0,
-          rejectedCount: options.raw.length,
-          note: err instanceof Error ? err.message : String(err),
-        }),
+      pushErr(
+        `minimal_iris_${variant}`,
+        `Minimal iris affine (${variant})`,
+        "minimal_iris",
+        "minimal_affine",
+        err,
+        variant,
       );
     }
   }
 
   const correlations: CorrelationBlock[] = [
-    correlationsFor(v2Shared, 4, "v2_mean_iris_u"),
-    correlationsFor(v2Shared, 5, "v2_mean_iris_v"),
-    correlationsFor(v1Shared, 4, "v1_mean_iris_u"),
-    correlationsFor(v1Shared, 5, "v1_mean_iris_v"),
+    correlationsFor(v2Shared, 4, "v2_mean_iris_u", "x"),
+    correlationsFor(v2Shared, 5, "v2_mean_iris_v", "y"),
+    correlationsFor(v1Shared, 4, "v1_mean_iris_u", "x"),
+    correlationsFor(v1Shared, 5, "v1_mean_iris_v", "y"),
   ];
+  // Minimal iris u/v on shared set (channel 0/1 in synthetic vector, or 4/5 mean).
+  const minSharedSamples = sharedIdx.map((i) => {
+    const o = options.raw[i]!;
+    const f = uvWidth[i]!;
+    return {
+      targetId: o.targetId,
+      target: { ...o.target },
+      features: {
+        timestamp_ms: o.featureTimestampMs,
+        validity: "valid" as const,
+        vector: [f.u, f.v, 0, 0, f.u, f.v, 0, 0, 0, 0, 0, 0, 0, 0],
+        leftIris: null,
+        rightIris: null,
+        notes: [],
+      },
+    };
+  });
+  correlations.push(
+    correlationsFor(minSharedSamples, 4, "minimal_eye_width_u", "x"),
+    correlationsFor(minSharedSamples, 5, "minimal_eye_width_v", "y"),
+  );
 
   const weakAxisNotes: string[] = [];
   for (const c of correlations) {
-    const hx = c.fixationVsTargetX;
-    const vy = c.fixationVsTargetY;
-    if (hx != null && Math.abs(hx) < WEAK_CORR_THRESHOLD) {
+    if (!c.intendedCorrAvailable) {
       weakAxisNotes.push(
-        `Weak horizontal fixation corr for ${c.channel}: r=${hx.toFixed(2)} (threshold ${WEAK_CORR_THRESHOLD}).`,
+        `Intended-axis correlation unavailable for ${c.channel} (${c.intendedAxis}).`,
       );
+      continue;
     }
-    if (vy != null && Math.abs(vy) < WEAK_CORR_THRESHOLD) {
+    const r = c.intendedFixationCorr!;
+    if (Math.abs(r) < WEAK_CORR_THRESHOLD) {
       weakAxisNotes.push(
-        `Weak vertical fixation corr for ${c.channel}: r=${vy.toFixed(2)} (threshold ${WEAK_CORR_THRESHOLD}).`,
+        `Weak intended-axis fixation corr for ${c.channel}→${c.intendedAxis}: r=${r.toFixed(2)} (threshold ${WEAK_CORR_THRESHOLD}).`,
       );
     }
   }
 
+  const visitOrder = visitOrderMap(options.targets);
   const protocol = buildProtocol({
     raw: options.raw,
     targets: options.targets,
     frozenPlane: options.frozenPlane,
+    frozenKeyboardPlane: options.frozenKeyboardPlane ?? null,
     frozenCameraFrame: options.frozenCameraFrame,
     rejectTallies: options.rejectTallies,
+    settleMs,
   });
 
-  const drift = driftRows(options.raw, v2Shared, plane, v2Model);
+  const drift = driftRows(
+    options.raw,
+    v2Shared,
+    plane,
+    v2Model,
+    visitOrder,
+  );
 
   const defectHypothesisNotes: string[] = [];
-  const skew = protocol.points.filter(
-    (p) =>
-      p.settleToFirstAcceptMs != null && p.settleToFirstAcceptMs < 0,
-  );
-  if (skew.length) {
+  if (
+    protocol.points.some(
+      (p) => p.featureAfterSettleMs != null && p.featureAfterSettleMs < 0,
+    )
+  ) {
     defectHypothesisNotes.push(
-      "Protocol suspect: negative settle→accept gaps (clock / display ordering).",
+      "Protocol suspect: feature timestamp before settle end.",
+    );
+  }
+  if (
+    protocol.medianPositionMismatchPx != null &&
+    protocol.medianPositionMismatchPx > 8
+  ) {
+    defectHypothesisNotes.push(
+      `Protocol suspect: median rendered-target mismatch ${protocol.medianPositionMismatchPx.toFixed(1)} px vs intended.`,
     );
   }
   if (!protocol.cameraFreezeEnforced) {
     defectHypothesisNotes.push(
-      "Protocol suspect: camera frame not frozen — aspect geometry may be inconsistent.",
+      "Protocol suspect: camera frame not frozen.",
     );
   }
   if (protocol.totalRejected > protocol.totalAccepted) {
     defectHypothesisNotes.push(
-      "Protocol suspect: rejects exceed accepts — check settle/spacing/fixation thresholds.",
+      "Protocol suspect: rejects exceed accepts.",
     );
   }
   for (const d of drift) {
@@ -725,12 +850,7 @@ export function analyzeSignalAudit(options: {
     Math.abs(v1row.heldOut.medianPx - v2row.heldOut.medianPx) < 20
   ) {
     defectHypothesisNotes.push(
-      "Landmark suspect: v1 and v2 features both weak under the same regression — feature-schema change alone may not explain failure.",
-    );
-  }
-  if (weakAxisNotes.length && defectHypothesisNotes.every((n) => !n.includes("Protocol suspect"))) {
-    defectHypothesisNotes.push(
-      "Landmark suspect: weak axis correlations under an otherwise clean protocol checklist.",
+      "Landmark suspect: v1 and v2 features both weak under the same regression on shared observations.",
     );
   }
 
@@ -742,7 +862,7 @@ export function analyzeSignalAudit(options: {
     widthV.heldOut.medianAbsDyPx + 10 < eyelid.heldOut.medianAbsDyPx
   ) {
     defectHypothesisNotes.push(
-      "Vertical scale suspect: eye-width-normalized minimal iris beats eyelid scaling on |Δy| — eyelid opening may corrupt vertical gaze estimates.",
+      "Vertical scale suspect: eye-width-normalized minimal iris beats eyelid scaling on |Δy|.",
     );
   }
 
@@ -751,31 +871,21 @@ export function analyzeSignalAudit(options: {
     created_at_ms: options.nowMs ?? Date.now(),
     dataSource: options.dataSource,
     auditSeed: options.auditSeed,
+    collectionGate: "extractor_independent",
+    visitOrder,
     protocol,
     correlations,
     estimators,
-    rejectionCoverage: [
-      {
-        extractor: "v1",
-        acceptedCount: v1cov.acceptedCount,
-        rejectedCount: v1cov.rejectedCount,
-        acceptRate: v1cov.acceptRate,
-      },
-      {
-        extractor: "v2",
-        acceptedCount: v2cov.acceptedCount,
-        rejectedCount: v2cov.rejectedCount,
-        acceptRate: v2cov.acceptRate,
-      },
-    ],
+    rejectionCoverage: [v1cov, v2cov, minLidCov, minWidthCov],
     drift,
     weakAxisNotes,
     defectHypothesisNotes,
     notes: [
       "Task 03.7 signal audit — not a λ sweep; not Task 04.",
+      `Audit seed ${options.auditSeed} (recorded for reproducibility).`,
       "Fit/norm exclude val-* and revisit-*.",
-      "Estimator rows labeled v1_features_v2_regression vs v2_features_v2_regression use identical accepted observation indices.",
-      "Rejection coverage is reported separately from shared-observation estimator compares.",
+      `All estimator compare rows use the same shared observation set (n=${sharedN}).`,
+      "Rejection coverage is independent of the shared compare set.",
       "Raw FaceFeatures are volatile and must be cleared after analysis.",
       ...protocol.notes,
     ],

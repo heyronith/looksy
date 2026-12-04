@@ -1,6 +1,9 @@
-import { signalAuditPlan } from "./auditTargets";
+import {
+  auditCollectionGate,
+  irisCentersMotion,
+} from "./auditCollectionGate";
+import { freshAuditSeed, signalAuditPlan } from "./auditTargets";
 import { monotonicNow } from "./clock";
-import { extractGazeFeatures, isUsableForCalibration } from "./extractFeatures";
 import type { FrameSize } from "./frameGeometry";
 import { isUsableFrameSize } from "./frameGeometry";
 import {
@@ -8,7 +11,10 @@ import {
   type PointRejectTally,
   type RawAuditObservation,
 } from "./signalAudit";
-import type { SignalAuditBundle } from "./signalAuditTypes";
+import type {
+  SignalAuditBundle,
+  TargetRenderMeasurement,
+} from "./signalAuditTypes";
 import type {
   CalibrationTarget,
   FaceFeaturesV1,
@@ -22,7 +28,9 @@ export type AuditSessionPhase =
   | "point_failed"
   | "analyzing"
   | "complete"
-  | "cancelled";
+  | "cancelled"
+  /** Terminal geometry/protocol failure — requires full restart. */
+  | "invalidated";
 
 export type AuditSessionSnapshot = {
   phase: AuditSessionPhase;
@@ -42,6 +50,8 @@ export type AuditSessionSnapshot = {
   frozenCameraFrame: FrameSize | null;
   auditSeed: number;
   rawObservationCount: number;
+  /** True when session requires Start signal audit again. */
+  requiresRestart: boolean;
 };
 
 export type SignalAuditSessionOptions = {
@@ -52,6 +62,7 @@ export type SignalAuditSessionOptions = {
   maxIrisMotion?: number;
   planeMoveTolerancePx?: number;
   nowMs?: () => number;
+  /** Injected seed for tests; production uses freshAuditSeed(). */
   auditSeed?: number;
   meanKeyWidthPx?: number | null;
 };
@@ -72,9 +83,24 @@ function framesDiffer(a: FrameSize, b: FrameSize, tol = 1): boolean {
   );
 }
 
+function mergeTally(
+  into: PointRejectTally,
+  add: { reasons: Record<string, number>; rejectCount: number },
+): PointRejectTally {
+  const reasons = { ...into.reasons };
+  for (const [r, c] of Object.entries(add.reasons)) {
+    reasons[r] = (reasons[r] ?? 0) + c;
+  }
+  return {
+    targetId: into.targetId,
+    reasons,
+    rejectCount: into.rejectCount + add.rejectCount,
+  };
+}
+
 /**
  * Task 03.7 signal-audit collector.
- * Stores raw FaceFeatures only in volatile memory; clears after analyze/cancel/fail.
+ * Raw FaceFeatures stay volatile; cleared after analyze / cancel / invalidate.
  */
 export class SignalAuditSession {
   private readonly samplesPerPoint: number;
@@ -84,26 +110,31 @@ export class SignalAuditSession {
   private readonly maxIrisMotion: number;
   private readonly planeMoveTolerancePx: number;
   private readonly nowMs: () => number;
-  private readonly auditSeed: number;
+  private readonly seedOverride: number | null;
 
+  private auditSeed = 0;
   private targets: CalibrationTarget[] = [];
   private index = 0;
   private phase: AuditSessionPhase = "idle";
   private pointSamples: RawAuditObservation[] = [];
   private allRaw: RawAuditObservation[] = [];
-  private rejectTallies: PointRejectTally[] = [];
+  /** Cumulative rejects per target across retries. */
+  private rejectByTarget = new Map<string, PointRejectTally>();
   private rejectedForPoint = 0;
   private pointRejectReasons: Record<string, number> = {};
   private message: string | null = null;
   private audit: SignalAuditBundle | null = null;
   private plane: PlaneBounds = { left: 0, top: 0, width: 800, height: 450 };
+  private keyboardPlane: PlaneBounds | null = null;
   private frozenPlane: PlaneBounds | null = null;
+  private frozenKeyboardPlane: PlaneBounds | null = null;
   private liveCameraFrame: FrameSize | null = null;
   private frozenCameraFrame: FrameSize | null = null;
   private meanKeyWidthPx: number | null = null;
   private pointShownAtMs: number | null = null;
+  private pointRender: TargetRenderMeasurement | null = null;
   private lastAcceptedFeatureTs: number | null = null;
-  private lastAcceptedIrisFeatures: number[] | null = null;
+  private lastAcceptedFace: FaceFeaturesV1 | null = null;
 
   constructor(options: SignalAuditSessionOptions = {}) {
     this.samplesPerPoint = options.samplesPerPoint ?? 8;
@@ -113,7 +144,8 @@ export class SignalAuditSession {
     this.maxIrisMotion = options.maxIrisMotion ?? 0.1;
     this.planeMoveTolerancePx = options.planeMoveTolerancePx ?? 2;
     this.nowMs = options.nowMs ?? monotonicNow;
-    this.auditSeed = options.auditSeed ?? 307;
+    this.seedOverride =
+      options.auditSeed != null ? options.auditSeed >>> 0 : null;
     this.meanKeyWidthPx = options.meanKeyWidthPx ?? null;
   }
 
@@ -121,7 +153,7 @@ export class SignalAuditSession {
     return this.nowMs;
   }
 
-  setPlane(plane: PlaneBounds): void {
+  setPlane(plane: PlaneBounds): AuditSessionSnapshot {
     this.plane = plane;
     if (
       this.frozenPlane &&
@@ -130,28 +162,62 @@ export class SignalAuditSession {
         this.phase === "analyzing")
     ) {
       if (planesDiffer(this.frozenPlane, plane, this.planeMoveTolerancePx)) {
-        this.failSession("Calibration plane moved during audit — session invalidated.");
-      }
-    }
-  }
-
-  setCameraFrame(frame: FrameSize | null): void {
-    this.liveCameraFrame = isUsableFrameSize(frame) ? { ...frame! } : null;
-    if (
-      this.frozenCameraFrame &&
-      this.liveCameraFrame &&
-      (this.phase === "settling" || this.phase === "point_collecting")
-    ) {
-      if (framesDiffer(this.frozenCameraFrame, this.liveCameraFrame)) {
-        this.failSession(
-          "Camera frame size changed during audit — geometry freeze violated.",
+        return this.invalidate(
+          "Calibration plane moved during audit — session invalidated. Restart required.",
         );
       }
     }
+    return this.getSnapshot();
+  }
+
+  setKeyboardPlane(plane: PlaneBounds | null): void {
+    this.keyboardPlane = plane ? { ...plane } : null;
+  }
+
+  setCameraFrame(frame: FrameSize | null): AuditSessionSnapshot {
+    const usable = isUsableFrameSize(frame) ? { ...frame! } : null;
+    this.liveCameraFrame = usable;
+    const active =
+      this.phase === "settling" || this.phase === "point_collecting";
+    if (this.frozenCameraFrame && active) {
+      if (!usable) {
+        return this.invalidate(
+          "Camera frame lost during audit — session invalidated. Restart required.",
+        );
+      }
+      if (framesDiffer(this.frozenCameraFrame, usable)) {
+        return this.invalidate(
+          "Camera frame size changed during audit — geometry freeze violated. Restart required.",
+        );
+      }
+    }
+    return this.getSnapshot();
   }
 
   setMeanKeyWidthPx(px: number | null): void {
     this.meanKeyWidthPx = px;
+  }
+
+  /** Cancel + clear when tracking stops or the panel unmounts. */
+  dispose(): AuditSessionSnapshot {
+    this.clearRaw();
+    if (
+      this.phase === "settling" ||
+      this.phase === "point_collecting" ||
+      this.phase === "point_failed" ||
+      this.phase === "analyzing"
+    ) {
+      this.phase = "cancelled";
+      this.message = "Signal audit cancelled (tracking stopped or panel closed).";
+    }
+    this.pointShownAtMs = null;
+    this.pointRender = null;
+    this.lastAcceptedFeatureTs = null;
+    this.lastAcceptedFace = null;
+    this.frozenPlane = null;
+    this.frozenCameraFrame = null;
+    this.frozenKeyboardPlane = null;
+    return this.getSnapshot();
   }
 
   getSnapshot(): AuditSessionSnapshot {
@@ -198,74 +264,106 @@ export class SignalAuditSession {
         : null,
       auditSeed: this.auditSeed,
       rawObservationCount: this.allRaw.length,
+      requiresRestart: this.phase === "invalidated",
     };
   }
 
-  start(): void {
+  start(): AuditSessionSnapshot {
     this.clearRaw();
+    this.auditSeed =
+      this.seedOverride != null
+        ? this.seedOverride
+        : freshAuditSeed(this.nowMs());
     this.targets = signalAuditPlan({ seed: this.auditSeed });
     this.index = 0;
     this.pointSamples = [];
     this.allRaw = [];
-    this.rejectTallies = [];
+    this.rejectByTarget = new Map();
     this.rejectedForPoint = 0;
     this.pointRejectReasons = {};
     this.message = null;
     this.audit = null;
+    this.pointRender = null;
     this.frozenPlane = { ...this.plane };
+    this.frozenKeyboardPlane = this.keyboardPlane
+      ? { ...this.keyboardPlane }
+      : null;
     if (!isUsableFrameSize(this.liveCameraFrame)) {
       this.phase = "point_failed";
       this.message =
         "Signal audit requires a known camera frame size. Start tracking first.";
-      return;
+      return this.getSnapshot();
     }
     this.frozenCameraFrame = { ...this.liveCameraFrame! };
     this.beginPoint();
+    return this.getSnapshot();
   }
 
-  cancel(): void {
+  cancel(): AuditSessionSnapshot {
     this.clearRaw();
     this.phase = "cancelled";
     this.message = "Signal audit cancelled";
     this.pointSamples = [];
     this.pointShownAtMs = null;
+    this.pointRender = null;
     this.lastAcceptedFeatureTs = null;
-    this.lastAcceptedIrisFeatures = null;
+    this.lastAcceptedFace = null;
     this.frozenPlane = null;
     this.frozenCameraFrame = null;
+    this.frozenKeyboardPlane = null;
     this.audit = null;
+    return this.getSnapshot();
   }
 
-  retryPoint(): void {
-    if (
-      this.phase !== "point_failed" &&
-      this.phase !== "point_collecting" &&
-      this.phase !== "settling"
-    ) {
-      return;
+  /**
+   * Recoverable point failure only. Geometry invalidation is terminal.
+   */
+  retryPoint(): AuditSessionSnapshot {
+    if (this.phase === "invalidated") {
+      this.message =
+        "Session invalidated — start a new signal audit (full restart).";
+      return this.getSnapshot();
     }
-    if (this.message?.includes("invalidated") || this.message?.includes("freeze")) {
-      this.message = "Restart signal audit after keeping plane and camera still.";
-      return;
+    if (this.phase !== "point_failed") {
+      return this.getSnapshot();
     }
+    // Keep cumulative rejectByTarget; only reset the in-progress attempt.
     this.pointSamples = [];
     this.rejectedForPoint = 0;
     this.pointRejectReasons = {};
     this.message = null;
     this.lastAcceptedFeatureTs = null;
-    this.lastAcceptedIrisFeatures = null;
+    this.lastAcceptedFace = null;
     this.pointShownAtMs = null;
+    this.pointRender = null;
     this.phase = "settling";
+    return this.getSnapshot();
   }
 
-  notifyTargetDisplayed(atMs?: number): void {
-    if (this.phase !== "settling" && this.phase !== "point_collecting") return;
+  /**
+   * rAF acknowledgement of painted target + optional DOM measurement vs frozen plane.
+   * This is not physical photon presentation time.
+   */
+  notifyTargetDisplayed(
+    atMs?: number,
+    measurement?: TargetRenderMeasurement | null,
+  ): AuditSessionSnapshot {
+    if (this.phase === "invalidated") return this.getSnapshot();
+    if (this.phase !== "settling" && this.phase !== "point_collecting") {
+      return this.getSnapshot();
+    }
     this.pointShownAtMs = atMs ?? this.nowMs();
+    this.pointRender = measurement ?? null;
     this.phase = "settling";
     this.message = null;
+    return this.getSnapshot();
   }
 
-  ingestFeatures(features: FaceFeaturesV1 | null, wallNowMs?: number): AuditSessionSnapshot {
+  ingestFeatures(
+    features: FaceFeaturesV1 | null,
+    wallNowMs?: number,
+  ): AuditSessionSnapshot {
+    if (this.phase === "invalidated") return this.getSnapshot();
     if (this.phase !== "point_collecting" && this.phase !== "settling") {
       return this.getSnapshot();
     }
@@ -285,22 +383,28 @@ export class SignalAuditSession {
     }
     this.phase = "point_collecting";
 
-    const extracted = extractGazeFeatures(features, {
-      frame: this.frozenCameraFrame,
-    });
-    if (!isUsableForCalibration(extracted) || !extracted.vector || !features) {
-      this.recordReject(extracted.validity);
+    const gate = auditCollectionGate(features);
+    if (!gate.ok || !features) {
+      this.recordReject(gate.ok ? "null_frame" : gate.reason);
       if (this.rejectedForPoint >= this.maxRejects) {
-        this.failPoint(target, extracted.validity);
+        this.failPoint(target, gate.ok ? "null_frame" : gate.reason);
       }
       return this.getSnapshot();
     }
 
-    const featureTs = extracted.timestamp_ms;
+    const featureTs = features.timestamp_ms;
     if (featureTs < settleEndsAt) {
       this.recordReject("pre_settle_frame");
       if (this.rejectedForPoint >= this.maxRejects) {
         this.failPoint(target, "pre_settle_frame");
+      }
+      return this.getSnapshot();
+    }
+    // Future / non-monotonic feature clocks relative to session accept time.
+    if (featureTs > now + 250) {
+      this.recordReject("future_frame");
+      if (this.rejectedForPoint >= this.maxRejects) {
+        this.failPoint(target, "future_frame");
       }
       return this.getSnapshot();
     }
@@ -321,15 +425,9 @@ export class SignalAuditSession {
       return this.getSnapshot();
     }
 
-    const irisFeatures = extracted.vector.slice(0, 6);
-    if (this.lastAcceptedIrisFeatures) {
-      let motion = 0;
-      for (let i = 0; i < irisFeatures.length; i += 1) {
-        const d = irisFeatures[i]! - this.lastAcceptedIrisFeatures[i]!;
-        motion += d * d;
-      }
-      motion = Math.sqrt(motion);
-      if (motion > this.maxIrisMotion) {
+    if (this.lastAcceptedFace) {
+      const motion = irisCentersMotion(this.lastAcceptedFace, features);
+      if (motion != null && motion > this.maxIrisMotion) {
         this.recordReject("unstable_fixation");
         if (this.rejectedForPoint >= this.maxRejects) {
           this.failPoint(target, "unstable_fixation");
@@ -338,7 +436,6 @@ export class SignalAuditSession {
       }
     }
 
-    // Deep-ish copy landmarks so later frames cannot mutate stored obs.
     const faceCopy: FaceFeaturesV1 = {
       ...features,
       face_landmarks: features.face_landmarks.map((p) => ({ ...p })),
@@ -354,12 +451,14 @@ export class SignalAuditSession {
       target: { x: target.x, y: target.y },
       revisitOf: target.revisitOf ?? null,
       displayedAtMs: this.pointShownAtMs,
+      settleEndsAtMs: settleEndsAt,
       acceptedAtMs: now,
       featureTimestampMs: featureTs,
+      render: this.pointRender,
       face: faceCopy,
     });
     this.lastAcceptedFeatureTs = featureTs;
-    this.lastAcceptedIrisFeatures = irisFeatures;
+    this.lastAcceptedFace = faceCopy;
 
     if (this.pointSamples.length >= this.samplesPerPoint) {
       this.flushPointRejects(target.id);
@@ -374,7 +473,6 @@ export class SignalAuditSession {
     return this.getSnapshot();
   }
 
-  /** Test helper: whether volatile raw buffer is empty. */
   hasRawObservations(): boolean {
     return this.allRaw.length > 0 || this.pointSamples.length > 0;
   }
@@ -384,8 +482,9 @@ export class SignalAuditSession {
     this.rejectedForPoint = 0;
     this.pointRejectReasons = {};
     this.lastAcceptedFeatureTs = null;
-    this.lastAcceptedIrisFeatures = null;
+    this.lastAcceptedFace = null;
     this.pointShownAtMs = null;
+    this.pointRender = null;
     this.phase = "settling";
     this.message = null;
   }
@@ -397,11 +496,16 @@ export class SignalAuditSession {
   }
 
   private flushPointRejects(targetId: string): void {
-    this.rejectTallies.push({
-      targetId,
+    const add = {
       reasons: { ...this.pointRejectReasons },
       rejectCount: this.rejectedForPoint,
-    });
+    };
+    const prev = this.rejectByTarget.get(targetId) ?? {
+      targetId,
+      reasons: {},
+      rejectCount: 0,
+    };
+    this.rejectByTarget.set(targetId, mergeTally(prev, add));
   }
 
   private failPoint(target: CalibrationTarget, reason: string): void {
@@ -410,12 +514,16 @@ export class SignalAuditSession {
     this.message = `Audit point ${target.id} failed (${reason}). Retry when fixation is stable.`;
   }
 
-  private failSession(message: string): void {
+  private invalidate(message: string): AuditSessionSnapshot {
     this.clearRaw();
-    this.phase = "point_failed";
+    this.phase = "invalidated";
     this.pointShownAtMs = null;
+    this.pointRender = null;
     this.pointSamples = [];
+    this.lastAcceptedFeatureTs = null;
+    this.lastAcceptedFace = null;
     this.message = message;
+    return this.getSnapshot();
   }
 
   private finish(): void {
@@ -425,18 +533,23 @@ export class SignalAuditSession {
         raw: this.allRaw,
         targets: this.targets,
         frozenPlane: this.frozenPlane ?? this.plane,
+        frozenKeyboardPlane: this.frozenKeyboardPlane,
         frozenCameraFrame: this.frozenCameraFrame,
-        rejectTallies: this.rejectTallies,
+        rejectTallies: [...this.rejectByTarget.values()],
         auditSeed: this.auditSeed,
         meanKeyWidthPx: this.meanKeyWidthPx,
+        settleMs: this.settleMs,
         dataSource: "session_held_out",
       });
       this.phase = "complete";
       this.message =
         "Signal audit complete. Export aggregate JSON for research-lead review. Raw frames cleared.";
     } catch (err) {
-      this.message = err instanceof Error ? err.message : String(err);
-      this.phase = "point_failed";
+      this.clearRaw();
+      this.phase = "invalidated";
+      this.message = `${
+        err instanceof Error ? err.message : String(err)
+      } — analysis failed; restart required.`;
     } finally {
       this.clearRaw();
     }

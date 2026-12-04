@@ -1,8 +1,15 @@
-import type { SignalAuditBundle } from "./signalAuditTypes";
+import type {
+  CorrelationBlock,
+  DriftRow,
+  EstimatorCompareRow,
+  ProtocolAuditSummary,
+  RejectionCoverageCompare,
+  SignalAuditBundle,
+} from "./signalAuditTypes";
 
 /**
- * Privacy-preserving Task 03.7 export.
- * Aggregate comparisons / drift / held-out errors only — no biometrics.
+ * Privacy-preserving Task 03.7 export with an **explicit aggregate allowlist**.
+ * Does not claim anonymization of gaze-derived aggregates.
  */
 export type SignalAuditExportV1 = {
   schema_version: 1;
@@ -16,8 +23,62 @@ export type SignalAuditExportV1 = {
     includes_face_features: false;
     note: string;
   };
-  audit: SignalAuditBundle;
+  audit: {
+    schema_version: 1;
+    created_at_ms: number;
+    dataSource: SignalAuditBundle["dataSource"];
+    auditSeed: number;
+    collectionGate: SignalAuditBundle["collectionGate"];
+    visitOrder: Record<string, number>;
+    protocol: ProtocolAuditSummary;
+    correlations: CorrelationBlock[];
+    estimators: EstimatorCompareRow[];
+    rejectionCoverage: RejectionCoverageCompare[];
+    drift: DriftRow[];
+    weakAxisNotes: string[];
+    defectHypothesisNotes: string[];
+    notes: string[];
+  };
 };
+
+/** Allowlisted top-level audit keys for export. */
+export const SIGNAL_AUDIT_EXPORT_KEYS = [
+  "schema_version",
+  "created_at_ms",
+  "dataSource",
+  "auditSeed",
+  "collectionGate",
+  "visitOrder",
+  "protocol",
+  "correlations",
+  "estimators",
+  "rejectionCoverage",
+  "drift",
+  "weakAxisNotes",
+  "defectHypothesisNotes",
+  "notes",
+] as const;
+
+export function allowlistSignalAudit(
+  audit: SignalAuditBundle,
+): SignalAuditExportV1["audit"] {
+  return {
+    schema_version: audit.schema_version,
+    created_at_ms: audit.created_at_ms,
+    dataSource: audit.dataSource,
+    auditSeed: audit.auditSeed,
+    collectionGate: audit.collectionGate,
+    visitOrder: { ...audit.visitOrder },
+    protocol: audit.protocol,
+    correlations: audit.correlations,
+    estimators: audit.estimators,
+    rejectionCoverage: audit.rejectionCoverage,
+    drift: audit.drift,
+    weakAxisNotes: [...audit.weakAxisNotes],
+    defectHypothesisNotes: [...audit.defectHypothesisNotes],
+    notes: [...audit.notes],
+  };
+}
 
 export function buildSignalAuditExport(options: {
   audit: SignalAuditBundle;
@@ -34,9 +95,9 @@ export function buildSignalAuditExport(options: {
       includes_sample_predictions: false,
       includes_face_features: false,
       note:
-        "Aggregate protocol, estimator, correlation, drift, and held-out error summaries only. Raw FaceFeatures and biometric samples are never exported.",
+        "Aggregate protocol, estimator, correlation, drift, and held-out error summaries only. Raw FaceFeatures, landmarks, and sample-level predictions are never exported. Aggregates remain research diagnostics derived from gaze signals.",
     },
-    audit: options.audit,
+    audit: allowlistSignalAudit(options.audit),
   };
 }
 

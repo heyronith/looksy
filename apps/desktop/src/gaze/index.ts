@@ -26,6 +26,7 @@ export * from "./featureAblation";
 export * from "./targetGroupedCv";
 export * from "./extractFeaturesV1";
 export * from "./auditTargets";
+export * from "./auditCollectionGate";
 export * from "./minimalIrisAffine";
 export * from "./signalStats";
 export * from "./signalAuditTypes";
