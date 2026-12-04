@@ -26,6 +26,7 @@ import {
   FullScreenFeasibilitySession,
   type FullscreenSessionSnapshot,
 } from "../gaze/fullScreenFeasibilitySession";
+import { monotonicNow } from "../gaze/clock";
 import type { PhysicalDisplayConfig } from "../gaze/fullScreenFeasibilityTypes";
 import {
   buildAngularGeometryContext,
@@ -294,7 +295,12 @@ export function CalibrationPanel({
       minSampleSpacingMs: 80,
     }),
   );
-  const wetSpikeRef = useRef(new WebEyeTrackSpikeSession());
+  const wetSpikeRef = useRef(
+    new WebEyeTrackSpikeSession(
+      monotonicNow,
+      import.meta.env.VITE_GIT_SHA ?? "unknown",
+    ),
+  );
   const fullscreenTransitionRef = useRef<FullscreenTransitionController | null>(
     null,
   );
