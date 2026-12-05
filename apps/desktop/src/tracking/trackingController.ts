@@ -17,6 +17,14 @@ export type TrackingControllerOptions = {
   onUpdate?: (snapshot: TrackingSnapshot) => void;
 };
 
+/** Matched canvas frame + landmarker result (latest only; never exported). */
+export type TrackingCaptureFrame = {
+  imageData: ImageData;
+  result: FaceLandmarkerResult;
+  features: FaceFeaturesV1 | null;
+  timestampMs: number;
+};
+
 /**
  * Orchestrates camera capture + local landmark inference.
  *
@@ -44,10 +52,34 @@ export class TrackingController {
   /** Active session id; 0 means idle / cancelled. */
   private runId = 0;
   private disposed = false;
+  /** Opt-in: detect on an internal canvas copy so imageData matches landmarks. */
+  private captureMode = false;
+  private captureCanvas: HTMLCanvasElement | null = null;
+  private captureCtx: CanvasRenderingContext2D | null = null;
+  private latestCapture: TrackingCaptureFrame | null = null;
 
   constructor(options: TrackingControllerOptions = {}) {
     this.inferenceIntervalMs = options.inferenceIntervalMs ?? 66;
     this.onUpdate = options.onUpdate;
+  }
+
+  /** Default off — existing panels keep detecting on the live `<video>`. */
+  setCaptureMode(enabled: boolean): void {
+    this.captureMode = enabled;
+    if (!enabled) {
+      this.latestCapture = null;
+      this.captureCanvas = null;
+      this.captureCtx = null;
+    }
+  }
+
+  isCaptureMode(): boolean {
+    return this.captureMode;
+  }
+
+  /** Latest matched frame pair only; overwritten each inference, never stored historically. */
+  getLatestCapture(): TrackingCaptureFrame | null {
+    return this.latestCapture;
   }
 
   getSnapshot(): TrackingSnapshot {
@@ -182,6 +214,7 @@ export class TrackingController {
     this.video = null;
     this.features = null;
     this.landmarkerResult = null;
+    this.latestCapture = null;
     this.metrics = { ...EMPTY_METRICS };
     this.inferTimestamps = [];
     this.lastInferAt = 0;
@@ -218,7 +251,9 @@ export class TrackingController {
 
     const t0 = performance.now();
     try {
-      const { features, result } = this.landmarker.detect(video, now);
+      const { features, result } = this.captureMode
+        ? this.detectCaptureFrame(video, now)
+        : this.landmarker.detect(video, now);
       if (!this.isCurrent(runId)) return;
       const latency = performance.now() - t0;
       this.metrics.latencyMs = Math.round(latency * 10) / 10;
@@ -270,6 +305,53 @@ export class TrackingController {
     this.error = "Camera disconnected";
     this.setState("device_error");
     await this.camera.stop();
+  }
+
+  /**
+   * Draw the current video frame to an internal canvas, run MediaPipe on that
+   * canvas, and expose the matched { imageData, result, timestampMs } pair.
+   */
+  private detectCaptureFrame(
+    video: HTMLVideoElement,
+    timestampMs: number,
+  ): {
+    features: FaceFeaturesV1 | null;
+    result: FaceLandmarkerResult | null;
+  } {
+    const w = video.videoWidth;
+    const h = video.videoHeight;
+    if (!(w > 0 && h > 0) || video.readyState < 2) {
+      this.latestCapture = null;
+      return { features: null, result: null };
+    }
+    if (!this.captureCanvas) {
+      this.captureCanvas = document.createElement("canvas");
+    }
+    const canvas = this.captureCanvas;
+    if (canvas.width !== w) canvas.width = w;
+    if (canvas.height !== h) canvas.height = h;
+    if (!this.captureCtx) {
+      this.captureCtx = canvas.getContext("2d", { willReadFrequently: true });
+    }
+    const ctx = this.captureCtx;
+    if (!ctx) {
+      this.latestCapture = null;
+      return { features: null, result: null };
+    }
+    ctx.drawImage(video, 0, 0, w, h);
+    const detected = this.landmarker.detect(canvas, timestampMs);
+    const imageData = ctx.getImageData(0, 0, w, h);
+    if (detected.result) {
+      this.latestCapture = {
+        imageData,
+        result: detected.result,
+        features: detected.features,
+        timestampMs,
+      };
+    } else {
+      this.latestCapture = null;
+    }
+    return detected;
   }
 
   private setState(state: TrackingState): void {

@@ -68,11 +68,13 @@ import type { FeatureSubset } from "../gaze/featureMasks";
 import type { BasisKind, CalibrationModelV1, PlaneBounds } from "../gaze/types";
 import type { KeyboardLayout } from "../lib/types";
 import type { FaceFeaturesV1, TrackingMetrics, TrackingState } from "../tracking/types";
+import type { TrackingCaptureApi } from "./TrackingPanel";
 
 type Props = {
   features: FaceFeaturesV1 | null;
   landmarkerResult: FaceLandmarkerResult | null;
   trackingVideoEl: HTMLVideoElement | null;
+  trackingApi: TrackingCaptureApi | null;
   trackingState: TrackingState;
   metrics: TrackingMetrics;
   /** Wrapper that contains VisualKeyboard; the active `.keyboard-plane` is resolved inside. */
@@ -251,8 +253,8 @@ function observeBounds(
 
 export function CalibrationPanel({
   features,
-  landmarkerResult,
   trackingVideoEl,
+  trackingApi,
   trackingState,
   metrics,
   keyboardHostEl,
@@ -296,16 +298,14 @@ export function CalibrationPanel({
     }),
   );
   const wetSpikeRef = useRef(
-    new WebEyeTrackSpikeSession(
-      monotonicNow,
-      import.meta.env.VITE_GIT_SHA ?? "unknown",
-    ),
+    new WebEyeTrackSpikeSession({
+      nowMs: monotonicNow,
+      appGitSha: import.meta.env.VITE_GIT_SHA ?? "unknown",
+    }),
   );
   const fullscreenTransitionRef = useRef<FullscreenTransitionController | null>(
     null,
   );
-  const wetCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const wetCtxRef = useRef<CanvasRenderingContext2D | null>(null);
   const [session, setSession] = useState<SessionSnapshot>(emptySession);
   const [auditSession, setAuditSession] =
     useState<AuditSessionSnapshot>(emptyAudit);
@@ -661,6 +661,21 @@ export function CalibrationPanel({
     return () => window.clearInterval(id);
   }, [runMode, wetSpikeSession.phase]);
 
+  useEffect(() => {
+    const wetActive =
+      runMode === "wetspike" &&
+      (wetSpikeSession.phase === "preparing" ||
+        wetSpikeSession.phase === "calibration" ||
+        wetSpikeSession.phase === "validation_pass1" ||
+        wetSpikeSession.phase === "break" ||
+        wetSpikeSession.phase === "validation_pass2" ||
+        wetSpikeSession.phase === "analyzing");
+    trackingApi?.setCaptureMode(wetActive);
+    return () => {
+      trackingApi?.setCaptureMode(false);
+    };
+  }, [runMode, wetSpikeSession.phase, trackingApi]);
+
   const ingestFrame = useEffectEvent((frame: FaceFeaturesV1 | null) => {
     if (runMode === "audit") {
       const phase = auditRef.current.getSnapshot().phase;
@@ -700,34 +715,18 @@ export function CalibrationPanel({
       ) {
         return;
       }
-      if (!trackingVideoEl || !landmarkerResult || !frame) return;
-      const w = trackingVideoEl.videoWidth;
-      const h = trackingVideoEl.videoHeight;
-      if (!(w > 1 && h > 1)) return;
-      if (!wetCanvasRef.current) {
-        wetCanvasRef.current = document.createElement("canvas");
-      }
-      const canvas = wetCanvasRef.current;
-      if (canvas.width !== w) canvas.width = w;
-      if (canvas.height !== h) canvas.height = h;
-      if (!wetCtxRef.current) {
-        wetCtxRef.current = canvas.getContext("2d", {
-          willReadFrequently: true,
-        });
-      }
-      const ctx = wetCtxRef.current;
-      if (!ctx) return;
-      ctx.drawImage(trackingVideoEl, 0, 0, w, h);
-      const imageData = ctx.getImageData(0, 0, w, h);
-      const now = performance.now();
+      const capture = trackingApi?.getLatestCapture();
+      if (!capture?.result) return;
       void wetSpikeRef.current
         .ingest({
-          frame: imageData,
-          features: frame,
-          result: landmarkerResult,
-          timestampMs: now,
+          frame: capture.imageData,
+          features: capture.features ?? frame,
+          result: capture.result,
+          timestampMs: capture.timestampMs,
         })
-        .then((snap) => setWetSpikeSession(snap));
+        .then((snap) => {
+          if (snap) setWetSpikeSession(snap);
+        });
       return;
     }
     const phase = sessionRef.current.getSnapshot().phase;
@@ -1032,6 +1031,7 @@ export function CalibrationPanel({
           physical: physicalDisplay,
           frozen,
         });
+        trackingApi?.setCaptureMode(true);
         const snap = await wetSpikeRef.current.beginPreparing({
           seed: Date.now() >>> 0,
           maxPoints: 9,
@@ -1045,6 +1045,7 @@ export function CalibrationPanel({
         setWetSpikeSession(snap);
         refreshSession();
       } catch (err) {
+        trackingApi?.setCaptureMode(false);
         setSaveNote(err instanceof Error ? err.message : String(err));
       } finally {
         setFullscreenTransitionBusy(false);
@@ -1067,6 +1068,7 @@ export function CalibrationPanel({
     } else if (runMode === "wetspike") {
       fullscreenTransitionRef.current?.requestCancel();
       wetSpikeRef.current.cancel();
+      trackingApi?.setCaptureMode(false);
       void restoreFeasibilityWindow();
     } else {
       sessionRef.current.cancel();

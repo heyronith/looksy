@@ -1,12 +1,21 @@
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { LandmarkOverlay } from "./LandmarkOverlay";
 import { orientationDiagnosticHints } from "../tracking/headPoseGeometry";
-import { TrackingController } from "../tracking/trackingController";
+import {
+  TrackingController,
+  type TrackingCaptureFrame,
+} from "../tracking/trackingController";
 import {
   EMPTY_METRICS,
   type TrackingSnapshot,
   type TrackingState,
 } from "../tracking/types";
+
+export type TrackingCaptureApi = {
+  setCaptureMode: (enabled: boolean) => void;
+  getLatestCapture: () => TrackingCaptureFrame | null;
+  isCaptureMode: () => boolean;
+};
 
 const STATE_LABEL: Record<TrackingState, string> = {
   idle: "Idle",
@@ -34,12 +43,14 @@ type Props = {
   onStateChange?: (state: TrackingState) => void;
   onSnapshot?: (snapshot: TrackingSnapshot) => void;
   onVideoElement?: (video: HTMLVideoElement | null) => void;
+  onTrackingApi?: (api: TrackingCaptureApi | null) => void;
 };
 
 export function TrackingPanel({
   onStateChange,
   onSnapshot,
   onVideoElement,
+  onTrackingApi,
 }: Props) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const previewRef = useRef<HTMLDivElement>(null);
@@ -52,6 +63,9 @@ export function TrackingPanel({
   });
   const emitSnapshot = useEffectEvent((snapshot: TrackingSnapshot) => {
     onSnapshot?.(snapshot);
+  });
+  const emitTrackingApi = useEffectEvent((api: TrackingCaptureApi | null) => {
+    onTrackingApi?.(api);
   });
 
   useEffect(() => {
@@ -68,8 +82,14 @@ export function TrackingPanel({
       },
     });
     controllerRef.current = controller;
+    emitTrackingApi({
+      setCaptureMode: (enabled) => controller.setCaptureMode(enabled),
+      getLatestCapture: () => controller.getLatestCapture(),
+      isCaptureMode: () => controller.isCaptureMode(),
+    });
     void controller.refreshDevices();
     return () => {
+      emitTrackingApi(null);
       void controller.dispose();
       controllerRef.current = null;
     };

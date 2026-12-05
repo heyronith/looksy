@@ -6,6 +6,9 @@ export const SPIKE_CALIB_ACCEPTED_FRAMES = 5;
 export const SPIKE_CALIB_TIMEOUT_MS = 4_000;
 export const SPIKE_VALIDATION_SETTLE_MS = 600;
 export const SPIKE_VALIDATION_RECORD_MS = 1_000;
+export const SPIKE_VALIDATION_TIMEOUT_MS = 3_000;
+export const SPIKE_VALIDATION_MIN_ACCEPTED = 5;
+export const SPIKE_VALIDATION_TIMEOUT_MIN_SAMPLES = 3;
 export const SPIKE_BREAK_MS = 60_000;
 
 function gridPoints(values: number[], prefix: string): CalibrationTarget[] {

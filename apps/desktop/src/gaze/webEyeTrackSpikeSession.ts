@@ -10,7 +10,6 @@ import type {
 } from "./physicalDisplayGeometry";
 import type { CalibrationTarget, FaceFeaturesV1, PlaneBounds } from "./types";
 import type { WindowGeometrySnapshot } from "../lib/windowGeometry";
-import WebEyeTrack from "../vendor/webeyetrack/WebEyeTrack";
 import type { GazeResult } from "../vendor/webeyetrack/types";
 import { auditCollectionGate } from "./auditCollectionGate";
 import {
@@ -19,8 +18,11 @@ import {
   SPIKE_CALIB_ACCEPTED_FRAMES,
   SPIKE_CALIB_SETTLE_MS,
   SPIKE_CALIB_TIMEOUT_MS,
+  SPIKE_VALIDATION_MIN_ACCEPTED,
   SPIKE_VALIDATION_RECORD_MS,
   SPIKE_VALIDATION_SETTLE_MS,
+  SPIKE_VALIDATION_TIMEOUT_MIN_SAMPLES,
+  SPIKE_VALIDATION_TIMEOUT_MS,
 } from "./webEyeTrackSpikeTargets";
 
 type MethodId = "wet_raw" | "wet_kalman" | "uv_affine_baseline";
@@ -48,6 +50,16 @@ type StepSample = {
   durationMs: number;
 };
 
+type CalibCacheSample = {
+  eyePatch: ImageData;
+  headVector: number[];
+  faceOrigin3D: number[];
+  targetNorm: number[];
+  feature: FaceFeaturesV1;
+  targetId: string;
+  target: { x: number; y: number };
+};
+
 export type SpikePassAggregate = {
   pass: 1 | 2;
   dots: SpikeDotAggregate[];
@@ -72,7 +84,13 @@ export type WebEyeTrackSpikeBundle = {
   tfjsBackend: "webgl" | "cpu";
   protocol: {
     calibration: { settleMs: number; acceptedFrames: number; timeoutMs: number };
-    validation: { settleMs: number; recordMs: number; dotCount: number };
+    validation: {
+      settleMs: number;
+      recordMs: number;
+      timeoutMs: number;
+      minAcceptedFrames: number;
+      dotCount: number;
+    };
     breakMs: number;
     maxPoints: number;
   };
@@ -87,7 +105,12 @@ export type WebEyeTrackSpikeBundle = {
     dpr: number;
   };
   physicalDisplay: PhysicalDisplayConfig;
-  counts: { noFace: number; closedEye: number; skippedDots: number };
+  counts: {
+    noFace: number;
+    closedEye: number;
+    skippedDots: number;
+    droppedBusy: number;
+  };
   timing: { medianStepMs: number | null; p90StepMs: number | null; effectiveFps: number | null };
   passes: SpikePassAggregate[];
 };
@@ -122,6 +145,45 @@ export type WebEyeTrackSpikeSnapshot = {
   bundle: WebEyeTrackSpikeBundle | null;
   tfjsBackend: "webgl" | "cpu" | null;
 };
+
+/** Minimal engine surface used by the spike (real WebEyeTrack or test fake). */
+export type WetEngine = {
+  readonly maxPoints: number;
+  readonly backend: "webgl" | "cpu";
+  initialize(modelPath?: string): Promise<void>;
+  stepWithLandmarks(
+    frame: ImageData,
+    result: FaceLandmarkerResult,
+    timestampMs: number,
+  ): Promise<GazeResult>;
+  adapt(
+    eyePatches: ImageData[],
+    headVectors: number[][],
+    faceOrigin3Ds: number[][],
+    targets: number[][],
+  ): Promise<void>;
+  dispose(): void;
+};
+
+export type WetEngineFactory = (maxPoints: number) => WetEngine | Promise<WetEngine>;
+
+export type WebEyeTrackSpikeSessionOptions = {
+  nowMs?: () => number;
+  appGitSha?: string;
+  createEngine?: WetEngineFactory;
+};
+
+const NULL_METHOD_STATS: DotMethodStats = {
+  errDeg: null,
+  errHDeg: null,
+  errVDeg: null,
+  jitterDeg: null,
+};
+
+async function defaultCreateEngine(maxPoints: number): Promise<WetEngine> {
+  const mod = await import("../vendor/webeyetrack/WebEyeTrack");
+  return new mod.default(maxPoints);
+}
 
 export function wetNormPogToPlaneNorm(normPog: number[]): { x: number; y: number } {
   return { x: normPog[0]! + 0.5, y: normPog[1]! + 0.5 };
@@ -169,13 +231,17 @@ export class WebEyeTrackSpikeSession {
   private shownAtMs: number | null = null;
   private breakUntilMs: number | null = null;
   private pointSamples: StepSample[] = [];
-  private calibCache: Array<{ eyePatch: ImageData; headVector: number[]; faceOrigin3D: number[]; targetNorm: number[]; feature: FaceFeaturesV1 }> = [];
-  private fitRows: Array<{ targetId: string; target: { x: number; y: number }; features: ReturnType<typeof extractGazeFeatures> }> = [];
+  private calibCache: CalibCacheSample[] = [];
+  private fitRows: Array<{
+    targetId: string;
+    target: { x: number; y: number };
+    features: ReturnType<typeof extractGazeFeatures>;
+  }> = [];
   private baselineFit: ReturnType<typeof fitCalibrationModel> | null = null;
   private pass1Dots: SpikeDotAggregate[] = [];
   private pass2Dots: SpikeDotAggregate[] = [];
   private bundle: WebEyeTrackSpikeBundle | null = null;
-  private wet: WebEyeTrack | null = null;
+  private wet: WetEngine | null = null;
   private backend: "webgl" | "cpu" | null = null;
   private frozenPlane: PlaneBounds | null = null;
   private frozenWindow: WindowGeometrySnapshot | null = null;
@@ -185,15 +251,25 @@ export class WebEyeTrackSpikeSession {
   private physicalDisplay: PhysicalDisplayConfig | null = null;
   private stepDurations: number[] = [];
   private acceptedStepTimestamps: number[] = [];
-  private counts = { noFace: 0, closedEye: 0, skippedDots: 0 };
+  private counts = { noFace: 0, closedEye: 0, skippedDots: 0, droppedBusy: 0 };
+  private ingestInFlight = false;
+  private readonly nowMs: () => number;
+  private readonly appGitSha: string;
+  private readonly createEngine: WetEngineFactory;
 
-  constructor(
-    private readonly nowMs: () => number = () => Date.now(),
-    private readonly appGitSha: string = "unknown",
-  ) {}
+  constructor(options: WebEyeTrackSpikeSessionOptions = {}) {
+    this.nowMs = options.nowMs ?? (() => Date.now());
+    this.appGitSha = options.appGitSha ?? "unknown";
+    this.createEngine = options.createEngine ?? defaultCreateEngine;
+  }
 
   clock(): () => number {
     return this.nowMs;
+  }
+
+  /** Test helper: current baseline fit rows (targets only). */
+  getFitRowTargets(): Array<{ targetId: string; target: { x: number; y: number } }> {
+    return this.fitRows.map((r) => ({ targetId: r.targetId, target: { ...r.target } }));
   }
 
   async beginPreparing(options: {
@@ -216,9 +292,11 @@ export class WebEyeTrackSpikeSession {
     this.pass1Dots = [];
     this.pass2Dots = [];
     this.fitRows = [];
+    this.baselineFit = null;
     this.stepDurations = [];
     this.acceptedStepTimestamps = [];
-    this.counts = { noFace: 0, closedEye: 0, skippedDots: 0 };
+    this.counts = { noFace: 0, closedEye: 0, skippedDots: 0, droppedBusy: 0 };
+    this.ingestInFlight = false;
     this.frozenPlane = { ...options.frozenPlane };
     this.frozenWindow = { ...options.frozenWindow };
     this.frozenCamera = isUsableFrameSize(options.frozenCamera)
@@ -227,7 +305,7 @@ export class WebEyeTrackSpikeSession {
     this.frozenDpr = options.frozenDpr;
     this.physicalDisplay = { ...options.physicalDisplay };
     this.angularCtx = options.angularCtx;
-    this.wet = new WebEyeTrack(options.maxPoints);
+    this.wet = await Promise.resolve(this.createEngine(options.maxPoints));
     await this.wet.initialize("/models/blazegaze/model.json");
     this.backend = this.wet.backend;
     const targets = buildWebEyeTrackSpikeTargets(options.seed);
@@ -249,7 +327,29 @@ export class WebEyeTrackSpikeSession {
     return this.getSnapshot();
   }
 
+  /**
+   * Ingest one matched frame/landmark pair.
+   * Returns null when dropped because a previous ingest is still in flight.
+   */
   async ingest(options: {
+    frame: ImageData;
+    features: FaceFeaturesV1 | null;
+    result: FaceLandmarkerResult | null;
+    timestampMs: number;
+  }): Promise<WebEyeTrackSpikeSnapshot | null> {
+    if (this.ingestInFlight) {
+      this.counts.droppedBusy += 1;
+      return null;
+    }
+    this.ingestInFlight = true;
+    try {
+      return await this.ingestBody(options);
+    } finally {
+      this.ingestInFlight = false;
+    }
+  }
+
+  private async ingestBody(options: {
     frame: ImageData;
     features: FaceFeaturesV1 | null;
     result: FaceLandmarkerResult | null;
@@ -269,11 +369,23 @@ export class WebEyeTrackSpikeSession {
     const settleMs =
       this.phase === "calibration" ? SPIKE_CALIB_SETTLE_MS : SPIKE_VALIDATION_SETTLE_MS;
     if (now < this.shownAtMs + settleMs) return this.getSnapshot();
+
     if (this.phase === "calibration" && now > this.shownAtMs + SPIKE_CALIB_TIMEOUT_MS) {
+      this.calibCache = [];
       this.counts.skippedDots += 1;
       this.advanceDot();
       return this.getSnapshot();
     }
+
+    if (this.isValidationPhase()) {
+      const timeoutAt =
+        this.shownAtMs + SPIKE_VALIDATION_SETTLE_MS + SPIKE_VALIDATION_TIMEOUT_MS;
+      if (now >= timeoutAt) {
+        this.completeValidationDot(current, "skipped_timeout");
+        return this.getSnapshot();
+      }
+    }
+
     const gate = auditCollectionGate(options.features);
     if (!gate.ok || !options.features || !options.result) {
       if (!gate.ok && (gate.reason === "no_face" || gate.reason === "null_frame")) {
@@ -296,6 +408,14 @@ export class WebEyeTrackSpikeSession {
       await this.collectCalibrationSample(current, options.features, wetResult);
     } else {
       this.collectValidationSample(current, options.features, wetResult);
+      const recordAt =
+        this.shownAtMs + SPIKE_VALIDATION_SETTLE_MS + SPIKE_VALIDATION_RECORD_MS;
+      if (
+        this.nowMs() >= recordAt &&
+        this.pointSamples.length >= SPIKE_VALIDATION_MIN_ACCEPTED
+      ) {
+        this.completeValidationDot(current, "ok");
+      }
     }
     return this.getSnapshot();
   }
@@ -327,12 +447,17 @@ export class WebEyeTrackSpikeSession {
       this.phase === "calibration"
         ? SPIKE_CALIB_ACCEPTED_FRAMES
         : this.phase === "validation_pass1" || this.phase === "validation_pass2"
-          ? SPIKE_VALIDATION_RECORD_MS
+          ? SPIKE_VALIDATION_MIN_ACCEPTED
           : 0;
     const progressDen = 9 + 16 + 16;
     const progressNum =
-      (this.phase === "validation_pass2" ? 25 : this.phase === "break" ? 25 : this.phase === "validation_pass1" ? 9 : 0) +
-      this.index;
+      (this.phase === "validation_pass2"
+        ? 25
+        : this.phase === "break"
+          ? 25
+          : this.phase === "validation_pass1"
+            ? 9
+            : 0) + this.index;
     return {
       mode: "webeyetrack_spike",
       phase: this.phase,
@@ -353,6 +478,10 @@ export class WebEyeTrackSpikeSession {
     };
   }
 
+  private isValidationPhase(): boolean {
+    return this.phase === "validation_pass1" || this.phase === "validation_pass2";
+  }
+
   private async collectCalibrationSample(
     current: CalibrationTarget,
     feature: FaceFeaturesV1,
@@ -364,6 +493,8 @@ export class WebEyeTrackSpikeSession {
       faceOrigin3D: wet.faceOrigin3D,
       targetNorm: [current.x - 0.5, current.y - 0.5],
       feature,
+      targetId: current.id,
+      target: { x: current.x, y: current.y },
     });
     if (this.calibCache.length < SPIKE_CALIB_ACCEPTED_FRAMES) return;
     await this.wet!.adapt(
@@ -374,18 +505,18 @@ export class WebEyeTrackSpikeSession {
     );
     for (const s of this.calibCache) {
       const extracted = extractGazeFeatures(s.feature, { frame: this.frozenCamera! });
-      this.fitRows.push({ targetId: current.id, target: { x: current.x, y: current.y }, features: extracted });
+      this.fitRows.push({
+        targetId: s.targetId,
+        target: { x: s.target.x, y: s.target.y },
+        features: extracted,
+      });
     }
     this.calibCache = [];
     this.advanceDot();
-    if (this.phase === "validation_pass1" && this.baselineFit == null) {
-      const fitOpts: FitOptions = { basisKind: "affine", featureSubset: "iris", ridgeLambda: 0.08 };
-      this.baselineFit = fitCalibrationModel(this.fitRows as never, fitOpts);
-    }
   }
 
   private collectValidationSample(
-    current: CalibrationTarget,
+    _current: CalibrationTarget,
     feature: FaceFeaturesV1,
     wet: GazeResult,
   ): void {
@@ -400,37 +531,64 @@ export class WebEyeTrackSpikeSession {
       baselineNorm,
       durationMs: wet.durations.total,
     });
-    const span =
-      this.pointSamples.length > 1
-        ? this.pointSamples[this.pointSamples.length - 1]!.durationMs *
-          this.pointSamples.length
-        : 0;
-    if (span < SPIKE_VALIDATION_RECORD_MS) return;
-    const dot = this.summarizeDot(current, this.pointSamples);
+  }
+
+  private completeValidationDot(current: CalibrationTarget, status: DotStatus): void {
+    const samples = this.pointSamples;
+    let dot: SpikeDotAggregate;
+    if (status === "skipped_timeout" && samples.length < SPIKE_VALIDATION_TIMEOUT_MIN_SAMPLES) {
+      dot = {
+        targetId: current.id,
+        targetNorm: { x: current.x, y: current.y },
+        status: "skipped_timeout",
+        acceptedFrames: samples.length,
+        perMethod: {
+          wet_raw: { ...NULL_METHOD_STATS },
+          wet_kalman: { ...NULL_METHOD_STATS },
+          uv_affine_baseline: { ...NULL_METHOD_STATS },
+        },
+      };
+      this.counts.skippedDots += 1;
+    } else if (status === "skipped_timeout") {
+      dot = this.summarizeDot(current, samples, "skipped_timeout");
+      this.counts.skippedDots += 1;
+    } else {
+      dot = this.summarizeDot(current, samples, "ok");
+    }
     if (this.currentPass === 1) this.pass1Dots.push(dot);
     else this.pass2Dots.push(dot);
     this.pointSamples = [];
     this.advanceDot();
   }
 
-  private summarizeDot(target: CalibrationTarget, samples: StepSample[]): SpikeDotAggregate {
+  private summarizeDot(
+    target: CalibrationTarget,
+    samples: StepSample[],
+    status: DotStatus,
+  ): SpikeDotAggregate {
     const center = (pts: Array<{ x: number; y: number }>) => ({
       x: median(pts.map((p) => p.x)) ?? target.x,
       y: median(pts.map((p) => p.y)) ?? target.y,
     });
     const rawCenter = center(samples.map((s) => s.wetRawNorm));
     const kalmanCenter = center(samples.map((s) => s.wetKalmanNorm));
-    const basePts = samples.map((s) => s.baselineNorm).filter((s): s is { x: number; y: number } => !!s);
+    const basePts = samples
+      .map((s) => s.baselineNorm)
+      .filter((s): s is { x: number; y: number } => !!s);
     const baseCenter = center(basePts);
     const perMethod = {
       wet_raw: this.methodStats(target, rawCenter, samples.map((s) => s.wetRawNorm)),
-      wet_kalman: this.methodStats(target, kalmanCenter, samples.map((s) => s.wetKalmanNorm)),
+      wet_kalman: this.methodStats(
+        target,
+        kalmanCenter,
+        samples.map((s) => s.wetKalmanNorm),
+      ),
       uv_affine_baseline: this.methodStats(target, baseCenter, basePts),
     };
     return {
       targetId: target.id,
       targetNorm: { x: target.x, y: target.y },
-      status: "ok",
+      status,
       acceptedFrames: samples.length,
       perMethod,
     };
@@ -442,7 +600,7 @@ export class WebEyeTrackSpikeSession {
     points: Array<{ x: number; y: number }>,
   ): DotMethodStats {
     if (!this.angularCtx || !this.frozenPlane || !points.length) {
-      return { errDeg: null, errHDeg: null, errVDeg: null, jitterDeg: null };
+      return { ...NULL_METHOD_STATS };
     }
     const errDeg = angularErrorDegrees({
       targetNorm: { x: target.x, y: target.y },
@@ -478,7 +636,7 @@ export class WebEyeTrackSpikeSession {
       errDeg,
       errHDeg,
       errVDeg,
-      jitterDeg: mad(frameErrs),
+      jitterDeg: median(frameErrs),
     };
   }
 
@@ -494,8 +652,12 @@ export class WebEyeTrackSpikeSession {
       this.currentTargets = targets.pass1;
       this.index = 0;
       this.message = "Validation pass 1: hold steady on each point.";
-      if (!this.baselineFit) {
-        const fitOpts: FitOptions = { basisKind: "affine", featureSubset: "iris", ridgeLambda: 0.08 };
+      if (!this.baselineFit && this.fitRows.length >= 6) {
+        const fitOpts: FitOptions = {
+          basisKind: "affine",
+          featureSubset: "iris",
+          ridgeLambda: 0.08,
+        };
         this.baselineFit = fitCalibrationModel(this.fitRows as never, fitOpts);
       }
       return;
@@ -557,6 +719,8 @@ export class WebEyeTrackSpikeSession {
         validation: {
           settleMs: SPIKE_VALIDATION_SETTLE_MS,
           recordMs: SPIKE_VALIDATION_RECORD_MS,
+          timeoutMs: SPIKE_VALIDATION_TIMEOUT_MS,
+          minAcceptedFrames: SPIKE_VALIDATION_MIN_ACCEPTED,
           dotCount: 16,
         },
         breakMs: SPIKE_BREAK_MS,
@@ -580,7 +744,8 @@ export class WebEyeTrackSpikeSession {
       timing: {
         medianStepMs: median(this.stepDurations),
         p90StepMs: p90(this.stepDurations),
-        effectiveFps: elapsedMs > 0 ? (this.acceptedStepTimestamps.length * 1000) / elapsedMs : null,
+        effectiveFps:
+          elapsedMs > 0 ? (this.acceptedStepTimestamps.length * 1000) / elapsedMs : null,
       },
       passes,
     };
@@ -594,6 +759,6 @@ export class WebEyeTrackSpikeSession {
     this.wet = null;
     this.calibCache = [];
     this.pointSamples = [];
+    this.ingestInFlight = false;
   }
 }
-

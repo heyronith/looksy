@@ -75,14 +75,17 @@ function wireLandmarkerReady(controller: TrackingController): void {
         isReady: () => boolean;
         init: () => Promise<void>;
         close: () => Promise<void>;
-        detect: () => FaceFeaturesV1 | null;
+        detect: (
+          source: HTMLVideoElement | HTMLCanvasElement,
+          timestampMs: number,
+        ) => { features: FaceFeaturesV1 | null; result: null };
       };
     }
   ).landmarker;
   landmarker.isReady = () => true;
   landmarker.init = async () => undefined;
   landmarker.close = async () => undefined;
-  landmarker.detect = () => null;
+  landmarker.detect = () => ({ features: null, result: null });
 }
 
 /** Prevent frame callbacks so disconnect is exercised without delivered frames. */
@@ -300,5 +303,110 @@ describe("TrackingController track ended without frames", () => {
     expect(gum).toHaveBeenCalledTimes(2);
 
     await controller.dispose();
+  });
+});
+
+describe("TrackingController capture mode", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it("is off by default and returns matched imageData + result when enabled", () => {
+    const controller = new TrackingController({ inferenceIntervalMs: 0 });
+    expect(controller.isCaptureMode()).toBe(false);
+    expect(controller.getLatestCapture()).toBeNull();
+
+    const videoResult = {
+      faceLandmarks: [[{ x: 0.1, y: 0.1, z: 0 }]],
+    };
+    const canvasResult = {
+      faceLandmarks: [[{ x: 0.9, y: 0.9, z: 0 }]],
+    };
+    const features: FaceFeaturesV1 = {
+      schema_version: 1,
+      timestamp_ms: 1,
+      face_confidence: 1,
+      face_landmarks: [{ x: 0.5, y: 0.5, z: 0 }],
+      left_eye: [],
+      right_eye: [],
+      left_iris: [],
+      right_iris: [],
+      left_eye_openness: 0.9,
+      right_eye_openness: 0.9,
+      head_pose: null,
+    };
+
+    const landmarker = (
+      controller as unknown as {
+        landmarker: {
+          detect: (
+            source: HTMLVideoElement | HTMLCanvasElement,
+            _timestampMs: number,
+          ) => { features: FaceFeaturesV1 | null; result: unknown };
+        };
+      }
+    ).landmarker;
+
+    const imageData = {
+      data: new Uint8ClampedArray(8),
+      width: 2,
+      height: 1,
+      colorSpace: "srgb",
+    } as ImageData;
+
+    const canvas = {
+      width: 0,
+      height: 0,
+      getContext: () => ({
+        drawImage: vi.fn(),
+        getImageData: vi.fn(() => imageData),
+      }),
+    };
+
+    vi.stubGlobal("document", {
+      createElement: (tag: string) => {
+        if (tag === "canvas") return canvas;
+        throw new Error(`unexpected createElement(${tag})`);
+      },
+    });
+
+    landmarker.detect = (source) => {
+      const isVideo = source === (controller as unknown as { video: HTMLVideoElement }).video;
+      return {
+        features,
+        result: isVideo ? videoResult : canvasResult,
+      };
+    };
+
+    const video = mockVideo();
+    const internals = controller as unknown as {
+      video: HTMLVideoElement;
+      runId: number;
+      state: string;
+      camera: { isLive: () => boolean };
+      frames: { getCameraFps: () => number };
+      onDeliveredFrame: (runId: number, now: number) => void;
+    };
+    internals.video = video;
+    internals.runId = 1;
+    internals.state = "tracking";
+    internals.camera = { isLive: () => true };
+    internals.frames = { getCameraFps: () => 30 };
+
+    controller.setCaptureMode(true);
+    expect(controller.isCaptureMode()).toBe(true);
+
+    internals.onDeliveredFrame(1, 1000);
+
+    const capture = controller.getLatestCapture();
+    expect(capture).not.toBeNull();
+    expect(capture!.imageData).toBe(imageData);
+    expect(capture!.result).toBe(canvasResult);
+    expect(capture!.timestampMs).toBe(1000);
+
+    controller.setCaptureMode(false);
+    expect(controller.isCaptureMode()).toBe(false);
+    expect(controller.getLatestCapture()).toBeNull();
   });
 });

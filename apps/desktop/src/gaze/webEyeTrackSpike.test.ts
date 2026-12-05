@@ -2,8 +2,15 @@ import { createHash } from "node:crypto";
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import type { FaceLandmarkerResult } from "@mediapipe/tasks-vision";
 import {
   buildWebEyeTrackSpikeTargets,
+  SPIKE_BREAK_MS,
+  SPIKE_CALIB_SETTLE_MS,
+  SPIKE_CALIB_TIMEOUT_MS,
+  SPIKE_VALIDATION_RECORD_MS,
+  SPIKE_VALIDATION_SETTLE_MS,
+  SPIKE_VALIDATION_TIMEOUT_MS,
   WEBEYETRACK_SPIKE_CALIBRATION_TARGETS,
   WEBEYETRACK_SPIKE_VALIDATION_TARGETS,
 } from "./webEyeTrackSpikeTargets";
@@ -11,11 +18,18 @@ import {
   buildWebEyeTrackSpikeExport,
   webEyeTrackSpikeExportJson,
 } from "./webEyeTrackSpikeExport";
+import { buildAngularGeometryContext } from "./physicalDisplayGeometry";
+import { MESH } from "./types";
+import type { FaceFeaturesV1 } from "../tracking/types";
+import type { GazeResult } from "../vendor/webeyetrack/types";
 import {
   mad,
   median,
   p90,
   wetNormPogToPlaneNorm,
+  WebEyeTrackSpikeSession,
+  type WetEngine,
+  type WetEngineFactory,
   type WebEyeTrackSpikeBundle,
 } from "./webEyeTrackSpikeSession";
 
@@ -43,7 +57,13 @@ function fixtureBundle(): WebEyeTrackSpikeBundle {
     tfjsBackend: "webgl",
     protocol: {
       calibration: { settleMs: 800, acceptedFrames: 5, timeoutMs: 4000 },
-      validation: { settleMs: 600, recordMs: 1000, dotCount: 16 },
+      validation: {
+        settleMs: 600,
+        recordMs: 1000,
+        timeoutMs: 3000,
+        minAcceptedFrames: 5,
+        dotCount: 16,
+      },
       breakMs: 60_000,
       maxPoints: 9,
     },
@@ -63,7 +83,7 @@ function fixtureBundle(): WebEyeTrackSpikeBundle {
       viewingDistanceMm: 550,
       confirmed: true,
     },
-    counts: { noFace: 2, closedEye: 3, skippedDots: 0 },
+    counts: { noFace: 2, closedEye: 3, skippedDots: 0, droppedBusy: 0 },
     timing: { medianStepMs: 11, p90StepMs: 18, effectiveFps: 28 },
     passes: [
       {
@@ -72,7 +92,13 @@ function fixtureBundle(): WebEyeTrackSpikeBundle {
         summaryByMethod: {
           wet_raw: { median: 6.1, p90: 7.2, medianH: 3.1, medianV: 2.7, medianJitter: 0.8 },
           wet_kalman: { median: 5.8, p90: 6.9, medianH: 2.9, medianV: 2.5, medianJitter: 0.6 },
-          uv_affine_baseline: { median: 7.2, p90: 8.1, medianH: 3.8, medianV: 3.2, medianJitter: 1.1 },
+          uv_affine_baseline: {
+            median: 7.2,
+            p90: 8.1,
+            medianH: 3.8,
+            medianV: 3.2,
+            medianJitter: 1.1,
+          },
         },
       },
       {
@@ -81,11 +107,156 @@ function fixtureBundle(): WebEyeTrackSpikeBundle {
         summaryByMethod: {
           wet_raw: { median: 6.2, p90: 7.3, medianH: 3.2, medianV: 2.8, medianJitter: 0.9 },
           wet_kalman: { median: 5.9, p90: 7.0, medianH: 3.0, medianV: 2.6, medianJitter: 0.7 },
-          uv_affine_baseline: { median: 7.3, p90: 8.2, medianH: 3.9, medianV: 3.3, medianJitter: 1.2 },
+          uv_affine_baseline: {
+            median: 7.3,
+            p90: 8.2,
+            medianH: 3.9,
+            medianV: 3.3,
+            medianJitter: 1.2,
+          },
         },
       },
     ],
   };
+}
+
+function fakeImageData(w = 4, h = 4): ImageData {
+  const data = new Uint8ClampedArray(w * h * 4);
+  return { data, width: w, height: h, colorSpace: "srgb" } as ImageData;
+}
+
+function openFaceFeatures(t = 1): FaceFeaturesV1 {
+  const face = Array.from({ length: 478 }, () => ({ x: 0.5, y: 0.5 }));
+  face[MESH.LEFT_EYE_OUTER] = { x: 0.3, y: 0.4 };
+  face[MESH.LEFT_EYE_INNER] = { x: 0.4, y: 0.4 };
+  face[MESH.LEFT_EYE_UPPER] = { x: 0.35, y: 0.38 };
+  face[MESH.LEFT_EYE_LOWER] = { x: 0.35, y: 0.42 };
+  face[MESH.RIGHT_EYE_INNER] = { x: 0.6, y: 0.4 };
+  face[MESH.RIGHT_EYE_OUTER] = { x: 0.7, y: 0.4 };
+  face[MESH.RIGHT_EYE_UPPER] = { x: 0.65, y: 0.38 };
+  face[MESH.RIGHT_EYE_LOWER] = { x: 0.65, y: 0.42 };
+  face[MESH.LEFT_IRIS_CENTER] = { x: 0.35, y: 0.4 };
+  face[MESH.RIGHT_IRIS_CENTER] = { x: 0.65, y: 0.4 };
+  return {
+    schema_version: 1,
+    timestamp_ms: t,
+    face_landmarks: face,
+    left_eye: [],
+    right_eye: [],
+    left_iris: [face[MESH.LEFT_IRIS_CENTER]!],
+    right_iris: [face[MESH.RIGHT_IRIS_CENTER]!],
+    left_eye_openness: 0.95,
+    right_eye_openness: 0.95,
+    head_pose: { yaw: 0, pitch: 0, roll: 0 },
+    face_confidence: 1,
+  };
+}
+
+function stubResult(): FaceLandmarkerResult {
+  return { faceLandmarks: [[{ x: 0.5, y: 0.5, z: 0 }]] } as FaceLandmarkerResult;
+}
+
+function makeFakeEngine(options?: {
+  stepMs?: number;
+  delayMs?: number;
+  onStep?: () => void;
+}): WetEngineFactory {
+  const stepMs = options?.stepMs ?? 1;
+  const delayMs = options?.delayMs ?? 0;
+  return (maxPoints: number): WetEngine => ({
+    maxPoints,
+    backend: "cpu",
+    async initialize() {},
+    async stepWithLandmarks(_frame, _result, timestampMs): Promise<GazeResult> {
+      options?.onStep?.();
+      if (delayMs > 0) {
+        await new Promise((r) => setTimeout(r, delayMs));
+      }
+      return {
+        facialLandmarks: [],
+        faceRt: {} as GazeResult["faceRt"],
+        faceBlendshapes: [],
+        eyePatch: fakeImageData(),
+        headVector: [0, 0, 1],
+        faceOrigin3D: [0, 0, 0.5],
+        metric_transform: {} as GazeResult["metric_transform"],
+        gazeState: "open",
+        normPogRaw: [0, 0],
+        normPog: [0, 0],
+        durations: { total: stepMs },
+        timestamp: timestampMs,
+      };
+    },
+    async adapt() {},
+    dispose() {},
+  });
+}
+
+function frozenFixtures() {
+  const plane = { left: 0, top: 0, width: 1440, height: 900 };
+  const frozenWindow = {
+    outerX: 0,
+    outerY: 0,
+    outerWidth: 2880,
+    outerHeight: 1800,
+    innerWidth: 2880,
+    innerHeight: 1800,
+    scaleFactor: 2,
+    fullscreen: true,
+    decorations: false,
+  };
+  const physicalDisplay = {
+    widthMm: 345,
+    heightMm: 215,
+    viewingDistanceMm: 550,
+    confirmed: true,
+  };
+  const angularCtx = buildAngularGeometryContext({
+    physical: physicalDisplay,
+    frozen: {
+      window: frozenWindow,
+      plane,
+      camera: { widthPx: 1280, heightPx: 720 },
+      devicePixelRatio: 2,
+    },
+  });
+  return {
+    frozenPlane: plane,
+    frozenWindow,
+    frozenCamera: { widthPx: 1280, heightPx: 720 },
+    frozenDpr: 2,
+    physicalDisplay,
+    angularCtx,
+  };
+}
+
+async function beginSession(
+  clock: { now: number },
+  createEngine?: WetEngineFactory,
+) {
+  const session = new WebEyeTrackSpikeSession({
+    nowMs: () => clock.now,
+    appGitSha: "testsha",
+    createEngine: createEngine ?? makeFakeEngine(),
+  });
+  await session.beginPreparing({
+    seed: 42,
+    maxPoints: 9,
+    ...frozenFixtures(),
+  });
+  return session;
+}
+
+async function ingestAccepted(
+  session: WebEyeTrackSpikeSession,
+  timestampMs: number,
+) {
+  return session.ingest({
+    frame: fakeImageData(),
+    features: openFaceFeatures(timestampMs),
+    result: stubResult(),
+    timestampMs,
+  });
 }
 
 describe("webeyetrack spike helpers", () => {
@@ -179,3 +350,161 @@ describe("webeyetrack spike helpers", () => {
   });
 });
 
+describe("webeyetrack spike session timing and concurrency", () => {
+  it("ends a validation dot after 1000ms wall clock for fast or slow fake steps", async () => {
+    for (const stepMs of [1, 50]) {
+      const clock = { now: 1_000 };
+      const session = await beginSession(clock, makeFakeEngine({ stepMs }));
+      // Skip calibration by jumping into validation with a prepared session:
+      // finish all 9 calib dots quickly.
+      for (let d = 0; d < 9; d += 1) {
+        session.notifyTargetDisplayed(clock.now);
+        clock.now += SPIKE_CALIB_SETTLE_MS + 1;
+        for (let s = 0; s < 5; s += 1) {
+          await ingestAccepted(session, clock.now + s);
+        }
+        clock.now += 10;
+      }
+      expect(session.getSnapshot().phase).toBe("validation_pass1");
+      session.notifyTargetDisplayed(clock.now);
+      const shown = clock.now;
+      clock.now = shown + SPIKE_VALIDATION_SETTLE_MS + 1;
+      for (let i = 0; i < 5; i += 1) {
+        await ingestAccepted(session, clock.now + i);
+      }
+      expect(session.getSnapshot().index).toBe(0);
+      expect(session.getSnapshot().collected).toBe(5);
+      clock.now = shown + SPIKE_VALIDATION_SETTLE_MS + SPIKE_VALIDATION_RECORD_MS;
+      await ingestAccepted(session, clock.now);
+      expect(session.getSnapshot().index).toBe(1);
+      expect(session.getSnapshot().collected).toBe(0);
+    }
+  });
+
+  it("skips validation and calibration dots on timeout and counts them", async () => {
+    const clock = { now: 5_000 };
+    const session = await beginSession(clock);
+    session.notifyTargetDisplayed(clock.now);
+    clock.now += SPIKE_CALIB_TIMEOUT_MS + 1;
+    await ingestAccepted(session, clock.now);
+    expect(session.getSnapshot().index).toBe(1);
+    expect(session.getSnapshot().bundle).toBeNull();
+    // Force remaining calib dots via timeout, then check validation timeout.
+    while (session.getSnapshot().phase === "calibration") {
+      session.notifyTargetDisplayed(clock.now);
+      clock.now += SPIKE_CALIB_TIMEOUT_MS + 1;
+      await ingestAccepted(session, clock.now);
+    }
+    expect(session.getSnapshot().phase).toBe("validation_pass1");
+    const skippedAfterCalib = session.getSnapshot();
+    expect(skippedAfterCalib.index).toBe(0);
+
+    session.notifyTargetDisplayed(clock.now);
+    const shown = clock.now;
+    clock.now = shown + SPIKE_VALIDATION_SETTLE_MS + SPIKE_VALIDATION_TIMEOUT_MS;
+    await ingestAccepted(session, clock.now);
+    expect(session.getSnapshot().index).toBe(1);
+    const bundleProbe = (
+      session as unknown as { counts: { skippedDots: number } }
+    ).counts;
+    expect(bundleProbe.skippedDots).toBeGreaterThanOrEqual(10);
+  });
+
+  it("does not leak timed-out calibration samples into the next dot fitRows", async () => {
+    const clock = { now: 10_000 };
+    const session = await beginSession(clock);
+    const first = session.getSnapshot().current!;
+    session.notifyTargetDisplayed(clock.now);
+    const shown = clock.now;
+    clock.now = shown + SPIKE_CALIB_SETTLE_MS + 1;
+    await ingestAccepted(session, clock.now);
+    await ingestAccepted(session, clock.now + 1);
+    clock.now = shown + SPIKE_CALIB_TIMEOUT_MS + 1;
+    await ingestAccepted(session, clock.now);
+    expect(session.getSnapshot().index).toBe(1);
+    const second = session.getSnapshot().current!;
+    expect(second.id).not.toBe(first.id);
+
+    session.notifyTargetDisplayed(clock.now);
+    clock.now += SPIKE_CALIB_SETTLE_MS + 1;
+    for (let s = 0; s < 5; s += 1) {
+      await ingestAccepted(session, clock.now + s);
+    }
+    const fitTargets = session.getFitRowTargets();
+    expect(fitTargets.every((r) => r.targetId !== first.id)).toBe(true);
+    expect(fitTargets.some((r) => r.targetId === second.id)).toBe(true);
+    expect(fitTargets.every((r) => r.targetId === second.id)).toBe(true);
+  });
+
+  it("drops a second ingest while one is in flight", async () => {
+    const clock = { now: 20_000 };
+    const session = await beginSession(clock, makeFakeEngine({ delayMs: 40 }));
+    session.notifyTargetDisplayed(clock.now);
+    clock.now += SPIKE_CALIB_SETTLE_MS + 1;
+    const first = ingestAccepted(session, clock.now);
+    const second = ingestAccepted(session, clock.now + 1);
+    const secondResult = await second;
+    expect(secondResult).toBeNull();
+    const firstResult = await first;
+    expect(firstResult).not.toBeNull();
+    expect(
+      (session as unknown as { counts: { droppedBusy: number } }).counts.droppedBusy,
+    ).toBe(1);
+  });
+
+  it("runs a full simulated protocol and passes the export whitelist", async () => {
+    const clock = { now: 100_000 };
+    const session = await beginSession(clock, makeFakeEngine({ stepMs: 1 }));
+
+    const runCalibDot = async () => {
+      session.notifyTargetDisplayed(clock.now);
+      clock.now += SPIKE_CALIB_SETTLE_MS + 1;
+      for (let s = 0; s < 5; s += 1) {
+        await ingestAccepted(session, clock.now + s);
+      }
+      clock.now += 5;
+    };
+    for (let i = 0; i < 9; i += 1) await runCalibDot();
+    expect(session.getSnapshot().phase).toBe("validation_pass1");
+
+    const runValDot = async () => {
+      session.notifyTargetDisplayed(clock.now);
+      const shown = clock.now;
+      clock.now = shown + SPIKE_VALIDATION_SETTLE_MS + 1;
+      for (let s = 0; s < 5; s += 1) {
+        await ingestAccepted(session, clock.now + s);
+      }
+      clock.now = shown + SPIKE_VALIDATION_SETTLE_MS + SPIKE_VALIDATION_RECORD_MS;
+      await ingestAccepted(session, clock.now);
+      clock.now += 5;
+    };
+    for (let i = 0; i < 16; i += 1) await runValDot();
+    expect(session.getSnapshot().phase).toBe("break");
+
+    clock.now += SPIKE_BREAK_MS + 1;
+    session.tick();
+    expect(session.getSnapshot().phase).toBe("validation_pass2");
+    for (let i = 0; i < 16; i += 1) await runValDot();
+
+    const snap = session.getSnapshot();
+    expect(snap.phase).toBe("complete");
+    expect(snap.bundle).not.toBeNull();
+    expect(snap.bundle!.passes).toHaveLength(2);
+    expect(snap.bundle!.passes[0]!.dots).toHaveLength(16);
+    expect(snap.bundle!.passes[1]!.dots).toHaveLength(16);
+
+    const payload = buildWebEyeTrackSpikeExport({
+      bundle: snap.bundle!,
+      nowMs: clock.now,
+    });
+    expect(Object.keys(payload)).toEqual([
+      "schemaVersion",
+      "exportedAtMs",
+      "privacy",
+      "experiment",
+    ]);
+    const json = webEyeTrackSpikeExportJson(payload);
+    expect(json).not.toMatch(/landmark|patch|image|pixel|tensor|frameData/i);
+    expect(Buffer.byteLength(json, "utf8")).toBeLessThan(50 * 1024);
+  });
+});
