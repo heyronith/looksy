@@ -32,6 +32,10 @@ import {
   type WetEngineFactory,
   type WebEyeTrackSpikeBundle,
 } from "./webEyeTrackSpikeSession";
+import {
+  isWetSpikeOverlayActive,
+  shouldUseFullscreenCalibrationPlane,
+} from "./webEyeTrackSpikeUi";
 
 function fixtureBundle(): WebEyeTrackSpikeBundle {
   const dots = Array.from({ length: 16 }, (_, i) => ({
@@ -83,7 +87,14 @@ function fixtureBundle(): WebEyeTrackSpikeBundle {
       viewingDistanceMm: 550,
       confirmed: true,
     },
-    counts: { noFace: 2, closedEye: 3, skippedDots: 0, droppedBusy: 0 },
+    counts: {
+      noFace: 2,
+      closedEye: 3,
+      skippedDots: 0,
+      droppedBusy: 0,
+      engineErrors: 0,
+    },
+    lastErrorMessage: null,
     timing: { medianStepMs: 11, p90StepMs: 18, effectiveFps: 28 },
     passes: [
       {
@@ -160,6 +171,7 @@ function makeFakeEngine(options?: {
   stepMs?: number;
   delayMs?: number;
   onStep?: () => void;
+  throwOnStep?: boolean | string;
 }): WetEngineFactory {
   const stepMs = options?.stepMs ?? 1;
   const delayMs = options?.delayMs ?? 0;
@@ -169,6 +181,13 @@ function makeFakeEngine(options?: {
     async initialize() {},
     async stepWithLandmarks(_frame, _result, timestampMs): Promise<GazeResult> {
       options?.onStep?.();
+      if (options?.throwOnStep) {
+        throw new Error(
+          typeof options.throwOnStep === "string"
+            ? options.throwOnStep
+            : "fake stepWithLandmarks boom",
+        );
+      }
       if (delayMs > 0) {
         await new Promise((r) => setTimeout(r, delayMs));
       }
@@ -322,6 +341,7 @@ describe("webeyetrack spike helpers", () => {
       "src/gaze/webEyeTrackSpikeSession.ts",
       "src/gaze/webEyeTrackSpikeTargets.ts",
       "src/gaze/webEyeTrackSpikeExport.ts",
+      "src/gaze/webEyeTrackSpikeUi.ts",
       "src/components/WebEyeTrackSpikePanel.tsx",
     ];
     const readAllFiles = (p: string): string[] => {
@@ -450,6 +470,47 @@ describe("webeyetrack spike session timing and concurrency", () => {
     expect(
       (session as unknown as { counts: { droppedBusy: number } }).counts.droppedBusy,
     ).toBe(1);
+  });
+
+  it("applies the fullscreen plane class while wetspike overlay phases are active", () => {
+    for (const phase of [
+      "preparing",
+      "calibration",
+      "validation_pass1",
+      "break",
+      "validation_pass2",
+      "analyzing",
+    ] as const) {
+      expect(isWetSpikeOverlayActive(phase)).toBe(true);
+      expect(shouldUseFullscreenCalibrationPlane("wetspike", true)).toBe(true);
+    }
+    expect(isWetSpikeOverlayActive("idle")).toBe(false);
+    expect(shouldUseFullscreenCalibrationPlane("wetspike", false)).toBe(false);
+    expect(shouldUseFullscreenCalibrationPlane("calibration", true)).toBe(false);
+    expect(shouldUseFullscreenCalibrationPlane("fullscreen", true)).toBe(true);
+  });
+
+  it("records stepWithLandmarks errors without stalling; dot still times out", async () => {
+    const clock = { now: 80_000 };
+    const session = await beginSession(
+      clock,
+      makeFakeEngine({ throwOnStep: "tfjs kernel exploded" }),
+    );
+    session.notifyTargetDisplayed(clock.now);
+    const shown = clock.now;
+    clock.now = shown + SPIKE_CALIB_SETTLE_MS + 1;
+    const snap = await ingestAccepted(session, clock.now);
+    expect(snap).not.toBeNull();
+    expect(snap!.counts.engineErrors).toBe(1);
+    expect(snap!.lastErrorMessage).toBe("tfjs kernel exploded");
+    expect(snap!.index).toBe(0);
+    expect(snap!.acceptedTotal).toBe(0);
+
+    clock.now = shown + SPIKE_CALIB_TIMEOUT_MS + 1;
+    const afterTimeout = await ingestAccepted(session, clock.now);
+    expect(afterTimeout!.index).toBe(1);
+    expect(afterTimeout!.counts.engineErrors).toBeGreaterThanOrEqual(1);
+    expect(afterTimeout!.phase).toBe("calibration");
   });
 
   it("runs a full simulated protocol and passes the export whitelist", async () => {

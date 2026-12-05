@@ -43,7 +43,8 @@ export function WebEyeTrackSpikePanel({ bundle }: Props) {
       </p>
       <pre className="accuracy-report" aria-label="Timing and counts">
         {`stepWithLandmarks ms median ${fmt(bundle.timing.medianStepMs)} · p90 ${fmt(bundle.timing.p90StepMs)} · effective fps ${fmt(bundle.timing.effectiveFps, 1)}
-reject counts: noFace ${bundle.counts.noFace} · closedEye ${bundle.counts.closedEye} · skippedDots ${bundle.counts.skippedDots}`}
+reject counts: noFace ${bundle.counts.noFace} · closedEye ${bundle.counts.closedEye} · skippedDots ${bundle.counts.skippedDots} · busy ${bundle.counts.droppedBusy} · engineErrors ${bundle.counts.engineErrors}
+lastError: ${bundle.lastErrorMessage ?? "—"}`}
       </pre>
 
       {bundle.passes.map((pass) => (

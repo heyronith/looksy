@@ -44,6 +44,11 @@ import {
   WebEyeTrackSpikeSession,
   type WebEyeTrackSpikeSnapshot,
 } from "../gaze/webEyeTrackSpikeSession";
+import {
+  formatWetSpikeDiagnostics,
+  isWetSpikeOverlayActive,
+  shouldUseFullscreenCalibrationPlane,
+} from "../gaze/webEyeTrackSpikeUi";
 import { estimateGaze } from "../gaze/gazeEstimator";
 import {
   assessDisplayPolicy,
@@ -208,6 +213,15 @@ const emptyWetSpike: WebEyeTrackSpikeSnapshot = {
   breakRemainingMs: 0,
   bundle: null,
   tfjsBackend: null,
+  acceptedTotal: 0,
+  counts: {
+    noFace: 0,
+    closedEye: 0,
+    skippedDots: 0,
+    droppedBusy: 0,
+    engineErrors: 0,
+  },
+  lastErrorMessage: null,
 };
 
 type RunMode =
@@ -490,7 +504,7 @@ export function CalibrationPanel({
       }
     } else if (runMode === "wetspike") {
       const phase = wetSpikeRef.current.getSnapshot().phase;
-      if (isFullscreenPresenting(phase) || phase === "break") {
+      if (isWetSpikeOverlayActive(phase)) {
         fullscreenTransitionRef.current?.requestCancel();
         setWetSpikeSession(wetSpikeRef.current.cancel());
         void terminalFullscreenRestore();
@@ -663,13 +677,7 @@ export function CalibrationPanel({
 
   useEffect(() => {
     const wetActive =
-      runMode === "wetspike" &&
-      (wetSpikeSession.phase === "preparing" ||
-        wetSpikeSession.phase === "calibration" ||
-        wetSpikeSession.phase === "validation_pass1" ||
-        wetSpikeSession.phase === "break" ||
-        wetSpikeSession.phase === "validation_pass2" ||
-        wetSpikeSession.phase === "analyzing");
+      runMode === "wetspike" && isWetSpikeOverlayActive(wetSpikeSession.phase);
     trackingApi?.setCaptureMode(wetActive);
     return () => {
       trackingApi?.setCaptureMode(false);
@@ -726,6 +734,12 @@ export function CalibrationPanel({
         })
         .then((snap) => {
           if (snap) setWetSpikeSession(snap);
+        })
+        .catch((err) => {
+          const msg =
+            err instanceof Error ? err.message : String(err);
+          setWetSpikeSession(wetSpikeRef.current.getSnapshot());
+          setSaveNote(msg.slice(0, 200));
         });
       return;
     }
@@ -1043,10 +1057,18 @@ export function CalibrationPanel({
           angularCtx,
         });
         setWetSpikeSession(snap);
+        if (snap.phase === "cancelled") {
+          trackingApi?.setCaptureMode(false);
+          setSaveNote(snap.lastErrorMessage ?? snap.message);
+          await restoreFeasibilityWindow();
+        }
         refreshSession();
       } catch (err) {
         trackingApi?.setCaptureMode(false);
-        setSaveNote(err instanceof Error ? err.message : String(err));
+        const msg = (err instanceof Error ? err.message : String(err)).slice(0, 200);
+        setWetSpikeSession(wetSpikeRef.current.getSnapshot());
+        setSaveNote(msg);
+        await restoreFeasibilityWindow();
       } finally {
         setFullscreenTransitionBusy(false);
       }
@@ -1115,8 +1137,7 @@ export function CalibrationPanel({
           : runMode === "fullscreen"
             ? isFullscreenPresenting(fullscreenSession.phase)
             : runMode === "wetspike"
-              ? isFullscreenPresenting(wetSpikeSession.phase) ||
-                wetSpikeSession.phase === "break"
+              ? isWetSpikeOverlayActive(wetSpikeSession.phase)
             : isCollectingPhase(session.phase);
 
   const experimentNeedsRestart =
@@ -1271,7 +1292,7 @@ export function CalibrationPanel({
       <div
         ref={planeRef}
         className={`calibration-plane${active ? " calibration-plane--active" : ""}${
-          runMode === "fullscreen" && active
+          shouldUseFullscreenCalibrationPlane(runMode, active)
             ? " calibration-plane--fullscreen"
             : ""
         }`}
@@ -1295,7 +1316,8 @@ export function CalibrationPanel({
                   <p className="fullscreen-cue-title">
                     {planePhase === "preparing"
                       ? "Preparing fullscreen…"
-                      : planePhase === "settling"
+                      : planePhase === "settling" ||
+                          (runMode === "wetspike" && planeSettle > 0)
                         ? `Settle ${(planeSettle / 1000).toFixed(1)}s`
                         : planePhase === "point_failed"
                           ? "Point failed — retry"
@@ -1310,19 +1332,58 @@ export function CalibrationPanel({
                     </p>
                   ) : null}
                   {runMode === "wetspike" ? (
-                    <p className="fullscreen-cue-feedback">
-                      {planePhase === "break"
-                        ? `Break ${(wetSpikeSession.breakRemainingMs / 1000).toFixed(1)}s`
-                        : planePhase === "calibration"
+                    <>
+                      <p className="fullscreen-cue-feedback">
+                        {planePhase === "calibration"
                           ? "Calibration (5 accepted frames)"
-                          : "Validation (1s accepted frames)"}
-                    </p>
+                          : "Validation (wall-clock 1s, ≥5 samples)"}
+                      </p>
+                      <p className="fullscreen-cue-diag">
+                        {formatWetSpikeDiagnostics({
+                          backend: wetSpikeSession.tfjsBackend,
+                          accepted: wetSpikeSession.acceptedTotal,
+                          noFace: wetSpikeSession.counts.noFace,
+                          closedEye: wetSpikeSession.counts.closedEye,
+                          droppedBusy: wetSpikeSession.counts.droppedBusy,
+                          engineErrors: wetSpikeSession.counts.engineErrors,
+                        })}
+                      </p>
+                      {wetSpikeSession.lastErrorMessage ? (
+                        <p className="fullscreen-cue-error" role="alert">
+                          {wetSpikeSession.lastErrorMessage}
+                        </p>
+                      ) : null}
+                    </>
                   ) : null}
                 </div>
               </>
-            ) : planePhase === "preparing" ? (
+            ) : planePhase === "preparing" ||
+              (runMode === "wetspike" && planePhase === "break") ? (
               <div className="fullscreen-cue" role="status">
-                <p className="fullscreen-cue-title">Preparing fullscreen…</p>
+                <p className="fullscreen-cue-title">
+                  {planePhase === "break"
+                    ? `Break ${(wetSpikeSession.breakRemainingMs / 1000).toFixed(1)}s`
+                    : "Preparing fullscreen…"}
+                </p>
+                {runMode === "wetspike" ? (
+                  <>
+                    <p className="fullscreen-cue-diag">
+                      {formatWetSpikeDiagnostics({
+                        backend: wetSpikeSession.tfjsBackend,
+                        accepted: wetSpikeSession.acceptedTotal,
+                        noFace: wetSpikeSession.counts.noFace,
+                        closedEye: wetSpikeSession.counts.closedEye,
+                        droppedBusy: wetSpikeSession.counts.droppedBusy,
+                        engineErrors: wetSpikeSession.counts.engineErrors,
+                      })}
+                    </p>
+                    {wetSpikeSession.lastErrorMessage ? (
+                      <p className="fullscreen-cue-error" role="alert">
+                        {wetSpikeSession.lastErrorMessage}
+                      </p>
+                    ) : null}
+                  </>
+                ) : null}
               </div>
             ) : null}
             <div className="fullscreen-overlay-controls">
@@ -1583,7 +1644,8 @@ export function CalibrationPanel({
         <p
           className={
             planePhase === "point_failed" ||
-            (runMode === "calibration" && session.planeDriftWarning)
+            (runMode === "calibration" && session.planeDriftWarning) ||
+            (runMode === "wetspike" && !!wetSpikeSession.lastErrorMessage)
               ? "error-text"
               : "fine-print"
           }
@@ -1592,6 +1654,21 @@ export function CalibrationPanel({
           {planeMessage}
           {planePhase === "point_collecting" && planeCurrent
             ? ` · rejected this point: ${planeRejects}`
+            : null}
+        </p>
+      ) : null}
+      {runMode === "wetspike" && active ? (
+        <p className="fine-print" role="status">
+          {formatWetSpikeDiagnostics({
+            backend: wetSpikeSession.tfjsBackend,
+            accepted: wetSpikeSession.acceptedTotal,
+            noFace: wetSpikeSession.counts.noFace,
+            closedEye: wetSpikeSession.counts.closedEye,
+            droppedBusy: wetSpikeSession.counts.droppedBusy,
+            engineErrors: wetSpikeSession.counts.engineErrors,
+          })}
+          {wetSpikeSession.lastErrorMessage
+            ? ` · last error: ${wetSpikeSession.lastErrorMessage}`
             : null}
         </p>
       ) : null}

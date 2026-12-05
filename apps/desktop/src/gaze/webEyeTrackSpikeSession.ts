@@ -24,6 +24,7 @@ import {
   SPIKE_VALIDATION_TIMEOUT_MIN_SAMPLES,
   SPIKE_VALIDATION_TIMEOUT_MS,
 } from "./webEyeTrackSpikeTargets";
+import { truncateErrorMessage } from "./webEyeTrackSpikeUi";
 
 type MethodId = "wet_raw" | "wet_kalman" | "uv_affine_baseline";
 type DotStatus = "ok" | "skipped_timeout";
@@ -110,7 +111,9 @@ export type WebEyeTrackSpikeBundle = {
     closedEye: number;
     skippedDots: number;
     droppedBusy: number;
+    engineErrors: number;
   };
+  lastErrorMessage: string | null;
   timing: { medianStepMs: number | null; p90StepMs: number | null; effectiveFps: number | null };
   passes: SpikePassAggregate[];
 };
@@ -144,6 +147,15 @@ export type WebEyeTrackSpikeSnapshot = {
   breakRemainingMs: number;
   bundle: WebEyeTrackSpikeBundle | null;
   tfjsBackend: "webgl" | "cpu" | null;
+  acceptedTotal: number;
+  counts: {
+    noFace: number;
+    closedEye: number;
+    skippedDots: number;
+    droppedBusy: number;
+    engineErrors: number;
+  };
+  lastErrorMessage: string | null;
 };
 
 /** Minimal engine surface used by the spike (real WebEyeTrack or test fake). */
@@ -251,7 +263,14 @@ export class WebEyeTrackSpikeSession {
   private physicalDisplay: PhysicalDisplayConfig | null = null;
   private stepDurations: number[] = [];
   private acceptedStepTimestamps: number[] = [];
-  private counts = { noFace: 0, closedEye: 0, skippedDots: 0, droppedBusy: 0 };
+  private counts = {
+    noFace: 0,
+    closedEye: 0,
+    skippedDots: 0,
+    droppedBusy: 0,
+    engineErrors: 0,
+  };
+  private lastErrorMessage: string | null = null;
   private ingestInFlight = false;
   private readonly nowMs: () => number;
   private readonly appGitSha: string;
@@ -295,7 +314,14 @@ export class WebEyeTrackSpikeSession {
     this.baselineFit = null;
     this.stepDurations = [];
     this.acceptedStepTimestamps = [];
-    this.counts = { noFace: 0, closedEye: 0, skippedDots: 0, droppedBusy: 0 };
+    this.counts = {
+      noFace: 0,
+      closedEye: 0,
+      skippedDots: 0,
+      droppedBusy: 0,
+      engineErrors: 0,
+    };
+    this.lastErrorMessage = null;
     this.ingestInFlight = false;
     this.frozenPlane = { ...options.frozenPlane };
     this.frozenWindow = { ...options.frozenWindow };
@@ -305,13 +331,21 @@ export class WebEyeTrackSpikeSession {
     this.frozenDpr = options.frozenDpr;
     this.physicalDisplay = { ...options.physicalDisplay };
     this.angularCtx = options.angularCtx;
-    this.wet = await Promise.resolve(this.createEngine(options.maxPoints));
-    await this.wet.initialize("/models/blazegaze/model.json");
-    this.backend = this.wet.backend;
+    try {
+      this.wet = await Promise.resolve(this.createEngine(options.maxPoints));
+      await this.wet.initialize("/models/blazegaze/model.json");
+      this.backend = this.wet.backend;
+    } catch (err) {
+      this.recordEngineError(err);
+      this.phase = "cancelled";
+      this.message = `WebEyeTrack init failed: ${this.lastErrorMessage}`;
+      this.disposeRuntimeOnly();
+      return this.getSnapshot();
+    }
     const targets = buildWebEyeTrackSpikeTargets(options.seed);
     this.currentTargets = targets.calibration;
     this.phase = "calibration";
-    this.message = "Calibration: collect 5 accepted frames per dot.";
+    this.message = `Calibration: collect 5 accepted frames per dot. · backend ${this.backend}`;
     return this.getSnapshot();
   }
 
@@ -393,11 +427,17 @@ export class WebEyeTrackSpikeSession {
       }
       return this.getSnapshot();
     }
-    const wetResult = await this.wet.stepWithLandmarks(
-      options.frame,
-      options.result,
-      options.timestampMs,
-    );
+    let wetResult: GazeResult;
+    try {
+      wetResult = await this.wet.stepWithLandmarks(
+        options.frame,
+        options.result,
+        options.timestampMs,
+      );
+    } catch (err) {
+      this.recordEngineError(err);
+      return this.getSnapshot();
+    }
     if (wetResult.gazeState !== "open") {
       this.counts.closedEye += 1;
       return this.getSnapshot();
@@ -418,6 +458,12 @@ export class WebEyeTrackSpikeSession {
       }
     }
     return this.getSnapshot();
+  }
+
+  private recordEngineError(err: unknown): void {
+    this.counts.engineErrors += 1;
+    this.lastErrorMessage = truncateErrorMessage(err);
+    this.message = this.lastErrorMessage;
   }
 
   tick(): WebEyeTrackSpikeSnapshot {
@@ -475,6 +521,9 @@ export class WebEyeTrackSpikeSession {
       breakRemainingMs: this.breakUntilMs == null ? 0 : Math.max(0, this.breakUntilMs - now),
       bundle: this.bundle,
       tfjsBackend: this.backend,
+      acceptedTotal: this.acceptedStepTimestamps.length,
+      counts: { ...this.counts },
+      lastErrorMessage: this.lastErrorMessage,
     };
   }
 
@@ -497,12 +546,18 @@ export class WebEyeTrackSpikeSession {
       target: { x: current.x, y: current.y },
     });
     if (this.calibCache.length < SPIKE_CALIB_ACCEPTED_FRAMES) return;
-    await this.wet!.adapt(
-      this.calibCache.map((s) => s.eyePatch),
-      this.calibCache.map((s) => s.headVector),
-      this.calibCache.map((s) => s.faceOrigin3D),
-      this.calibCache.map((s) => s.targetNorm),
-    );
+    try {
+      await this.wet!.adapt(
+        this.calibCache.map((s) => s.eyePatch),
+        this.calibCache.map((s) => s.headVector),
+        this.calibCache.map((s) => s.faceOrigin3D),
+        this.calibCache.map((s) => s.targetNorm),
+      );
+    } catch (err) {
+      this.recordEngineError(err);
+      this.calibCache = [];
+      return;
+    }
     for (const s of this.calibCache) {
       const extracted = extractGazeFeatures(s.feature, { frame: this.frozenCamera! });
       this.fitRows.push({
@@ -741,6 +796,7 @@ export class WebEyeTrackSpikeSession {
       },
       physicalDisplay: this.physicalDisplay!,
       counts: { ...this.counts },
+      lastErrorMessage: this.lastErrorMessage,
       timing: {
         medianStepMs: median(this.stepDurations),
         p90StepMs: p90(this.stepDurations),
