@@ -220,6 +220,7 @@ const emptyWetSpike: WebEyeTrackSpikeSnapshot = {
     skippedDots: 0,
     droppedBusy: 0,
     engineErrors: 0,
+    calibDotsAdapted: 0,
   },
   lastErrorMessage: null,
 };

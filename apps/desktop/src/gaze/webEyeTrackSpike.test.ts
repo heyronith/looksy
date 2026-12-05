@@ -93,6 +93,7 @@ function fixtureBundle(): WebEyeTrackSpikeBundle {
       skippedDots: 0,
       droppedBusy: 0,
       engineErrors: 0,
+      calibDotsAdapted: 9,
     },
     lastErrorMessage: null,
     timing: { medianStepMs: 11, p90StepMs: 18, effectiveFps: 28 },
@@ -172,6 +173,7 @@ function makeFakeEngine(options?: {
   delayMs?: number;
   onStep?: () => void;
   throwOnStep?: boolean | string;
+  throwOnAdapt?: boolean | string;
 }): WetEngineFactory {
   const stepMs = options?.stepMs ?? 1;
   const delayMs = options?.delayMs ?? 0;
@@ -206,7 +208,15 @@ function makeFakeEngine(options?: {
         timestamp: timestampMs,
       };
     },
-    async adapt() {},
+    async adapt() {
+      if (options?.throwOnAdapt) {
+        throw new Error(
+          typeof options.throwOnAdapt === "string"
+            ? options.throwOnAdapt
+            : "fake adapt boom",
+        );
+      }
+    },
     dispose() {},
   });
 }
@@ -343,6 +353,7 @@ describe("webeyetrack spike helpers", () => {
       "src/gaze/webEyeTrackSpikeTargets.ts",
       "src/gaze/webEyeTrackSpikeExport.ts",
       "src/gaze/webEyeTrackSpikeUi.ts",
+      "src/vendor/webeyetrack/adaptSupportBatch.ts",
       "src/components/WebEyeTrackSpikePanel.tsx",
     ];
     const readAllFiles = (p: string): string[] => {
@@ -506,6 +517,37 @@ describe("webeyetrack spike session timing and concurrency", () => {
     expect(shouldUseFullscreenCalibrationPlane("wetspike", false)).toBe(false);
     expect(shouldUseFullscreenCalibrationPlane("calibration", true)).toBe(false);
     expect(shouldUseFullscreenCalibrationPlane("fullscreen", true)).toBe(true);
+  });
+
+  it("skips a calibration dot when adapt throws, clears cache, and advances", async () => {
+    const clock = { now: 90_000 };
+    const session = await beginSession(
+      clock,
+      makeFakeEngine({ throwOnAdapt: "disposed tensor reused" }),
+    );
+    session.notifyTargetDisplayed(clock.now);
+    clock.now += SPIKE_CALIB_SETTLE_MS + 1;
+    for (let s = 0; s < 5; s += 1) {
+      await ingestAccepted(session, clock.now + s);
+    }
+    const snap = session.getSnapshot();
+    expect(snap.index).toBe(1);
+    expect(snap.counts.engineErrors).toBe(1);
+    expect(snap.counts.skippedDots).toBe(1);
+    expect(snap.counts.calibDotsAdapted).toBe(0);
+    expect(snap.lastErrorMessage).toMatch(/disposed tensor reused/);
+    expect(session.getFitRowTargets()).toHaveLength(0);
+  });
+
+  it("export with lastErrorMessage containing banned word still saves", () => {
+    const bundle = fixtureBundle();
+    bundle.lastErrorMessage = "undefined is not an object (evaluating 'info.tensor')";
+    const payload = buildWebEyeTrackSpikeExport({ bundle, nowMs: 9 });
+    expect(payload.experiment.lastErrorMessage).toBe(
+      "undefined is not an object (evaluating 'info.***')",
+    );
+    const json = webEyeTrackSpikeExportJson(payload);
+    expect(json).not.toMatch(/tensor/i);
   });
 
   it("records stepWithLandmarks errors without stalling; dot still times out", async () => {

@@ -112,6 +112,7 @@ export type WebEyeTrackSpikeBundle = {
     skippedDots: number;
     droppedBusy: number;
     engineErrors: number;
+    calibDotsAdapted: number;
   };
   lastErrorMessage: string | null;
   timing: { medianStepMs: number | null; p90StepMs: number | null; effectiveFps: number | null };
@@ -154,6 +155,7 @@ export type WebEyeTrackSpikeSnapshot = {
     skippedDots: number;
     droppedBusy: number;
     engineErrors: number;
+    calibDotsAdapted: number;
   };
   lastErrorMessage: string | null;
 };
@@ -269,6 +271,7 @@ export class WebEyeTrackSpikeSession {
     skippedDots: 0,
     droppedBusy: 0,
     engineErrors: 0,
+    calibDotsAdapted: 0,
   };
   private lastErrorMessage: string | null = null;
   private ingestInFlight = false;
@@ -315,6 +318,7 @@ export class WebEyeTrackSpikeSession {
       skippedDots: 0,
       droppedBusy: 0,
       engineErrors: 0,
+      calibDotsAdapted: 0,
     };
     this.lastErrorMessage = null;
     this.ingestInFlight = false;
@@ -581,8 +585,11 @@ export class WebEyeTrackSpikeSession {
     } catch (err) {
       this.recordEngineError(err);
       this.calibCache = [];
+      this.counts.skippedDots += 1;
+      this.advanceDot();
       return;
     }
+    this.counts.calibDotsAdapted += 1;
     for (const s of this.calibCache) {
       const extracted = extractGazeFeatures(s.feature, { frame: this.frozenCamera! });
       this.fitRows.push({

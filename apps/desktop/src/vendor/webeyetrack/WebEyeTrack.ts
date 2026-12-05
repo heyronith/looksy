@@ -21,6 +21,10 @@ import {
   applyAffineMatrix,
 } from "./utils/mathUtils";
 import { KalmanFilter2D } from "./utils/filter";
+import {
+  buildCalibSupportBatch,
+  disposeCalibSupportBatch,
+} from "./adaptSupportBatch";
 
 interface SupportX {
   eyePatches: tf.Tensor;
@@ -146,7 +150,6 @@ export default class WebEyeTrack {
 
     if (!this.intrinsicsMatrixSet) {
       this.intrinsicsMatrix = createIntrinsicsMatrix(width, height);
-      this.intrinsicsMatrixSet = true;
     }
 
     const landmarks = result.faceLandmarks[0];
@@ -191,17 +194,15 @@ export default class WebEyeTrack {
     innerLR: number = 1e-5,
     ptType: "calib" = "calib",
   ): Promise<void> {
-
     this.pruneCalibData();
 
-    // Prepare the inputs
-    void stepsInner;
-    void innerLR;
+    // Upstream order: Adam optimizer, then generateSupport / push, then affine, then inner steps.
+    const opt = tf.train.adam(innerLR, 0.85, 0.9, 1e-8);
     const { supportX, supportY } = generateSupport(
       eyePatches,
       headVectors,
       faceOrigins3D,
-      normPogs
+      normPogs,
     );
 
     this.calibData.supportX.push(supportX);
@@ -209,46 +210,66 @@ export default class WebEyeTrack {
     this.calibData.timestamps.push(Date.now());
     this.calibData.ptType.push(ptType);
 
-    let tfEyePatches: tf.Tensor;
-    let tfHeadVectors: tf.Tensor;
-    let tfFaceOrigins3D: tf.Tensor;
-    let tfSupportY: tf.Tensor;
-    if (this.calibData.supportX.length > 1) {
-      tfEyePatches = tf.concat(this.calibData.supportX.map(s => s.eyePatches), 0);
-      tfHeadVectors = tf.concat(this.calibData.supportX.map(s => s.headVectors), 0);
-      tfFaceOrigins3D = tf.concat(this.calibData.supportX.map(s => s.faceOrigins3D), 0);
-      tfSupportY = tf.concat(this.calibData.supportY, 0);
-    } else {
-      tfEyePatches = supportX.eyePatches;
-      tfHeadVectors = supportX.headVectors;
-      tfFaceOrigins3D = supportX.faceOrigins3D;
-      tfSupportY = supportY;
-    }
+    const batch = buildCalibSupportBatch(
+      this.calibData.supportX,
+      this.calibData.supportY,
+    );
+    const { tfEyePatches, tfHeadVectors, tfFaceOrigins3D, tfSupportY } = batch;
 
-    if (tfEyePatches.shape[0] > 3) {
-      const supportPreds = tf.tidy(() => {
-        return this.blazeGaze.predict(
-          tfEyePatches,
-          tfHeadVectors,
-          tfFaceOrigins3D
+    try {
+      // Affine fit first (upstream: only when batch size > 3).
+      if (tfEyePatches.shape[0]! > 3) {
+        const supportPreds = tf.tidy(() => {
+          return this.blazeGaze.predict(
+            tfEyePatches,
+            tfHeadVectors,
+            tfFaceOrigins3D,
+          );
+        });
+        const [supportPredsNumber, supportYNumber] = await Promise.all([
+          supportPreds.array() as Promise<number[][]>,
+          tfSupportY.array() as Promise<number[][]>,
+        ]);
+        tf.dispose(supportPreds);
+        const affineMatrixML = computeAffineMatrixML(
+          supportPredsNumber,
+          supportYNumber,
         );
-      })
-      const [supportPredsNumber, supportYNumber] = await Promise.all([
-        supportPreds.array() as Promise<number[][]>,
-        tfSupportY.array() as Promise<number[][]>
-      ]);
-      tf.dispose(supportPreds);
-      const affineMatrixML = computeAffineMatrixML(
-        supportPredsNumber,
-        supportYNumber
-      )
-      if (this.affineMatrix) {
-        tf.dispose(this.affineMatrix);
+        if (this.affineMatrix) {
+          tf.dispose(this.affineMatrix);
+        }
+        this.affineMatrix = tf.tensor2d(affineMatrixML, [2, 3], "float32");
       }
-      this.affineMatrix = tf.tensor2d(affineMatrixML, [2, 3], 'float32');
-    }
 
-    tf.dispose([tfEyePatches, tfHeadVectors, tfFaceOrigins3D, tfSupportY]);
+      // Inner fine-tuning loop (upstream defaults: stepsInner=1, innerLR=1e-5).
+      tf.tidy(() => {
+        for (let i = 0; i < stepsInner; i++) {
+          const { grads, value: loss } = tf.variableGrads(() => {
+            const preds = this.blazeGaze.predict(
+              tfEyePatches,
+              tfHeadVectors,
+              tfFaceOrigins3D,
+            );
+            const predsTransformed = this.affineMatrix
+              ? applyAffineMatrix(this.affineMatrix, preds)
+              : preds;
+            const stepLoss = tf.losses.meanSquaredError(
+              tfSupportY,
+              predsTransformed,
+            );
+            return stepLoss.asScalar();
+          });
+          // Upstream applies grads via Adam; loss logging removed for offline spike.
+          // @ts-expect-error tfjs Optimizer.applyGradients typing is incomplete
+          opt.applyGradients(grads);
+          void loss;
+        }
+      });
+    } finally {
+      opt.dispose();
+      // Dispose only concat-allocated tensors — never calibData storage.
+      disposeCalibSupportBatch(batch);
+    }
   }
 
   async stepWithLandmarks(

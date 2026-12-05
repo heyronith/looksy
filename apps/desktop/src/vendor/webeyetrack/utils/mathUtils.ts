@@ -429,8 +429,11 @@ export function partialProcrustesTranslation2D(
 export function refineDepthByRadialMagnitude(
   finalProjectedPts: [number, number][],
   detected2D: [number, number][],
-  oldZ: number
+  oldZ: number,
+  // Upstream default retained for call-site compatibility (unused in body).
+  _alpha = 0.5,
 ): number {
+  void _alpha;
   const numPts = finalProjectedPts.length;
 
   // Compute centroid of detected 2D
@@ -531,6 +534,7 @@ export function faceReconstruction(
         projectedPts,
         detected2D,
         finalTransform.get(2, 3),
+        0.5,
       );
       if (Math.abs(newZ - finalTransform.get(2, 3)) < 0.25) break;
 
