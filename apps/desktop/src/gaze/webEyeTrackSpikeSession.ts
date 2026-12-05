@@ -72,8 +72,10 @@ export type SpikeDotAggregate = {
 };
 
 export type SpikeTfMemorySnap = {
-  numTensors: number;
-  numBytes: number;
+  /** tf.memory().numTensors — renamed so export JSON avoids banned "tensor". */
+  liveObjects: number;
+  /** tf.memory().numBytes */
+  liveBytes: number;
 };
 
 type StepSample = {
@@ -702,7 +704,7 @@ export class WebEyeTrackSpikeSession {
     try {
       const tf = await import("@tensorflow/tfjs");
       const m = tf.memory();
-      return { numTensors: m.numTensors, numBytes: m.numBytes };
+      return { liveObjects: m.numTensors, liveBytes: m.numBytes };
     } catch {
       return null;
     }

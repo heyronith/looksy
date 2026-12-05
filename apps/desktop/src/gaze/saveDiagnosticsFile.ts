@@ -35,6 +35,7 @@ import type { FullScreenFeasibilityBundle } from "./fullScreenFeasibilityTypes";
 import {
   buildWebEyeTrackSpikeExport,
   defaultWebEyeTrackSpikeFilename,
+  WEB_EYE_TRACK_SPIKE_BANNED_TERM_SOURCE,
   type WebEyeTrackSpikeExportV1,
   webEyeTrackSpikeExportJson,
 } from "./webEyeTrackSpikeExport";
@@ -377,8 +378,8 @@ export async function exportWebEyeTrackSpikeToNativeFile(options: {
   });
   const contents = webEyeTrackSpikeExportJson(payload);
   const defaultFilename = defaultWebEyeTrackSpikeFilename(payload.exportedAtMs);
-  const forbiddenPattern =
-    /landmark|patch|image|pixel|tensor|frameData|left_iris|right_iris|face_landmarks/i;
+  // Fresh RegExp each call — do not use /g (lastIndex) with .test().
+  const forbiddenPattern = new RegExp(WEB_EYE_TRACK_SPIKE_BANNED_TERM_SOURCE, "i");
   if (forbiddenPattern.test(contents)) {
     return {
       status: "error",

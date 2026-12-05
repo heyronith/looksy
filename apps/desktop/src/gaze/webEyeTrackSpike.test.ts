@@ -19,8 +19,10 @@ import {
 } from "./webEyeTrackSpikeTargets";
 import {
   buildWebEyeTrackSpikeExport,
+  WEB_EYE_TRACK_SPIKE_BANNED_TERM_SOURCE,
   webEyeTrackSpikeExportJson,
 } from "./webEyeTrackSpikeExport";
+import { exportWebEyeTrackSpikeToNativeFile } from "./saveDiagnosticsFile";
 import {
   buildAngularGeometryContext,
   signedAxisVisualAngleDegrees,
@@ -115,9 +117,9 @@ function fixtureBundle(): WebEyeTrackSpikeBundle {
     lastErrorMessage: null,
     wetAffineMatrix: [1, 0, 0.01, 0, 1, -0.02],
     memory: {
-      afterCalib: { numTensors: 120, numBytes: 4_000_000 },
-      afterPass1: { numTensors: 122, numBytes: 4_100_000 },
-      afterPass2: { numTensors: 124, numBytes: 4_200_000 },
+      afterCalib: { liveObjects: 120, liveBytes: 4_000_000 },
+      afterPass1: { liveObjects: 122, liveBytes: 4_100_000 },
+      afterPass2: { liveObjects: 124, liveBytes: 4_200_000 },
     },
     timing: { medianStepMs: 11, p90StepMs: 18, effectiveFps: 28 },
     calibration: Array.from({ length: 25 }, (_, i) => {
@@ -383,10 +385,9 @@ describe("webeyetrack spike helpers", () => {
       "experiment",
     ]);
     const json = webEyeTrackSpikeExportJson(payload);
-    // numTensors is an allowed tf.memory() metric name in schema v2 exports.
-    expect(json.replaceAll('"numTensors"', '"numLive"')).not.toMatch(
-      /landmark|patch|image|pixel|tensor|frameData/i,
-    );
+    expect(json).not.toMatch(new RegExp(WEB_EYE_TRACK_SPIKE_BANNED_TERM_SOURCE, "i"));
+    expect(json).toMatch(/"liveObjects"/);
+    expect(json).toMatch(/"liveBytes"/);
     const obj = JSON.parse(json);
     const visit = (v: unknown): void => {
       if (Array.isArray(v)) expect(v.length).toBeLessThanOrEqual(25);
@@ -653,7 +654,7 @@ describe("webeyetrack spike session timing and concurrency", () => {
       "undefined is not an object (evaluating 'info.***')",
     );
     const json = webEyeTrackSpikeExportJson(payload);
-    expect(json.replaceAll('"numTensors"', '"numLive"')).not.toMatch(/tensor/i);
+    expect(json).not.toMatch(new RegExp(WEB_EYE_TRACK_SPIKE_BANNED_TERM_SOURCE, "i"));
   });
 
   it("records stepWithLandmarks errors without stalling; dot still times out", async () => {
@@ -754,12 +755,99 @@ describe("webeyetrack spike session timing and concurrency", () => {
       "experiment",
     ]);
     const json = webEyeTrackSpikeExportJson(payload);
-    expect(json.replaceAll('"numTensors"', '"numLive"')).not.toMatch(
-      /landmark|patch|image|pixel|tensor|frameData/i,
-    );
+    expect(json).not.toMatch(new RegExp(WEB_EYE_TRACK_SPIKE_BANNED_TERM_SOURCE, "i"));
     expect(json).toMatch(/"usedForAdapt"/);
     expect(json).toMatch(/"afterCalib"/);
-    expect(json).toMatch(/"numTensors"/);
+    expect(json).toMatch(/"liveObjects"/);
+    expect(json).toMatch(/"liveBytes"/);
     expect(Buffer.byteLength(json, "utf8")).toBeLessThan(80 * 1024);
+  });
+
+  it("native export of a complete simulated run returns saved (guard accepts every real field)", async () => {
+    const clock = { now: 200_000 };
+    const session = await beginSession(clock, makeFakeEngine({ stepMs: 1 }));
+
+    const runCalibDot = async () => {
+      session.notifyTargetDisplayed(clock.now);
+      clock.now += SPIKE_CALIB_SETTLE_MS + 1;
+      for (let s = 0; s < 5; s += 1) {
+        await ingestAccepted(session, clock.now + s);
+      }
+      clock.now += 5;
+    };
+    for (let i = 0; i < 25; i += 1) await runCalibDot();
+
+    const runValDot = async () => {
+      session.notifyTargetDisplayed(clock.now);
+      const shown = clock.now;
+      clock.now = shown + SPIKE_VALIDATION_SETTLE_MS + 1;
+      for (let s = 0; s < 5; s += 1) {
+        await ingestAccepted(session, clock.now + s);
+      }
+      clock.now = shown + SPIKE_VALIDATION_SETTLE_MS + SPIKE_VALIDATION_RECORD_MS;
+      await ingestAccepted(session, clock.now);
+      clock.now += 5;
+    };
+    for (let i = 0; i < 16; i += 1) await runValDot();
+    clock.now += SPIKE_BREAK_MS + 1;
+    session.tick();
+    for (let i = 0; i < 16; i += 1) await runValDot();
+
+    const snap = session.getSnapshot();
+    expect(snap.phase).toBe("complete");
+    const bundle = snap.bundle!;
+    expect(bundle.lastErrorMessage).toBeNull();
+    expect(bundle.wetAffineMatrix).toEqual([1, 0, 0.02, 0, 1, -0.01]);
+    expect(bundle.counts.calibDotsAdapted).toBe(SPIKE_ADAPT_DOT_COUNT);
+    expect(bundle.calibration.filter((d) => d.usedForAdapt === true)).toHaveLength(9);
+    expect(bundle.calibration.filter((d) => d.usedForAdapt === false)).toHaveLength(16);
+    expect(bundle.memory.afterCalib).toEqual(
+      expect.objectContaining({
+        liveObjects: expect.any(Number),
+        liveBytes: expect.any(Number),
+      }),
+    );
+    expect(bundle.memory.afterPass1).toEqual(
+      expect.objectContaining({
+        liveObjects: expect.any(Number),
+        liveBytes: expect.any(Number),
+      }),
+    );
+    expect(bundle.memory.afterPass2).toEqual(
+      expect.objectContaining({
+        liveObjects: expect.any(Number),
+        liveBytes: expect.any(Number),
+      }),
+    );
+    expect(bundle.passes).toHaveLength(2);
+    expect(bundle.passes[0]!.dots).toHaveLength(16);
+    expect(bundle.passes[1]!.dots).toHaveLength(16);
+
+    let savedContents = "";
+    const result = await exportWebEyeTrackSpikeToNativeFile({
+      bundle,
+      nowMs: clock.now,
+      saveFn: async (contents, defaultFilename) => {
+        savedContents = contents;
+        expect(defaultFilename).toMatch(/^looksy-webeyetrack-spike-\d+\.json$/);
+        expect(contents).not.toMatch(
+          new RegExp(WEB_EYE_TRACK_SPIKE_BANNED_TERM_SOURCE, "i"),
+        );
+        return "/tmp/looksy-webeyetrack-spike-guard.json";
+      },
+    });
+    expect(result.status).toBe("saved");
+    if (result.status === "saved") {
+      expect(result.path).toBe("/tmp/looksy-webeyetrack-spike-guard.json");
+    }
+    expect(savedContents).toMatch(/"liveObjects"/);
+    expect(savedContents).toMatch(/"liveBytes"/);
+    expect(savedContents).toMatch(/"usedForAdapt"/);
+    expect(savedContents).toMatch(/"wetAffineMatrix"/);
+    expect(savedContents).toMatch(/"medianPred"/);
+    expect(savedContents).toMatch(/"signedErrDeg"/);
+    expect(savedContents).toMatch(/"afterCalib"/);
+    expect(savedContents).toMatch(/"afterPass1"/);
+    expect(savedContents).toMatch(/"afterPass2"/);
   });
 });
