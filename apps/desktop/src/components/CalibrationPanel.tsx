@@ -49,6 +49,7 @@ import {
   isWetSpikeOverlayActive,
   shouldUseFullscreenCalibrationPlane,
 } from "../gaze/webEyeTrackSpikeUi";
+import { SPIKE_MAX_POINTS } from "../gaze/webEyeTrackSpikeTargets";
 import { estimateGaze } from "../gaze/gazeEstimator";
 import {
   assessDisplayPolicy,
@@ -1062,7 +1063,7 @@ export function CalibrationPanel({
         trackingApi?.setCaptureMode(true);
         const snap = await wetSpikeRef.current.loadAndStart({
           seed: Date.now() >>> 0,
-          maxPoints: 9,
+          maxPoints: SPIKE_MAX_POINTS,
           frozenPlane: outcome.frozenPlane,
           frozenWindow: outcome.frozenWindow,
           frozenCamera: { widthPx: metrics.cameraWidth, heightPx: metrics.cameraHeight },
@@ -1332,10 +1333,12 @@ export function CalibrationPanel({
                       ? "Preparing fullscreen…"
                       : planePhase === "settling" ||
                           (runMode === "wetspike" && planeSettle > 0)
-                        ? `Settle ${(planeSettle / 1000).toFixed(1)}s`
+                        ? `Settle ${(planeSettle / 1000).toFixed(1)}s · ${Math.round(planeProgress * 100)}%`
                         : planePhase === "point_failed"
                           ? "Point failed — retry"
-                          : `Fixate · ${planeCollected}/${planeNeeded}`}
+                          : runMode === "wetspike"
+                            ? `Fixate · ${planeCollected}/${planeNeeded} · ${Math.round(planeProgress * 100)}%`
+                            : `Fixate · ${planeCollected}/${planeNeeded}`}
                   </p>
                   {planeCurrent.headCue ? (
                     <p className="fullscreen-cue-pose">{planeCurrent.headCue}</p>
@@ -1376,7 +1379,7 @@ export function CalibrationPanel({
               <div className="fullscreen-cue" role="status">
                 <p className="fullscreen-cue-title">
                   {planePhase === "break"
-                    ? `Break ${(wetSpikeSession.breakRemainingMs / 1000).toFixed(1)}s`
+                    ? `Break ${(wetSpikeSession.breakRemainingMs / 1000).toFixed(1)}s · ${Math.round(planeProgress * 100)}%`
                     : "Preparing fullscreen…"}
                 </p>
                 {runMode === "wetspike" ? (

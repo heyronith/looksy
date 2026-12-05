@@ -48,7 +48,8 @@ export function buildWebEyeTrackSpikeExport(options: {
 }
 
 export function webEyeTrackSpikeExportJson(payload: WebEyeTrackSpikeExportV1): string {
-  return `${JSON.stringify(payload, null, 2)}\n`;
+  // Compact JSON — schema v2 per-dot medians must stay under the 80 KB export guard.
+  return `${JSON.stringify(payload)}\n`;
 }
 
 export function defaultWebEyeTrackSpikeFilename(exportedAtMs: number): string {

@@ -18,7 +18,10 @@ import {
   buildWebEyeTrackSpikeExport,
   webEyeTrackSpikeExportJson,
 } from "./webEyeTrackSpikeExport";
-import { buildAngularGeometryContext } from "./physicalDisplayGeometry";
+import {
+  buildAngularGeometryContext,
+  signedAxisVisualAngleDegrees,
+} from "./physicalDisplayGeometry";
 import { MESH } from "./types";
 import type { FaceFeaturesV1 } from "../tracking/types";
 import type { GazeResult } from "../vendor/webeyetrack/types";
@@ -48,9 +51,20 @@ function fixtureBundle(): WebEyeTrackSpikeBundle {
       wet_kalman: { errDeg: 5.8, errHDeg: 2.9, errVDeg: 2.5, jitterDeg: 0.6 },
       uv_affine_baseline: { errDeg: 7.2, errHDeg: 3.8, errVDeg: 3.2, jitterDeg: 1.1 },
     },
+    medianPred: {
+      wetModel: { x: 0.21, y: 0.21 },
+      wetRaw: { x: 0.22, y: 0.22 },
+      wetKalman: { x: 0.215, y: 0.215 },
+      baseline: { x: 0.23, y: 0.23 },
+    },
+    signedErrDeg: {
+      wetRaw: { dxDeg: 0.4, dyDeg: 0.3 },
+      wetKalman: { dxDeg: 0.3, dyDeg: 0.2 },
+      baseline: { dxDeg: 0.5, dyDeg: 0.4 },
+    },
   }));
   return {
-    schemaVersion: 1,
+    schemaVersion: 2,
     createdAtMs: 1,
     appGitSha: "abc123",
     upstreamCommit: "75fbd2f5f784f2eb3a39675a8dcbf1b01c697f1c",
@@ -60,7 +74,7 @@ function fixtureBundle(): WebEyeTrackSpikeBundle {
     },
     tfjsBackend: "webgl",
     protocol: {
-      calibration: { settleMs: 800, acceptedFrames: 5, timeoutMs: 4000 },
+      calibration: { settleMs: 800, acceptedFrames: 5, timeoutMs: 4000, dotCount: 25 },
       validation: {
         settleMs: 600,
         recordMs: 1000,
@@ -68,8 +82,8 @@ function fixtureBundle(): WebEyeTrackSpikeBundle {
         minAcceptedFrames: 5,
         dotCount: 16,
       },
-      breakMs: 60_000,
-      maxPoints: 9,
+      breakMs: 30_000,
+      maxPoints: 25,
     },
     display: {
       windowPx: {
@@ -93,10 +107,16 @@ function fixtureBundle(): WebEyeTrackSpikeBundle {
       skippedDots: 0,
       droppedBusy: 0,
       engineErrors: 0,
-      calibDotsAdapted: 9,
+      calibDotsAdapted: 25,
     },
     lastErrorMessage: null,
+    wetAffineMatrix: [1, 0, 0.01, 0, 1, -0.02],
     timing: { medianStepMs: 11, p90StepMs: 18, effectiveFps: 28 },
+    calibration: dots.slice(0, 16).map((d, i) => ({
+      ...d,
+      targetId: `calib-${i + 1}`,
+      targetNorm: { x: 0.1 + (i % 5) * 0.2, y: 0.1 + Math.floor(i / 5) * 0.2 },
+    })),
     passes: [
       {
         pass: 1,
@@ -202,12 +222,14 @@ function makeFakeEngine(options?: {
         faceOrigin3D: [0, 0, 0.5],
         metric_transform: {} as GazeResult["metric_transform"],
         gazeState: "open",
+        normPogModel: [-0.05, -0.04],
         normPogRaw: [0, 0],
         normPog: [0, 0],
         durations: { total: stepMs },
         timestamp: timestampMs,
       };
     },
+    getAffineMatrixFlat: () => [1, 0, 0.02, 0, 1, -0.01],
     async adapt() {
       if (options?.throwOnAdapt) {
         throw new Error(
@@ -271,7 +293,7 @@ async function beginSession(
   session.markPreparing();
   await session.loadAndStart({
     seed: 42,
-    maxPoints: 9,
+    maxPoints: 25,
     ...frozenFixtures(),
   });
   return session;
@@ -299,8 +321,8 @@ describe("webeyetrack spike helpers", () => {
     );
   });
 
-  it("builds 9 calibration and 16 validation targets, disjoint and in-bounds", () => {
-    expect(WEBEYETRACK_SPIKE_CALIBRATION_TARGETS).toHaveLength(9);
+  it("builds 25 calibration and 16 validation targets, disjoint and in-bounds", () => {
+    expect(WEBEYETRACK_SPIKE_CALIBRATION_TARGETS).toHaveLength(25);
     expect(WEBEYETRACK_SPIKE_VALIDATION_TARGETS).toHaveLength(16);
     const set9 = new Set(WEBEYETRACK_SPIKE_CALIBRATION_TARGETS.map((t) => `${t.x},${t.y}`));
     const set16 = new Set(WEBEYETRACK_SPIKE_VALIDATION_TARGETS.map((t) => `${t.x},${t.y}`));
@@ -312,7 +334,7 @@ describe("webeyetrack spike helpers", () => {
       expect(t.y).toBeLessThan(1);
     }
     const plan = buildWebEyeTrackSpikeTargets(123);
-    expect(plan.calibration).toHaveLength(9);
+    expect(plan.calibration).toHaveLength(25);
     expect(plan.pass1).toHaveLength(16);
     expect(plan.pass2).toHaveLength(16);
   });
@@ -339,11 +361,11 @@ describe("webeyetrack spike helpers", () => {
     expect(json).not.toMatch(/landmark|patch|image|pixel|tensor|frameData/i);
     const obj = JSON.parse(json);
     const visit = (v: unknown): void => {
-      if (Array.isArray(v)) expect(v.length).toBeLessThanOrEqual(16);
+      if (Array.isArray(v)) expect(v.length).toBeLessThanOrEqual(25);
       if (v && typeof v === "object") for (const x of Object.values(v)) visit(x);
     };
     visit(obj);
-    expect(Buffer.byteLength(json, "utf8")).toBeLessThan(50 * 1024);
+    expect(Buffer.byteLength(json, "utf8")).toBeLessThan(80 * 1024);
   });
 
   it("no-network strings in vendored and spike code", () => {
@@ -406,7 +428,7 @@ describe("webeyetrack spike session timing and concurrency", () => {
       const session = await beginSession(clock, makeFakeEngine({ stepMs }));
       // Skip calibration by jumping into validation with a prepared session:
       // finish all 9 calib dots quickly.
-      for (let d = 0; d < 9; d += 1) {
+      for (let d = 0; d < 25; d += 1) {
         session.notifyTargetDisplayed(clock.now);
         clock.now += SPIKE_CALIB_SETTLE_MS + 1;
         for (let s = 0; s < 5; s += 1) {
@@ -539,6 +561,62 @@ describe("webeyetrack spike session timing and concurrency", () => {
     expect(session.getFitRowTargets()).toHaveLength(0);
   });
 
+  it("signed visual-angle errors are positive when prediction is right/below target", () => {
+    const ctx = buildAngularGeometryContext({
+      physical: {
+        widthMm: 345,
+        heightMm: 215,
+        viewingDistanceMm: 550,
+        confirmed: true,
+      },
+      frozen: {
+        window: {
+          outerX: 0,
+          outerY: 0,
+          outerWidth: 2880,
+          outerHeight: 1800,
+          innerWidth: 2880,
+          innerHeight: 1800,
+          scaleFactor: 2,
+          fullscreen: true,
+          decorations: false,
+        },
+        plane: { left: 0, top: 0, width: 1440, height: 900 },
+        camera: { widthPx: 1280, heightPx: 720 },
+        devicePixelRatio: 2,
+      },
+    });
+    const plane = { left: 0, top: 0, width: 1440, height: 900 };
+    const dx = signedAxisVisualAngleDegrees({
+      fromNorm: { x: 0.5, y: 0.5 },
+      toNorm: { x: 0.6, y: 0.5 },
+      axis: "x",
+      plane,
+      ctx,
+    });
+    const dy = signedAxisVisualAngleDegrees({
+      fromNorm: { x: 0.5, y: 0.5 },
+      toNorm: { x: 0.5, y: 0.6 },
+      axis: "y",
+      plane,
+      ctx,
+    });
+    expect(dx).toBeGreaterThan(0);
+    expect(dy).toBeGreaterThan(0);
+    const exportDot = fixtureBundle().passes[0]!.dots[0]!;
+    // Fixture prediction right/below target → positive signed errors.
+    expect(exportDot.signedErrDeg.wetRaw.dxDeg).toBeGreaterThan(0);
+    expect(exportDot.signedErrDeg.wetRaw.dyDeg).toBeGreaterThan(0);
+    const payload = buildWebEyeTrackSpikeExport({
+      bundle: fixtureBundle(),
+      nowMs: 3,
+    });
+    const json = webEyeTrackSpikeExportJson(payload);
+    expect(json).toMatch(/"dxDeg"/);
+    expect(json).toMatch(/"medianPred"/);
+    expect(Buffer.byteLength(json, "utf8")).toBeLessThan(80 * 1024);
+  });
+
   it("export with lastErrorMessage containing banned word still saves", () => {
     const bundle = fixtureBundle();
     bundle.lastErrorMessage = "undefined is not an object (evaluating 'info.tensor')";
@@ -585,7 +663,7 @@ describe("webeyetrack spike session timing and concurrency", () => {
       }
       clock.now += 5;
     };
-    for (let i = 0; i < 9; i += 1) await runCalibDot();
+    for (let i = 0; i < 25; i += 1) await runCalibDot();
     expect(session.getSnapshot().phase).toBe("validation_pass1");
 
     const runValDot = async () => {
@@ -626,6 +704,6 @@ describe("webeyetrack spike session timing and concurrency", () => {
     ]);
     const json = webEyeTrackSpikeExportJson(payload);
     expect(json).not.toMatch(/landmark|patch|image|pixel|tensor|frameData/i);
-    expect(Buffer.byteLength(json, "utf8")).toBeLessThan(50 * 1024);
+    expect(Buffer.byteLength(json, "utf8")).toBeLessThan(80 * 1024);
   });
 });

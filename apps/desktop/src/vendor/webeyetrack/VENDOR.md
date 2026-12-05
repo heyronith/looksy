@@ -18,8 +18,11 @@ Imported path: js/src
   (`handleClick`, `clickTTL`, `latestMouseClick`, `ptType: 'click'` pruning).
 - Added `normPogRaw` to gaze result (post-affine, pre-Kalman) while preserving
   `normPog` (Kalman-smoothed).
+- Added `normPogModel` = BlazeGaze output before the affine matrix (pre-affine,
+  pre-Kalman), for offline mapping / fusion analysis.
+- Added `getAffineMatrixFlat()` returning the fitted 2×3 affine as 6 numbers.
 - Added runtime backend capture (`webgl` then `cpu` fallback) on `initialize`.
-- Made `maxPoints` constructor-configurable (spike protocol uses 9).
+- Made `maxPoints` constructor-configurable (spike protocol uses 25).
 - Changed BlazeGaze model loading path to local offline path:
   - `/models/blazegaze/model.json`
 - Removed URL comments from vendored files to satisfy offline no-network checks.
@@ -39,7 +42,9 @@ Imported path: js/src
 | --- | --- | --- |
 | Face landmarker | Internal `FaceLandmarkerClient` in `step()` | App-supplied result via `stepWithLandmarks` |
 | Clicks | `handleClick` + click TTL prune | Removed |
-| `normPogRaw` | Absent | Present (pre-Kalman) |
+| `normPogRaw` | Absent | Present (post-affine, pre-Kalman) |
+| `normPogModel` | Absent | Present (pre-affine BlazeGaze output) |
+| `getAffineMatrixFlat` | Absent | Present (6 numbers or null) |
 | Backend | Implicit tfjs default | Explicit webgl→cpu + `backend` field |
 | `maxPoints` / `clickTTL` | Both constructor args | `maxPoints` only |
 | Model init arg | `baseUrl` for landmarker+model | Offline `modelPath` for BlazeGaze only |

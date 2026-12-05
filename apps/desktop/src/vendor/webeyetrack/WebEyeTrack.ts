@@ -297,6 +297,7 @@ export default class WebEyeTrack {
           kalmanFilter: 0,
           total: 0
         },
+        normPogModel: [0, 0],
         normPogRaw: [0, 0],
         timestamp: timestampMs,
       };
@@ -322,6 +323,7 @@ export default class WebEyeTrack {
         faceOrigin3D: faceOrigin3D,
         metric_transform: {rows: 3, columns: 3, data: [1, 0, 0, 1, 0, 0, 1, 0, 0]},
         gazeState: gaze_state,
+        normPogModel: [0, 0],
         normPogRaw: [0, 0],
         normPog: [0, 0],
         durations: {
@@ -335,25 +337,35 @@ export default class WebEyeTrack {
       };
     }
 
-    const [predNormPog, tic4] = tf.tidy(() => {
+    const [predModel, predRaw, tic4] = tf.tidy(() => {
       const inputTensor = tf.browser.fromPixels(eyePatch).toFloat().expandDims(0);
       const normalizedInputTensor = inputTensor.div(tf.scalar(255.0));
       const headVectorTensor = tf.tensor2d(headVector, [1, 3]);
       const faceOriginTensor = tf.tensor2d(faceOrigin3D, [1, 3]);
-      let outputTensor = this.blazeGaze.predict(normalizedInputTensor, headVectorTensor, faceOriginTensor);
+      const modelTensor = this.blazeGaze.predict(
+        normalizedInputTensor,
+        headVectorTensor,
+        faceOriginTensor,
+      );
       tf.dispose([inputTensor, normalizedInputTensor, headVectorTensor, faceOriginTensor]);
       const tic4 = performance.now();
+      let rawTensor = modelTensor;
       if (this.affineMatrix) {
-        outputTensor = applyAffineMatrix(this.affineMatrix, outputTensor);
+        rawTensor = applyAffineMatrix(this.affineMatrix, modelTensor);
       }
-      if (!outputTensor || outputTensor.shape.length === 0) {
+      if (!rawTensor || rawTensor.shape.length === 0) {
         throw new Error("BlazeGaze model did not return valid output");
       }
-      return [outputTensor, tic4];
+      return [modelTensor, rawTensor, tic4];
     });
 
-    const normPogRaw = predNormPog.arraySync() as number[][];
-    tf.dispose(predNormPog);
+    const normPogModel = predModel.arraySync() as number[][];
+    const normPogRaw = predRaw.arraySync() as number[][];
+    if (predModel === predRaw) {
+      tf.dispose(predModel);
+    } else {
+      tf.dispose([predModel, predRaw]);
+    }
 
     const kalmanOutput = this.kalmanFilter.step(normPogRaw[0]!);
     const tic5 = performance.now();
@@ -378,6 +390,7 @@ export default class WebEyeTrack {
       faceOrigin3D: faceOrigin3D,
       metric_transform: {rows: 3, columns: 3, data: [1, 0, 0, 1, 0, 0, 1, 0, 0]},
       gazeState: gaze_state,
+      normPogModel: normPogModel[0]!,
       normPogRaw: normPogRaw[0]!,
       normPog: kalmanOutput,
       durations: durations,
@@ -385,6 +398,13 @@ export default class WebEyeTrack {
     };
     this.latestGazeResult = gaze_result;
     return gaze_result;
+  }
+
+  /** Row-major 2×3 affine (6 numbers), or null before the first successful fit. */
+  getAffineMatrixFlat(): number[] | null {
+    if (!this.affineMatrix) return null;
+    const data = this.affineMatrix.dataSync();
+    return [data[0]!, data[1]!, data[2]!, data[3]!, data[4]!, data[5]!];
   }
 
   dispose(): void {

@@ -27,7 +27,8 @@ export interface GazeResult {
   // Gaze state (blinking)
   gazeState: 'open' | 'closed';
 
-  // PoG (normalized screen coordinates)
+  // PoG (normalized screen coordinates, WET space ≈ [-0.5, 0.5])
+  normPogModel: Array<number>; // [2,] BlazeGaze output before affine / Kalman
   normPogRaw: Array<number>; // [2,] post-affine, pre-Kalman
   normPog: Array<number>; // [2,] Kalman-filtered normalized screen coordinates
 
