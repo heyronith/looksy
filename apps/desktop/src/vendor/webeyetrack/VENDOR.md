@@ -22,7 +22,9 @@ Imported path: js/src
   pre-Kalman), for offline mapping / fusion analysis.
 - Added `getAffineMatrixFlat()` returning the fitted 2×3 affine as 6 numbers.
 - Added runtime backend capture (`webgl` then `cpu` fallback) on `initialize`.
-- Made `maxPoints` constructor-configurable (spike protocol uses 25).
+- Made `maxPoints` constructor-configurable (spike protocol uses 9 for adapt;
+  25-point calib still shows record-only dots without calling adapt).
+- `pruneCalibData` disposes tensors dropped beyond `maxPoints` (upstream leaked them).
 - Changed BlazeGaze model loading path to local offline path:
   - `/models/blazegaze/model.json`
 - Removed URL comments from vendored files to satisfy offline no-network checks.

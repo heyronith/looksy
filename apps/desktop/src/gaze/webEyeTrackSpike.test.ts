@@ -5,9 +5,12 @@ import { describe, expect, it } from "vitest";
 import type { FaceLandmarkerResult } from "@mediapipe/tasks-vision";
 import {
   buildWebEyeTrackSpikeTargets,
+  isWetSpikeAdaptTarget,
+  SPIKE_ADAPT_DOT_COUNT,
   SPIKE_BREAK_MS,
   SPIKE_CALIB_SETTLE_MS,
   SPIKE_CALIB_TIMEOUT_MS,
+  SPIKE_MAX_POINTS,
   SPIKE_VALIDATION_RECORD_MS,
   SPIKE_VALIDATION_SETTLE_MS,
   SPIKE_VALIDATION_TIMEOUT_MS,
@@ -83,7 +86,7 @@ function fixtureBundle(): WebEyeTrackSpikeBundle {
         dotCount: 16,
       },
       breakMs: 30_000,
-      maxPoints: 25,
+      maxPoints: 9,
     },
     display: {
       windowPx: {
@@ -107,16 +110,27 @@ function fixtureBundle(): WebEyeTrackSpikeBundle {
       skippedDots: 0,
       droppedBusy: 0,
       engineErrors: 0,
-      calibDotsAdapted: 25,
+      calibDotsAdapted: 9,
     },
     lastErrorMessage: null,
     wetAffineMatrix: [1, 0, 0.01, 0, 1, -0.02],
+    memory: {
+      afterCalib: { numTensors: 120, numBytes: 4_000_000 },
+      afterPass1: { numTensors: 122, numBytes: 4_100_000 },
+      afterPass2: { numTensors: 124, numBytes: 4_200_000 },
+    },
     timing: { medianStepMs: 11, p90StepMs: 18, effectiveFps: 28 },
-    calibration: dots.slice(0, 16).map((d, i) => ({
-      ...d,
-      targetId: `calib-${i + 1}`,
-      targetNorm: { x: 0.1 + (i % 5) * 0.2, y: 0.1 + Math.floor(i / 5) * 0.2 },
-    })),
+    calibration: Array.from({ length: 25 }, (_, i) => {
+      const x = 0.1 + (i % 5) * 0.2;
+      const y = 0.1 + Math.floor(i / 5) * 0.2;
+      const d = dots[i % dots.length]!;
+      return {
+        ...d,
+        targetId: `calib-${i + 1}`,
+        targetNorm: { x, y },
+        usedForAdapt: isWetSpikeAdaptTarget({ x, y }),
+      };
+    }),
     passes: [
       {
         pass: 1,
@@ -192,6 +206,7 @@ function makeFakeEngine(options?: {
   stepMs?: number;
   delayMs?: number;
   onStep?: () => void;
+  onAdapt?: () => void;
   throwOnStep?: boolean | string;
   throwOnAdapt?: boolean | string;
 }): WetEngineFactory {
@@ -231,6 +246,7 @@ function makeFakeEngine(options?: {
     },
     getAffineMatrixFlat: () => [1, 0, 0.02, 0, 1, -0.01],
     async adapt() {
+      options?.onAdapt?.();
       if (options?.throwOnAdapt) {
         throw new Error(
           typeof options.throwOnAdapt === "string"
@@ -293,7 +309,7 @@ async function beginSession(
   session.markPreparing();
   await session.loadAndStart({
     seed: 42,
-    maxPoints: 25,
+    maxPoints: SPIKE_MAX_POINTS,
     ...frozenFixtures(),
   });
   return session;
@@ -324,9 +340,9 @@ describe("webeyetrack spike helpers", () => {
   it("builds 25 calibration and 16 validation targets, disjoint and in-bounds", () => {
     expect(WEBEYETRACK_SPIKE_CALIBRATION_TARGETS).toHaveLength(25);
     expect(WEBEYETRACK_SPIKE_VALIDATION_TARGETS).toHaveLength(16);
-    const set9 = new Set(WEBEYETRACK_SPIKE_CALIBRATION_TARGETS.map((t) => `${t.x},${t.y}`));
+    const setCalib = new Set(WEBEYETRACK_SPIKE_CALIBRATION_TARGETS.map((t) => `${t.x},${t.y}`));
     const set16 = new Set(WEBEYETRACK_SPIKE_VALIDATION_TARGETS.map((t) => `${t.x},${t.y}`));
-    expect([...set9].some((k) => set16.has(k))).toBe(false);
+    expect([...setCalib].some((k) => set16.has(k))).toBe(false);
     for (const t of [...WEBEYETRACK_SPIKE_CALIBRATION_TARGETS, ...WEBEYETRACK_SPIKE_VALIDATION_TARGETS]) {
       expect(t.x).toBeGreaterThan(0);
       expect(t.x).toBeLessThan(1);
@@ -337,6 +353,15 @@ describe("webeyetrack spike helpers", () => {
     expect(plan.calibration).toHaveLength(25);
     expect(plan.pass1).toHaveLength(16);
     expect(plan.pass2).toHaveLength(16);
+    const adapt = plan.calibration.filter((t) => t.usedForAdapt);
+    const record = plan.calibration.filter((t) => !t.usedForAdapt);
+    expect(adapt).toHaveLength(SPIKE_ADAPT_DOT_COUNT);
+    expect(record).toHaveLength(25 - SPIKE_ADAPT_DOT_COUNT);
+    // Adapt dots first, then record-only — WET model fixed before record/validation.
+    expect(plan.calibration.slice(0, 9).every((t) => t.usedForAdapt === true)).toBe(true);
+    expect(plan.calibration.slice(9).every((t) => t.usedForAdapt === false)).toBe(true);
+    for (const t of adapt) expect(isWetSpikeAdaptTarget(t)).toBe(true);
+    for (const t of record) expect(isWetSpikeAdaptTarget(t)).toBe(false);
   });
 
   it("computes median, p90 and MAD stats", () => {
@@ -358,7 +383,10 @@ describe("webeyetrack spike helpers", () => {
       "experiment",
     ]);
     const json = webEyeTrackSpikeExportJson(payload);
-    expect(json).not.toMatch(/landmark|patch|image|pixel|tensor|frameData/i);
+    // numTensors is an allowed tf.memory() metric name in schema v2 exports.
+    expect(json.replaceAll('"numTensors"', '"numLive"')).not.toMatch(
+      /landmark|patch|image|pixel|tensor|frameData/i,
+    );
     const obj = JSON.parse(json);
     const visit = (v: unknown): void => {
       if (Array.isArray(v)) expect(v.length).toBeLessThanOrEqual(25);
@@ -625,7 +653,7 @@ describe("webeyetrack spike session timing and concurrency", () => {
       "undefined is not an object (evaluating 'info.***')",
     );
     const json = webEyeTrackSpikeExportJson(payload);
-    expect(json).not.toMatch(/tensor/i);
+    expect(json.replaceAll('"numTensors"', '"numLive"')).not.toMatch(/tensor/i);
   });
 
   it("records stepWithLandmarks errors without stalling; dot still times out", async () => {
@@ -653,7 +681,16 @@ describe("webeyetrack spike session timing and concurrency", () => {
 
   it("runs a full simulated protocol and passes the export whitelist", async () => {
     const clock = { now: 100_000 };
-    const session = await beginSession(clock, makeFakeEngine({ stepMs: 1 }));
+    let adaptCalls = 0;
+    const session = await beginSession(
+      clock,
+      makeFakeEngine({
+        stepMs: 1,
+        onAdapt: () => {
+          adaptCalls += 1;
+        },
+      }),
+    );
 
     const runCalibDot = async () => {
       session.notifyTargetDisplayed(clock.now);
@@ -665,6 +702,10 @@ describe("webeyetrack spike session timing and concurrency", () => {
     };
     for (let i = 0; i < 25; i += 1) await runCalibDot();
     expect(session.getSnapshot().phase).toBe("validation_pass1");
+    expect(adaptCalls).toBe(SPIKE_ADAPT_DOT_COUNT);
+    expect(session.getSnapshot().counts.calibDotsAdapted).toBe(SPIKE_ADAPT_DOT_COUNT);
+    // Landmark baseline fit rows for all 25 dots × 5 frames.
+    expect(session.getFitRowTargets()).toHaveLength(25 * 5);
 
     const runValDot = async () => {
       session.notifyTargetDisplayed(clock.now);
@@ -688,9 +729,19 @@ describe("webeyetrack spike session timing and concurrency", () => {
     const snap = session.getSnapshot();
     expect(snap.phase).toBe("complete");
     expect(snap.bundle).not.toBeNull();
+    expect(snap.bundle!.protocol.maxPoints).toBe(SPIKE_MAX_POINTS);
+    expect(snap.bundle!.counts.calibDotsAdapted).toBe(SPIKE_ADAPT_DOT_COUNT);
+    expect(snap.bundle!.calibration).toHaveLength(25);
+    expect(snap.bundle!.calibration.filter((d) => d.usedForAdapt === true)).toHaveLength(9);
+    expect(snap.bundle!.calibration.filter((d) => d.usedForAdapt === false)).toHaveLength(16);
+    expect(snap.bundle!.memory.afterCalib).not.toBeNull();
+    expect(snap.bundle!.memory.afterPass1).not.toBeNull();
+    expect(snap.bundle!.memory.afterPass2).not.toBeNull();
     expect(snap.bundle!.passes).toHaveLength(2);
     expect(snap.bundle!.passes[0]!.dots).toHaveLength(16);
     expect(snap.bundle!.passes[1]!.dots).toHaveLength(16);
+    // No further adapt after calibration.
+    expect(adaptCalls).toBe(SPIKE_ADAPT_DOT_COUNT);
 
     const payload = buildWebEyeTrackSpikeExport({
       bundle: snap.bundle!,
@@ -703,7 +754,12 @@ describe("webeyetrack spike session timing and concurrency", () => {
       "experiment",
     ]);
     const json = webEyeTrackSpikeExportJson(payload);
-    expect(json).not.toMatch(/landmark|patch|image|pixel|tensor|frameData/i);
+    expect(json.replaceAll('"numTensors"', '"numLive"')).not.toMatch(
+      /landmark|patch|image|pixel|tensor|frameData/i,
+    );
+    expect(json).toMatch(/"usedForAdapt"/);
+    expect(json).toMatch(/"afterCalib"/);
+    expect(json).toMatch(/"numTensors"/);
     expect(Buffer.byteLength(json, "utf8")).toBeLessThan(80 * 1024);
   });
 });

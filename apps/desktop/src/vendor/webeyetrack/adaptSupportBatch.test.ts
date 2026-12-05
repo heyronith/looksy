@@ -71,4 +71,78 @@ describe("adaptSupportBatch dispose safety", () => {
     }
     for (const y of calibSupportY) tf.dispose(y);
   });
+
+  it("20 tidy steps + 9 adapt cycles do not grow numTensors unboundedly", () => {
+    const maxPoints = 9;
+    const calibSupportX: CalibSupportX[] = [];
+    const calibSupportY: tf.Tensor[] = [];
+
+    const prune = () => {
+      if (calibSupportX.length <= maxPoints) return;
+      const drop = calibSupportX.length - maxPoints;
+      const droppedX = calibSupportX.splice(0, drop);
+      const droppedY = calibSupportY.splice(0, drop);
+      for (const s of droppedX) {
+        tf.dispose([s.eyePatches, s.headVectors, s.faceOrigins3D]);
+      }
+      for (const y of droppedY) tf.dispose(y);
+    };
+
+    // Warmup + baseline after any tfjs bookkeeping tensors settle.
+    tf.tidy(() => {
+      tf.ones([2, 2, 3]).mean();
+    });
+    const baseline = tf.memory().numTensors;
+
+    // 20 simulated per-frame forward passes (must not leak).
+    for (let i = 0; i < 20; i += 1) {
+      tf.tidy(() => {
+        const patch = tf.ones([1, 2, 2, 3]);
+        const head = tf.ones([1, 3]);
+        const origin = tf.ones([1, 3]);
+        // Do not return — tidy keeps returned tensors alive.
+        patch.mean().add(head.mean()).add(origin.mean());
+      });
+    }
+    expect(tf.memory().numTensors).toBeLessThanOrEqual(baseline + 2);
+
+    // 9 adapt-style cycles with concat dispose + prune beyond maxPoints.
+    for (let i = 0; i < 9; i += 1) {
+      prune();
+      const sample = makeSupportSample(5);
+      calibSupportX.push(sample.supportX);
+      calibSupportY.push(sample.supportY);
+      const batch = buildCalibSupportBatch(calibSupportX, calibSupportY);
+      tf.tidy(() => {
+        const pred = tf.zeros([batch.tfEyePatches.shape[0]!, 2]);
+        tf.losses.meanSquaredError(batch.tfSupportY, pred).asScalar();
+      });
+      disposeCalibSupportBatch(batch);
+    }
+
+    const afterNine = tf.memory().numTensors;
+    // 9 samples × (3 X tensors + 1 Y) = 36 stored tensors above baseline, plus slack.
+    expect(afterNine - baseline).toBeLessThanOrEqual(36 + 8);
+
+    // Extra cycles beyond maxPoints must plateau (prune disposes oldest).
+    for (let i = 0; i < 11; i += 1) {
+      prune();
+      const sample = makeSupportSample(5);
+      calibSupportX.push(sample.supportX);
+      calibSupportY.push(sample.supportY);
+      prune();
+      const batch = buildCalibSupportBatch(calibSupportX, calibSupportY);
+      tf.tidy(() => {
+        const pred = tf.zeros([batch.tfEyePatches.shape[0]!, 2]);
+        tf.losses.meanSquaredError(batch.tfSupportY, pred).asScalar();
+      });
+      disposeCalibSupportBatch(batch);
+    }
+    expect(tf.memory().numTensors).toBeLessThanOrEqual(afterNine + 8);
+
+    for (const s of calibSupportX) {
+      tf.dispose([s.eyePatches, s.headVectors, s.faceOrigins3D]);
+    }
+    for (const y of calibSupportY) tf.dispose(y);
+  });
 });

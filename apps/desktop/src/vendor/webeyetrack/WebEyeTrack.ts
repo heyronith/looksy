@@ -38,11 +38,14 @@ function generateSupport(
   faceOrigins3D: number[][],
   normPogs: number[][],
 ): { supportX: SupportX, supportY: tf.Tensor } {
+  // tidy keeps the returned eyePatches tensor; intermediates (fromPixels/stack/div) dispose.
   const supportX: SupportX = {
-    eyePatches: tf
-      .stack(eyePatches.map((patch) => tf.browser.fromPixels(patch)), 0)
-      .toFloat()
-      .div(tf.scalar(255.0)),
+    eyePatches: tf.tidy(() =>
+      tf
+        .stack(eyePatches.map((patch) => tf.browser.fromPixels(patch)), 0)
+        .toFloat()
+        .div(255),
+    ),
     headVectors: tf.tensor(headVectors, [headVectors.length, 3], "float32"),
     faceOrigins3D: tf.tensor(
       faceOrigins3D,
@@ -104,14 +107,20 @@ export default class WebEyeTrack {
   }
 
   pruneCalibData() {
-    tf.tidy(() => {
-      if (this.calibData.supportX.length > this.maxPoints) {
-        this.calibData.supportX = this.calibData.supportX.slice(-this.maxPoints);
-        this.calibData.supportY = this.calibData.supportY.slice(-this.maxPoints);
-        this.calibData.timestamps = this.calibData.timestamps.slice(-this.maxPoints);
-        this.calibData.ptType = this.calibData.ptType.slice(-this.maxPoints);
-      }
-    });
+    if (this.calibData.supportX.length <= this.maxPoints) return;
+    const drop = this.calibData.supportX.length - this.maxPoints;
+    const droppedX = this.calibData.supportX.slice(0, drop);
+    const droppedY = this.calibData.supportY.slice(0, drop);
+    for (const s of droppedX) {
+      tf.dispose([s.eyePatches, s.headVectors, s.faceOrigins3D]);
+    }
+    for (const y of droppedY) {
+      tf.dispose(y);
+    }
+    this.calibData.supportX = this.calibData.supportX.slice(-this.maxPoints);
+    this.calibData.supportY = this.calibData.supportY.slice(-this.maxPoints);
+    this.calibData.timestamps = this.calibData.timestamps.slice(-this.maxPoints);
+    this.calibData.ptType = this.calibData.ptType.slice(-this.maxPoints);
   }
 
   computeFaceOrigin3D(frame: ImageData, normFaceLandmarks: Point[], faceLandmarks: Point[], faceRT: Matrix): number[] {
