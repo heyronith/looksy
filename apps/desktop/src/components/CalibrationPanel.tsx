@@ -46,8 +46,10 @@ import {
 } from "../gaze/webEyeTrackSpikeSession";
 import {
   formatWetSpikeDiagnostics,
+  isWetSpikeDotOnlyPhase,
   isWetSpikeOverlayActive,
   shouldUseFullscreenCalibrationPlane,
+  WET_SPIKE_INSTRUCTION_TEXT,
 } from "../gaze/webEyeTrackSpikeUi";
 import { SPIKE_MAX_POINTS } from "../gaze/webEyeTrackSpikeTargets";
 import { estimateGaze } from "../gaze/gazeEstimator";
@@ -205,6 +207,7 @@ const emptyWetSpike: WebEyeTrackSpikeSnapshot = {
   current: null,
   targets: [],
   awaitingDisplay: false,
+  awaitingConfirm: false,
   rejectedForPoint: 0,
   frozenPlane: null,
   index: 0,
@@ -676,6 +679,27 @@ export function CalibrationPanel({
     }, 100);
     return () => window.clearInterval(id);
   }, [runMode, wetSpikeSession.phase]);
+
+  // Space confirms attention (instructions dismiss or per-dot confirm).
+  useEffect(() => {
+    if (runMode !== "wetspike") return;
+    const phase = wetSpikeSession.phase;
+    const listening =
+      phase === "instructions" ||
+      (isWetSpikeDotOnlyPhase(phase) && wetSpikeSession.awaitingConfirm);
+    if (!listening) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.code !== "Space" && e.key !== " ") return;
+      e.preventDefault();
+      setWetSpikeSession(wetSpikeRef.current.confirmAttention());
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [
+    runMode,
+    wetSpikeSession.phase,
+    wetSpikeSession.awaitingConfirm,
+  ]);
 
   useEffect(() => {
     const wetActive =
@@ -1315,74 +1339,35 @@ export function CalibrationPanel({
       >
         {(runMode === "fullscreen" || runMode === "wetspike") && active ? (
           <>
-            {planeCurrent ? (
-              <>
-                <span
-                  className="calibration-target is-current calibration-target--dot-only"
-                  style={{
-                    left: `${planeCurrent.x * 100}%`,
-                    top: `${planeCurrent.y * 100}%`,
-                  }}
-                  aria-hidden
-                >
-                  <span className="calibration-target-dot" />
-                </span>
-                <div className="fullscreen-cue" role="status">
-                  <p className="fullscreen-cue-title">
-                    {planePhase === "preparing"
-                      ? "Preparing fullscreen…"
-                      : planePhase === "settling" ||
-                          (runMode === "wetspike" && planeSettle > 0)
-                        ? `Settle ${(planeSettle / 1000).toFixed(1)}s · ${Math.round(planeProgress * 100)}%`
-                        : planePhase === "point_failed"
-                          ? "Point failed — retry"
-                          : runMode === "wetspike"
-                            ? `Fixate · ${planeCollected}/${planeNeeded} · ${Math.round(planeProgress * 100)}%`
-                            : `Fixate · ${planeCollected}/${planeNeeded}`}
-                  </p>
-                  {planeCurrent.headCue ? (
-                    <p className="fullscreen-cue-pose">{planeCurrent.headCue}</p>
-                  ) : null}
-                  {runMode === "fullscreen" && fullscreenSession.poseFeedback ? (
-                    <p className="fullscreen-cue-feedback">
-                      {fullscreenSession.poseFeedback.message}
-                    </p>
-                  ) : null}
-                  {runMode === "wetspike" ? (
-                    <>
-                      <p className="fullscreen-cue-feedback">
-                        {planePhase === "calibration"
-                          ? "Calibration (5 accepted frames)"
-                          : "Validation (wall-clock 1s, ≥5 samples)"}
-                      </p>
-                      <p className="fullscreen-cue-diag">
-                        {formatWetSpikeDiagnostics({
-                          backend: wetSpikeSession.tfjsBackend,
-                          accepted: wetSpikeSession.acceptedTotal,
-                          noFace: wetSpikeSession.counts.noFace,
-                          closedEye: wetSpikeSession.counts.closedEye,
-                          droppedBusy: wetSpikeSession.counts.droppedBusy,
-                          engineErrors: wetSpikeSession.counts.engineErrors,
-                        })}
-                      </p>
-                      {wetSpikeSession.lastErrorMessage ? (
-                        <p className="fullscreen-cue-error" role="alert">
-                          {wetSpikeSession.lastErrorMessage}
-                        </p>
-                      ) : null}
-                    </>
-                  ) : null}
-                </div>
-              </>
-            ) : planePhase === "preparing" ||
-              (runMode === "wetspike" && planePhase === "break") ? (
-              <div className="fullscreen-cue" role="status">
+            {runMode === "wetspike" && isWetSpikeDotOnlyPhase(planePhase) && planeCurrent ? (
+              <span
+                className="calibration-target is-current calibration-target--dot-only"
+                data-testid="wetspike-dot"
+                style={{
+                  left: `${planeCurrent.x * 100}%`,
+                  top: `${planeCurrent.y * 100}%`,
+                }}
+                aria-hidden
+              >
+                <span className="calibration-target-dot" />
+              </span>
+            ) : null}
+            {runMode === "wetspike" &&
+            (planePhase === "instructions" ||
+              planePhase === "preparing" ||
+              planePhase === "break" ||
+              planePhase === "analyzing") ? (
+              <div className="fullscreen-cue" role="status" data-testid="wetspike-info-cue">
                 <p className="fullscreen-cue-title">
-                  {planePhase === "break"
-                    ? `Break ${(wetSpikeSession.breakRemainingMs / 1000).toFixed(1)}s · ${Math.round(planeProgress * 100)}%`
-                    : "Preparing fullscreen…"}
+                  {planePhase === "instructions"
+                    ? WET_SPIKE_INSTRUCTION_TEXT
+                    : planePhase === "break"
+                      ? `Break ${(wetSpikeSession.breakRemainingMs / 1000).toFixed(1)}s · ${Math.round(planeProgress * 100)}%`
+                      : planePhase === "analyzing"
+                        ? `Analyzing · ${Math.round(planeProgress * 100)}%`
+                        : "Preparing fullscreen…"}
                 </p>
-                {runMode === "wetspike" ? (
+                {planePhase !== "instructions" ? (
                   <>
                     <p className="fullscreen-cue-diag">
                       {formatWetSpikeDiagnostics({
@@ -1403,25 +1388,82 @@ export function CalibrationPanel({
                 ) : null}
               </div>
             ) : null}
-            <div className="fullscreen-overlay-controls">
-              <button type="button" className="ghost-btn" onClick={onCancel}>
-                Cancel
-              </button>
+            {runMode === "fullscreen" && planeCurrent ? (
+              <>
+                <span
+                  className="calibration-target is-current calibration-target--dot-only"
+                  style={{
+                    left: `${planeCurrent.x * 100}%`,
+                    top: `${planeCurrent.y * 100}%`,
+                  }}
+                  aria-hidden
+                >
+                  <span className="calibration-target-dot" />
+                </span>
+                <div className="fullscreen-cue" role="status">
+                  <p className="fullscreen-cue-title">
+                    {planePhase === "preparing"
+                      ? "Preparing fullscreen…"
+                      : planePhase === "settling"
+                        ? `Settle ${(planeSettle / 1000).toFixed(1)}s · ${Math.round(planeProgress * 100)}%`
+                        : planePhase === "point_failed"
+                          ? "Point failed — retry"
+                          : `Fixate · ${planeCollected}/${planeNeeded}`}
+                  </p>
+                  {planeCurrent.headCue ? (
+                    <p className="fullscreen-cue-pose">{planeCurrent.headCue}</p>
+                  ) : null}
+                  {fullscreenSession.poseFeedback ? (
+                    <p className="fullscreen-cue-feedback">
+                      {fullscreenSession.poseFeedback.message}
+                    </p>
+                  ) : null}
+                </div>
+              </>
+            ) : null}
+            {runMode === "fullscreen" && planePhase === "preparing" && !planeCurrent ? (
+              <div className="fullscreen-cue" role="status">
+                <p className="fullscreen-cue-title">Preparing fullscreen…</p>
+              </div>
+            ) : null}
+            <div
+              className={`fullscreen-overlay-controls${
+                runMode === "wetspike" ? " fullscreen-overlay-controls--wetspike" : ""
+              }`}
+            >
               <button
                 type="button"
-                className="ghost-btn"
-                onClick={onRetry}
-                disabled={
-                  runMode === "fullscreen"
-                    ? fullscreenSession.phase !== "point_failed"
-                    : true
-                }
+                className={`ghost-btn${
+                  runMode === "wetspike" ? " ghost-btn--dim-cancel" : ""
+                }`}
+                onClick={onCancel}
               >
-                Retry point
+                Cancel
               </button>
-              <span className="fullscreen-overlay-progress">
-                {Math.round(planeProgress * 100)}%
-              </span>
+              {runMode === "fullscreen" ? (
+                <>
+                  <button
+                    type="button"
+                    className="ghost-btn"
+                    onClick={onRetry}
+                    disabled={fullscreenSession.phase !== "point_failed"}
+                  >
+                    Retry point
+                  </button>
+                  <span className="fullscreen-overlay-progress">
+                    {Math.round(planeProgress * 100)}%
+                  </span>
+                </>
+              ) : null}
+              {runMode === "wetspike" &&
+              (planePhase === "break" ||
+                planePhase === "analyzing" ||
+                planePhase === "instructions" ||
+                planePhase === "preparing") ? (
+                <span className="fullscreen-overlay-progress">
+                  {Math.round(planeProgress * 100)}%
+                </span>
+              ) : null}
             </div>
           </>
         ) : (
@@ -1674,7 +1716,9 @@ export function CalibrationPanel({
             : null}
         </p>
       ) : null}
-      {runMode === "wetspike" && active ? (
+      {runMode === "wetspike" &&
+      active &&
+      !isWetSpikeDotOnlyPhase(wetSpikeSession.phase) ? (
         <p className="fine-print" role="status">
           {formatWetSpikeDiagnostics({
             backend: wetSpikeSession.tfjsBackend,

@@ -29,7 +29,7 @@ export function WebEyeTrackSpikePanel({ bundle }: Props) {
     }
   }
 
-  const methods = ["wet_raw", "wet_kalman", "uv_affine_baseline"] as const;
+  const methods = ["wet_raw", "wet_kalman", "uv_affine_baseline", "wet_refit"] as const;
 
   return (
     <section className="diagnostics-panel" aria-labelledby="wet-spike-heading">

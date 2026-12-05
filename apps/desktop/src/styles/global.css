@@ -626,6 +626,22 @@ select {
   pointer-events: auto;
 }
 
+.fullscreen-overlay-controls--wetspike {
+  top: 0.75rem;
+  right: 0.75rem;
+}
+
+.ghost-btn--dim-cancel {
+  opacity: 0.35;
+  font-size: 0.75rem;
+  padding: 0.25rem 0.55rem;
+}
+
+.ghost-btn--dim-cancel:hover,
+.ghost-btn--dim-cancel:focus-visible {
+  opacity: 0.7;
+}
+
 .fullscreen-overlay-progress {
   font-size: 0.8rem;
   color: var(--muted, #a8a4b0);

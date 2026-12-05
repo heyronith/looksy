@@ -1,12 +1,14 @@
 import { mulberry32, shuffleInPlace } from "./auditTargets";
 import type { CalibrationTarget } from "./types";
 
-export const SPIKE_CALIB_SETTLE_MS = 800;
+/** Post-Space settle before collecting frames. */
+export const SPIKE_CALIB_SETTLE_MS = 300;
 export const SPIKE_CALIB_ACCEPTED_FRAMES = 5;
 export const SPIKE_CALIB_TIMEOUT_MS = 4_000;
 export const SPIKE_CALIB_DOT_COUNT = 25;
 export const SPIKE_ADAPT_DOT_COUNT = 9;
-export const SPIKE_VALIDATION_SETTLE_MS = 600;
+/** Post-Space settle before validation recording window. */
+export const SPIKE_VALIDATION_SETTLE_MS = 300;
 export const SPIKE_VALIDATION_RECORD_MS = 1_000;
 export const SPIKE_VALIDATION_TIMEOUT_MS = 3_000;
 export const SPIKE_VALIDATION_MIN_ACCEPTED = 5;
@@ -16,6 +18,9 @@ export const SPIKE_VALIDATION_DOT_COUNT = 16;
 export const SPIKE_BREAK_MS = 30_000;
 /** WET calibData cap — only the 3×3 adapt subset is pushed to adapt(). */
 export const SPIKE_MAX_POINTS = 9;
+/** Trimmed LS for wet_refit: drop worst fraction each iteration. */
+export const SPIKE_REFIT_DROP_FRACTION = 0.2;
+export const SPIKE_REFIT_MAX_ITERATIONS = 3;
 
 function gridPoints(values: number[], prefix: string): CalibrationTarget[] {
   const out: CalibrationTarget[] = [];

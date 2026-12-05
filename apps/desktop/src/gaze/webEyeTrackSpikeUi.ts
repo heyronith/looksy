@@ -1,13 +1,36 @@
 import type { WebEyeTrackSpikePhase } from "./webEyeTrackSpikeSession";
 
+export const WET_SPIKE_INSTRUCTION_TEXT =
+  "Look at each dot. When you are looking right at it, press Space. Keep your head still.";
+
 /** Phases where the spike owns the fullscreen fixation overlay. */
 export function isWetSpikeOverlayActive(phase: WebEyeTrackSpikePhase | string): boolean {
   return (
     phase === "preparing" ||
+    phase === "instructions" ||
     phase === "calibration" ||
     phase === "validation_pass1" ||
     phase === "break" ||
     phase === "validation_pass2" ||
+    phase === "analyzing"
+  );
+}
+
+/** Dot-only phases: no cue/progress/diagnostics text (Cancel stays). */
+export function isWetSpikeDotOnlyPhase(phase: WebEyeTrackSpikePhase | string): boolean {
+  return (
+    phase === "calibration" ||
+    phase === "validation_pass1" ||
+    phase === "validation_pass2"
+  );
+}
+
+/** Break / instructions / preparing / analyzing — progress + diagnostics allowed. */
+export function isWetSpikeInfoPhase(phase: WebEyeTrackSpikePhase | string): boolean {
+  return (
+    phase === "preparing" ||
+    phase === "instructions" ||
+    phase === "break" ||
     phase === "analyzing"
   );
 }
