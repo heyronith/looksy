@@ -597,6 +597,24 @@ select {
   opacity: 0.9;
 }
 
+.fullscreen-cue-diag {
+  margin: 0.25rem 0 0;
+  font-size: 0.72rem;
+  letter-spacing: 0.01em;
+  color: var(--muted, #a8a4b0);
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.8);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.fullscreen-cue-error {
+  margin: 0.3rem 0 0;
+  font-size: 0.8rem;
+  color: #f0a0a0;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.8);
+}
+
 .fullscreen-overlay-controls {
   position: absolute;
   top: 1rem;
@@ -606,6 +624,22 @@ select {
   align-items: center;
   z-index: 3;
   pointer-events: auto;
+}
+
+.fullscreen-overlay-controls--wetspike {
+  top: 0.75rem;
+  right: 0.75rem;
+}
+
+.ghost-btn--dim-cancel {
+  opacity: 0.35;
+  font-size: 0.75rem;
+  padding: 0.25rem 0.55rem;
+}
+
+.ghost-btn--dim-cancel:hover,
+.ghost-btn--dim-cancel:focus-visible {
+  opacity: 0.7;
 }
 
 .fullscreen-overlay-progress {

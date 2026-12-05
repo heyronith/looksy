@@ -32,6 +32,14 @@ import {
   type FullScreenFeasibilityExportV1,
 } from "./fullScreenFeasibilityExport";
 import type { FullScreenFeasibilityBundle } from "./fullScreenFeasibilityTypes";
+import {
+  buildWebEyeTrackSpikeExport,
+  defaultWebEyeTrackSpikeFilename,
+  WEB_EYE_TRACK_SPIKE_BANNED_TERM_SOURCE,
+  type WebEyeTrackSpikeExportV1,
+  webEyeTrackSpikeExportJson,
+} from "./webEyeTrackSpikeExport";
+import type { WebEyeTrackSpikeBundle } from "./webEyeTrackSpikeSession";
 import type { AccuracyReport, DiagnosticBundle } from "./types";
 
 export type SaveDiagnosticsResult =
@@ -56,6 +64,11 @@ export type SaveHeadPoseResult =
 
 export type SaveFullScreenFeasibilityResult =
   | { status: "saved"; path: string; payload: FullScreenFeasibilityExportV1 }
+  | { status: "cancelled" }
+  | { status: "error"; message: string };
+
+export type SaveWebEyeTrackSpikeResult =
+  | { status: "saved"; path: string; payload: WebEyeTrackSpikeExportV1 }
   | { status: "cancelled" }
   | { status: "error"; message: string };
 
@@ -347,6 +360,44 @@ export async function exportFullScreenFeasibilityToNativeFile(options: {
         : typeof err === "string"
           ? err
           : "Could not save fullscreen-feasibility file.";
+    return { status: "error", message };
+  }
+}
+
+export async function exportWebEyeTrackSpikeToNativeFile(options: {
+  bundle: WebEyeTrackSpikeBundle;
+  nowMs?: number;
+  saveFn?: (
+    contents: string,
+    defaultFilename: string,
+  ) => Promise<string | null>;
+}): Promise<SaveWebEyeTrackSpikeResult> {
+  const payload = buildWebEyeTrackSpikeExport({
+    bundle: options.bundle,
+    nowMs: options.nowMs,
+  });
+  const contents = webEyeTrackSpikeExportJson(payload);
+  const defaultFilename = defaultWebEyeTrackSpikeFilename(payload.exportedAtMs);
+  // Fresh RegExp each call — do not use /g (lastIndex) with .test().
+  const forbiddenPattern = new RegExp(WEB_EYE_TRACK_SPIKE_BANNED_TERM_SOURCE, "i");
+  if (forbiddenPattern.test(contents)) {
+    return {
+      status: "error",
+      message:
+        "Refusing export: raw biometric fields or per-frame payload appeared in spike JSON.",
+    };
+  }
+  try {
+    const path = await nativeSave(contents, defaultFilename, options.saveFn);
+    if (path == null || path === "") return { status: "cancelled" };
+    return { status: "saved", path, payload };
+  } catch (err) {
+    const message =
+      err instanceof Error
+        ? err.message
+        : typeof err === "string"
+          ? err
+          : "Could not save webeyetrack spike file.";
     return { status: "error", message };
   }
 }

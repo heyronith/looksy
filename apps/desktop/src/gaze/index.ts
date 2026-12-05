@@ -64,3 +64,11 @@ export {
 } from "./fullScreenFeasibility";
 export * from "./fullScreenFeasibilitySession";
 export * from "./fullScreenFeasibilityExport";
+export * from "./webEyeTrackSpikeTargets";
+export * from "./webEyeTrackSpikeExport";
+export {
+  WebEyeTrackSpikeSession,
+  wetNormPogToPlaneNorm,
+  type WebEyeTrackSpikeBundle,
+  type WebEyeTrackSpikeSnapshot,
+} from "./webEyeTrackSpikeSession";

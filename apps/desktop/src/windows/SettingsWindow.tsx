@@ -1,7 +1,10 @@
 import { useEffect, useState } from "react";
 import { CalibrationPanel } from "../components/CalibrationPanel";
 import { StatusIndicators } from "../components/StatusIndicators";
-import { TrackingPanel } from "../components/TrackingPanel";
+import {
+  TrackingPanel,
+  type TrackingCaptureApi,
+} from "../components/TrackingPanel";
 import { VisualKeyboard } from "../components/VisualKeyboard";
 import { loadCanonicalQwertyLayout } from "../lib/keyboardLayout";
 import {
@@ -55,10 +58,15 @@ export function SettingsWindow() {
     error: null,
     metrics: { ...EMPTY_METRICS },
     features: null,
+    landmarkerResult: null,
     devices: [],
     selectedDeviceId: null,
     previewHidden: false,
   });
+  const [trackingVideoEl, setTrackingVideoEl] = useState<HTMLVideoElement | null>(
+    null,
+  );
+  const [trackingApi, setTrackingApi] = useState<TrackingCaptureApi | null>(null);
   const [calibrationModel, setCalibrationModel] = useState<CalibrationModelV1 | null>(
     null,
   );
@@ -151,10 +159,15 @@ export function SettingsWindow() {
       <TrackingPanel
         onStateChange={setTrackingState}
         onSnapshot={setTrackingSnap}
+        onVideoElement={setTrackingVideoEl}
+        onTrackingApi={setTrackingApi}
       />
 
       <CalibrationPanel
         features={trackingSnap.features}
+        landmarkerResult={trackingSnap.landmarkerResult}
+        trackingVideoEl={trackingVideoEl}
+        trackingApi={trackingApi}
         trackingState={trackingState}
         metrics={trackingSnap.metrics}
         keyboardHostEl={keyboardHostEl}
