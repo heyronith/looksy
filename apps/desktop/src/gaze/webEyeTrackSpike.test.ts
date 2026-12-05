@@ -41,9 +41,11 @@ import {
   type WebEyeTrackSpikeBundle,
 } from "./webEyeTrackSpikeSession";
 import {
+  handleWetSpikeSpaceKey,
   isWetSpikeDotOnlyPhase,
   isWetSpikeInfoPhase,
   isWetSpikeOverlayActive,
+  isWetSpikeSpaceCaptureActive,
   shouldUseFullscreenCalibrationPlane,
   WET_SPIKE_INSTRUCTION_TEXT,
 } from "./webEyeTrackSpikeUi";
@@ -715,6 +717,69 @@ describe("webeyetrack spike session timing and concurrency", () => {
     expect(afterTimeout!.index).toBe(1);
     expect(afterTimeout!.counts.engineErrors).toBeGreaterThanOrEqual(1);
     expect(afterTimeout!.phase).toBe("calibration");
+  });
+
+  it("Space during recording is prevented and never confirms; e.repeat never confirms", async () => {
+    const clock = { now: 55_000 };
+    const session = await beginSession(clock);
+    showAndConfirm(session, clock);
+    clock.now += SPIKE_CALIB_SETTLE_MS + 1;
+    await ingestAccepted(session, clock.now);
+    const before = session.getSnapshot();
+    expect(before.awaitingConfirm).toBe(false);
+    expect(before.phase).toBe("calibration");
+
+    let prevented = false;
+    let confirmCalls = 0;
+    const duringRecord = handleWetSpikeSpaceKey({
+      phase: before.phase,
+      awaitingConfirm: before.awaitingConfirm,
+      repeat: false,
+      preventDefault: () => {
+        prevented = true;
+      },
+      confirm: () => {
+        confirmCalls += 1;
+        session.confirmAttention(clock.now);
+      },
+    });
+    expect(duringRecord).toEqual({ prevented: true, confirmed: false });
+    expect(prevented).toBe(true);
+    expect(confirmCalls).toBe(0);
+    expect(session.getSnapshot().phase).toBe("calibration");
+    expect(session.getSnapshot().index).toBe(before.index);
+
+    let repeatConfirmed = false;
+    const repeatResult = handleWetSpikeSpaceKey({
+      phase: "instructions",
+      awaitingConfirm: false,
+      repeat: true,
+      preventDefault: () => {},
+      confirm: () => {
+        repeatConfirmed = true;
+      },
+    });
+    expect(repeatResult).toEqual({ prevented: true, confirmed: false });
+    expect(repeatConfirmed).toBe(false);
+
+    let awaitingRepeatConfirmed = false;
+    const awaitingRepeat = handleWetSpikeSpaceKey({
+      phase: "calibration",
+      awaitingConfirm: true,
+      repeat: true,
+      preventDefault: () => {},
+      confirm: () => {
+        awaitingRepeatConfirmed = true;
+      },
+    });
+    expect(awaitingRepeat).toEqual({ prevented: true, confirmed: false });
+    expect(awaitingRepeatConfirmed).toBe(false);
+
+    expect(isWetSpikeSpaceCaptureActive("calibration")).toBe(true);
+    expect(isWetSpikeSpaceCaptureActive("break")).toBe(true);
+    expect(isWetSpikeSpaceCaptureActive("idle")).toBe(false);
+    expect(isWetSpikeSpaceCaptureActive("complete")).toBe(false);
+    expect(isWetSpikeSpaceCaptureActive("cancelled")).toBe(false);
   });
 
   it("Space gating: no samples before confirm; timeout counted from Space; msToConfirm exported", async () => {

@@ -43,6 +43,47 @@ export function shouldUseFullscreenCalibrationPlane(
   return (runMode === "fullscreen" || runMode === "wetspike") && active;
 }
 
+/**
+ * While the spike is running, Space must be captured so it cannot activate
+ * the still-focused "Start WebEyeTrack spike" button behind the overlay.
+ */
+export function isWetSpikeSpaceCaptureActive(phase: WebEyeTrackSpikePhase | string): boolean {
+  return phase !== "idle" && phase !== "complete" && phase !== "cancelled";
+}
+
+export function shouldConfirmWetSpikeSpace(
+  phase: WebEyeTrackSpikePhase | string,
+  awaitingConfirm: boolean,
+): boolean {
+  return phase === "instructions" || awaitingConfirm;
+}
+
+/**
+ * Handle a Space keydown during an active wetspike run.
+ * Always preventDefault when capturing; confirm only on a non-repeat press
+ * during instructions or awaitingConfirm.
+ */
+export function handleWetSpikeSpaceKey(options: {
+  phase: WebEyeTrackSpikePhase | string;
+  awaitingConfirm: boolean;
+  repeat: boolean;
+  preventDefault: () => void;
+  confirm: () => void;
+}): { prevented: boolean; confirmed: boolean } {
+  if (!isWetSpikeSpaceCaptureActive(options.phase)) {
+    return { prevented: false, confirmed: false };
+  }
+  options.preventDefault();
+  if (options.repeat) {
+    return { prevented: true, confirmed: false };
+  }
+  if (!shouldConfirmWetSpikeSpace(options.phase, options.awaitingConfirm)) {
+    return { prevented: true, confirmed: false };
+  }
+  options.confirm();
+  return { prevented: true, confirmed: true };
+}
+
 export function formatWetSpikeDiagnostics(options: {
   backend: "webgl" | "cpu" | null;
   accepted: number;

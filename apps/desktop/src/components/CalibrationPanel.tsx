@@ -46,8 +46,10 @@ import {
 } from "../gaze/webEyeTrackSpikeSession";
 import {
   formatWetSpikeDiagnostics,
+  handleWetSpikeSpaceKey,
   isWetSpikeDotOnlyPhase,
   isWetSpikeOverlayActive,
+  isWetSpikeSpaceCaptureActive,
   shouldUseFullscreenCalibrationPlane,
   WET_SPIKE_INSTRUCTION_TEXT,
 } from "../gaze/webEyeTrackSpikeUi";
@@ -680,26 +682,27 @@ export function CalibrationPanel({
     return () => window.clearInterval(id);
   }, [runMode, wetSpikeSession.phase]);
 
-  // Space confirms attention (instructions dismiss or per-dot confirm).
+  // Keep one Space listener for the whole wetspike run so Space cannot activate
+  // the Start button behind the overlay; confirm only on instructions / awaitingConfirm.
   useEffect(() => {
     if (runMode !== "wetspike") return;
-    const phase = wetSpikeSession.phase;
-    const listening =
-      phase === "instructions" ||
-      (isWetSpikeDotOnlyPhase(phase) && wetSpikeSession.awaitingConfirm);
-    if (!listening) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.code !== "Space" && e.key !== " ") return;
-      e.preventDefault();
-      setWetSpikeSession(wetSpikeRef.current.confirmAttention());
+      const snap = wetSpikeRef.current.getSnapshot();
+      if (!isWetSpikeSpaceCaptureActive(snap.phase)) return;
+      handleWetSpikeSpaceKey({
+        phase: snap.phase,
+        awaitingConfirm: snap.awaitingConfirm,
+        repeat: e.repeat,
+        preventDefault: () => e.preventDefault(),
+        confirm: () => {
+          setWetSpikeSession(wetSpikeRef.current.confirmAttention());
+        },
+      });
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [
-    runMode,
-    wetSpikeSession.phase,
-    wetSpikeSession.awaitingConfirm,
-  ]);
+  }, [runMode]);
 
   useEffect(() => {
     const wetActive =
@@ -1059,6 +1062,10 @@ export function CalibrationPanel({
         setRunMode("wetspike");
         setSaveNote(null);
         refreshSession();
+        // Drop focus from Start / other panel controls so Space cannot re-click them.
+        if (document.activeElement instanceof HTMLElement) {
+          document.activeElement.blur();
+        }
 
         const outcome = await transition.runEntry();
 
