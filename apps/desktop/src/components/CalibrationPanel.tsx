@@ -1027,14 +1027,27 @@ export function CalibrationPanel({
         fullscreenRef.current.cancel();
         wetSpikeRef.current.cancel();
         await restoreFeasibilityWindow();
+
+        const prep = wetSpikeRef.current.markPreparing();
+        setWetSpikeSession(prep);
         setRunMode("wetspike");
         setSaveNote(null);
+        refreshSession();
+
         const outcome = await transition.runEntry();
-        if (outcome.status !== "committed") {
+
+        if (outcome.status === "cancelled") {
           setWetSpikeSession(wetSpikeRef.current.cancel());
           refreshSession();
           return;
         }
+        if (outcome.status === "failed") {
+          setWetSpikeSession(wetSpikeRef.current.cancel());
+          setSaveNote(outcome.error);
+          refreshSession();
+          return;
+        }
+
         const frozen: FrozenDisplayGeometry = {
           window: outcome.frozenWindow,
           plane: outcome.frozenPlane,
@@ -1046,7 +1059,7 @@ export function CalibrationPanel({
           frozen,
         });
         trackingApi?.setCaptureMode(true);
-        const snap = await wetSpikeRef.current.beginPreparing({
+        const snap = await wetSpikeRef.current.loadAndStart({
           seed: Date.now() >>> 0,
           maxPoints: 9,
           frozenPlane: outcome.frozenPlane,

@@ -258,7 +258,8 @@ async function beginSession(
     appGitSha: "testsha",
     createEngine: createEngine ?? makeFakeEngine(),
   });
-  await session.beginPreparing({
+  session.markPreparing();
+  await session.loadAndStart({
     seed: 42,
     maxPoints: 9,
     ...frozenFixtures(),
@@ -371,6 +372,23 @@ describe("webeyetrack spike helpers", () => {
 });
 
 describe("webeyetrack spike session timing and concurrency", () => {
+  it("markPreparing returns phase preparing synchronously before any engine is created", () => {
+    let factoryCalls = 0;
+    const session = new WebEyeTrackSpikeSession({
+      nowMs: () => 1,
+      appGitSha: "testsha",
+      createEngine: (maxPoints) => {
+        factoryCalls += 1;
+        return makeFakeEngine()(maxPoints);
+      },
+    });
+    const snap = session.markPreparing();
+    expect(snap.phase).toBe("preparing");
+    expect(snap.message).toBe("Preparing fullscreen…");
+    expect(factoryCalls).toBe(0);
+    expect(isWetSpikeOverlayActive(snap.phase)).toBe(true);
+  });
+
   it("ends a validation dot after 1000ms wall clock for fast or slow fake steps", async () => {
     for (const stepMs of [1, 50]) {
       const clock = { now: 1_000 };

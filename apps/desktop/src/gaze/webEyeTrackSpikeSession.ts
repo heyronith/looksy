@@ -291,19 +291,14 @@ export class WebEyeTrackSpikeSession {
     return this.fitRows.map((r) => ({ targetId: r.targetId, target: { ...r.target } }));
   }
 
-  async beginPreparing(options: {
-    seed: number;
-    maxPoints: number;
-    frozenPlane: PlaneBounds;
-    frozenWindow: WindowGeometrySnapshot;
-    frozenCamera: FrameSize;
-    frozenDpr: number;
-    physicalDisplay: PhysicalDisplayConfig;
-    angularCtx: AngularGeometryContext;
-  }): Promise<WebEyeTrackSpikeSnapshot> {
+  /**
+   * Synchronous pre-fullscreen marker. Must run before transition.runEntry() so
+   * the plane is overlay-active and readPlane can match the window.
+   */
+  markPreparing(): WebEyeTrackSpikeSnapshot {
     this.disposeRuntimeOnly();
     this.phase = "preparing";
-    this.message = "Loading WebEyeTrack model offline…";
+    this.message = "Preparing fullscreen…";
     this.index = 0;
     this.currentTargets = [];
     this.currentPass = null;
@@ -323,6 +318,36 @@ export class WebEyeTrackSpikeSession {
     };
     this.lastErrorMessage = null;
     this.ingestInFlight = false;
+    this.backend = null;
+    this.frozenPlane = null;
+    this.frozenWindow = null;
+    this.frozenCamera = null;
+    this.frozenDpr = 1;
+    this.physicalDisplay = null;
+    this.angularCtx = null;
+    this.shownAtMs = null;
+    this.breakUntilMs = null;
+    return this.getSnapshot();
+  }
+
+  /**
+   * After a committed fullscreen entry: create/initialize the engine and enter calibration.
+   */
+  async loadAndStart(options: {
+    seed: number;
+    maxPoints: number;
+    frozenPlane: PlaneBounds;
+    frozenWindow: WindowGeometrySnapshot;
+    frozenCamera: FrameSize;
+    frozenDpr: number;
+    physicalDisplay: PhysicalDisplayConfig;
+    angularCtx: AngularGeometryContext;
+  }): Promise<WebEyeTrackSpikeSnapshot> {
+    if (this.phase !== "preparing") {
+      this.message = "WebEyeTrack spike is not preparing — restart required.";
+      return this.getSnapshot();
+    }
+    this.message = "Loading WebEyeTrack model offline…";
     this.frozenPlane = { ...options.frozenPlane };
     this.frozenWindow = { ...options.frozenWindow };
     this.frozenCamera = isUsableFrameSize(options.frozenCamera)
