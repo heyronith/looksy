@@ -241,6 +241,27 @@ export function axisVisualAngleDegrees(options: {
   });
 }
 
+/**
+ * Signed axis visual angle (degrees): +x = prediction right of reference,
+ * +y = prediction below reference (plane-normalized +y down).
+ */
+export function signedAxisVisualAngleDegrees(options: {
+  fromNorm: Point2;
+  toNorm: Point2;
+  axis: "x" | "y";
+  plane: PlaneBounds;
+  ctx: AngularGeometryContext;
+}): number | null {
+  const mag = axisVisualAngleDegrees(options);
+  if (mag == null) return null;
+  const delta =
+    options.axis === "x"
+      ? options.toNorm.x - options.fromNorm.x
+      : options.toNorm.y - options.fromNorm.y;
+  if (delta === 0) return 0;
+  return mag * Math.sign(delta);
+}
+
 /** Convert mean key width in mm → CSS px on the frozen plane (X scale). */
 export function keyWidthPxFromPhysical(
   physical: PhysicalDisplayConfig,

@@ -81,6 +81,11 @@ export type CalibrationTarget = {
   /** Normalized position in the calibration plane [0,1]² (top-left origin). */
   x: number;
   y: number;
+  /**
+   * WebEyeTrack spike: when true, accepted frames are passed to adapt().
+   * When false, the dot is shown/recorded only (landmark baseline still uses it).
+   */
+  usedForAdapt?: boolean;
   /** When true, samples are held out of the fit and used only for evaluation. */
   validationOnly?: boolean;
   /**
