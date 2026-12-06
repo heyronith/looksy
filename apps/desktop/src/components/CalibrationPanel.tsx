@@ -6,6 +6,14 @@ import { StableGazePanel } from "./StableGazePanel";
 import { HeadPosePanel } from "./HeadPosePanel";
 import { FullScreenFeasibilityPanel } from "./FullScreenFeasibilityPanel";
 import { WebEyeTrackSpikePanel } from "./WebEyeTrackSpikePanel";
+import { EngineBenchmarkPanel } from "./EngineBenchmarkPanel";
+import {
+  ENGINE_BENCHMARK_SUITE,
+  isWorkerSupported,
+  runEngineBenchmarkSuite,
+  type EngineBenchmarkBundle,
+  type EngineBenchmarkConfigId,
+} from "../gaze/engine";
 import {
   CalibrationSession,
   type SessionSnapshot,
@@ -346,6 +354,18 @@ export function CalibrationPanel({
   const [fullscreenTransitionBusy, setFullscreenTransitionBusy] =
     useState(false);
   const [runMode, setRunMode] = useState<RunMode>("calibration");
+  const [selectedEngineConfigId, setSelectedEngineConfigId] =
+    useState<EngineBenchmarkConfigId>("C1");
+  const [engineBenchBundle, setEngineBenchBundle] =
+    useState<EngineBenchmarkBundle | null>(null);
+  const [engineBenchRunning, setEngineBenchRunning] = useState(false);
+  const [engineBenchProgress, setEngineBenchProgress] = useState("");
+  const [engineWorkerNote] = useState<string | null>(() => {
+    const w = isWorkerSupported();
+    return w.ok
+      ? null
+      : `Worker path unavailable in this WebView: ${w.reason}. C5 will fall back to main thread.`;
+  });
   const [physicalDisplay, setPhysicalDisplay] = useState<PhysicalDisplayConfig>(
     {
       widthMm: 345,
@@ -1020,7 +1040,17 @@ export function CalibrationPanel({
     })();
   }
 
-  function onStartWetSpike(protocolKind: "drift" | "legacy" = "drift") {
+  function applySelectedEngineConfigToTracking(): void {
+    const named =
+      ENGINE_BENCHMARK_SUITE.find((c) => c.id === selectedEngineConfigId) ??
+      ENGINE_BENCHMARK_SUITE[0]!;
+    trackingApi?.setInferenceIntervalMs(named.config.inferenceIntervalMs);
+    trackingApi?.setMediapipeDownscale(
+      named.config.mediapipeInput === "downscale_640x360",
+    );
+  }
+
+  function onStartWetSpike(protocolKind: "drift" | "legacy" | "quick" = "drift") {
     if (!trackingLive) {
       setSaveNote("Start landmark tracking before WebEyeTrack spike.");
       return;
@@ -1092,6 +1122,7 @@ export function CalibrationPanel({
           physical: physicalDisplay,
           frozen,
         });
+        applySelectedEngineConfigToTracking();
         trackingApi?.setCaptureMode(true);
         const snap = await wetSpikeRef.current.loadAndStart({
           seed: Date.now() >>> 0,
@@ -1670,6 +1701,32 @@ export function CalibrationPanel({
             ? "Fullscreen teardown…"
             : "Start legacy spike (2-pass)"}
         </button>
+        <button
+          type="button"
+          className="ghost-btn"
+          onClick={() => onStartWetSpike("quick")}
+          disabled={active || !trackingLive || fullscreenTransitionBusy || engineBenchRunning}
+        >
+          {active && runMode === "wetspike"
+            ? "Quick check…"
+            : "Quick check (calib + 1 val)"}
+        </button>
+        <label className="inline-check">
+          Engine cfg
+          <select
+            value={selectedEngineConfigId}
+            disabled={active || engineBenchRunning}
+            onChange={(e) =>
+              setSelectedEngineConfigId(e.target.value as EngineBenchmarkConfigId)
+            }
+          >
+            {ENGINE_BENCHMARK_SUITE.map((c) => (
+              <option key={c.id} value={c.id}>
+                {c.id}
+              </option>
+            ))}
+          </select>
+        </label>
         <button type="button" className="ghost-btn" onClick={onCancel} disabled={!active}>
           Cancel
         </button>
@@ -1812,6 +1869,61 @@ export function CalibrationPanel({
       {wetSpikeSession.bundle ? (
         <WebEyeTrackSpikePanel bundle={wetSpikeSession.bundle} />
       ) : null}
+
+      <EngineBenchmarkPanel
+        bundle={engineBenchBundle}
+        running={engineBenchRunning}
+        progressMessage={engineBenchProgress}
+        workerNote={engineWorkerNote}
+        onStart={() => {
+          if (!trackingVideoEl || !trackingLive || active || engineBenchRunning) {
+            setSaveNote(
+              !trackingLive
+                ? "Start the camera before running the engine benchmark."
+                : "Finish or cancel the active experiment first.",
+            );
+            return;
+          }
+          void (async () => {
+            setEngineBenchRunning(true);
+            setEngineBenchProgress("Starting…");
+            setSaveNote(null);
+            const prevInterval = trackingApi?.getInferenceIntervalMs() ?? 66;
+            trackingApi?.setLandmarkerPaused(true);
+            try {
+              const bundle = await runEngineBenchmarkSuite({
+                video: trackingVideoEl,
+                appGitSha:
+                  typeof import.meta.env.VITE_GIT_SHA === "string"
+                    ? import.meta.env.VITE_GIT_SHA
+                    : "unknown",
+                onProgress: (p) => {
+                  setEngineBenchProgress(
+                    `${p.configId}: ${p.message} (${Math.round(p.elapsedMs / 1000)}s)`,
+                  );
+                },
+              });
+              setEngineBenchBundle(bundle);
+              const c5 = bundle.rows.find((r) => r.configId === "C5");
+              if (c5?.workerFailureReason) {
+                setEngineBenchProgress(
+                  `Done. Worker path did not stay active: ${c5.workerFailureReason}`,
+                );
+              } else {
+                setEngineBenchProgress("Done.");
+              }
+            } catch (err) {
+              setSaveNote(
+                err instanceof Error ? err.message : String(err),
+              );
+            } finally {
+              trackingApi?.setLandmarkerPaused(false);
+              trackingApi?.setInferenceIntervalMs(prevInterval);
+              setEngineBenchRunning(false);
+            }
+          })();
+        }}
+      />
 
       <div className="button-row">
         <button type="button" className="ghost-btn" onClick={onSave} disabled={!model}>

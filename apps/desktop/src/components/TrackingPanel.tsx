@@ -15,6 +15,10 @@ export type TrackingCaptureApi = {
   setCaptureMode: (enabled: boolean) => void;
   getLatestCapture: () => TrackingCaptureFrame | null;
   isCaptureMode: () => boolean;
+  setInferenceIntervalMs: (ms: number) => void;
+  getInferenceIntervalMs: () => number;
+  setLandmarkerPaused: (paused: boolean) => void;
+  setMediapipeDownscale: (enabled: boolean) => void;
 };
 
 const STATE_LABEL: Record<TrackingState, string> = {
@@ -86,6 +90,10 @@ export function TrackingPanel({
       setCaptureMode: (enabled) => controller.setCaptureMode(enabled),
       getLatestCapture: () => controller.getLatestCapture(),
       isCaptureMode: () => controller.isCaptureMode(),
+      setInferenceIntervalMs: (ms) => controller.setInferenceIntervalMs(ms),
+      getInferenceIntervalMs: () => controller.getInferenceIntervalMs(),
+      setLandmarkerPaused: (paused) => controller.setLandmarkerPaused(paused),
+      setMediapipeDownscale: (enabled) => controller.setMediapipeDownscale(enabled),
     });
     void controller.refreshDevices();
     return () => {

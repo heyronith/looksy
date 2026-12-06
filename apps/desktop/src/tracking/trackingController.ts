@@ -35,7 +35,7 @@ export class TrackingController {
   private readonly camera = new CameraService();
   private readonly landmarker = new FaceLandmarkerService();
   private readonly frames = new VideoFrameSource();
-  private readonly inferenceIntervalMs: number;
+  private inferenceIntervalMs: number;
   private readonly onUpdate?: (snapshot: TrackingSnapshot) => void;
 
   private state: TrackingState = "idle";
@@ -56,11 +56,46 @@ export class TrackingController {
   private captureMode = false;
   private captureCanvas: HTMLCanvasElement | null = null;
   private captureCtx: CanvasRenderingContext2D | null = null;
+  private captureDownscaleCanvas: HTMLCanvasElement | null = null;
+  private captureDownscaleCtx: CanvasRenderingContext2D | null = null;
   private latestCapture: TrackingCaptureFrame | null = null;
+  /**
+   * When true, skip MediaPipe on delivered frames (camera preview keeps running).
+   * Used while GazeEngine owns inference so we do not double-run the model.
+   */
+  private landmarkerPaused = false;
+  /** When true, MediaPipe runs on a 640×360 canvas; capture ImageData stays full-res. */
+  private mediapipeDownscale = false;
 
   constructor(options: TrackingControllerOptions = {}) {
     this.inferenceIntervalMs = options.inferenceIntervalMs ?? 66;
     this.onUpdate = options.onUpdate;
+  }
+
+  /** Allow Task 04.3 / experiments to change the throttle without recreating the controller. */
+  setInferenceIntervalMs(ms: number): void {
+    this.inferenceIntervalMs = Math.max(1, ms);
+  }
+
+  getInferenceIntervalMs(): number {
+    return this.inferenceIntervalMs;
+  }
+
+  setLandmarkerPaused(paused: boolean): void {
+    this.landmarkerPaused = paused;
+  }
+
+  isLandmarkerPaused(): boolean {
+    return this.landmarkerPaused;
+  }
+
+  /** Task 04.3: downscale MediaPipe input while keeping full-res capture pixels for WET. */
+  setMediapipeDownscale(enabled: boolean): void {
+    this.mediapipeDownscale = enabled;
+  }
+
+  isMediapipeDownscale(): boolean {
+    return this.mediapipeDownscale;
   }
 
   /** Default off — existing panels keep detecting on the live `<video>`. */
@@ -242,6 +277,11 @@ export class TrackingController {
 
     this.metrics.cameraFps = this.frames.getCameraFps(now);
 
+    if (this.landmarkerPaused) {
+      this.emit();
+      return;
+    }
+
     // Throttle inference; still skip if same frame was already handled via RVFC.
     if (now - this.lastInferAt < this.inferenceIntervalMs) {
       this.emit();
@@ -339,8 +379,39 @@ export class TrackingController {
       return { features: null, result: null };
     }
     ctx.drawImage(video, 0, 0, w, h);
-    const detected = this.landmarker.detect(canvas, timestampMs);
     const imageData = ctx.getImageData(0, 0, w, h);
+
+    let detected: {
+      features: FaceFeaturesV1 | null;
+      result: FaceLandmarkerResult | null;
+    };
+    if (this.mediapipeDownscale) {
+      const scale = Math.min(640 / w, 360 / h, 1);
+      const dw = Math.max(1, Math.round(w * scale));
+      const dh = Math.max(1, Math.round(h * scale));
+      if (!this.captureDownscaleCanvas) {
+        this.captureDownscaleCanvas = document.createElement("canvas");
+      }
+      const dcanvas = this.captureDownscaleCanvas;
+      if (dcanvas.width !== dw) dcanvas.width = dw;
+      if (dcanvas.height !== dh) dcanvas.height = dh;
+      if (!this.captureDownscaleCtx) {
+        this.captureDownscaleCtx = dcanvas.getContext("2d", {
+          willReadFrequently: true,
+        });
+      }
+      const dctx = this.captureDownscaleCtx;
+      if (!dctx) {
+        this.latestCapture = null;
+        return { features: null, result: null };
+      }
+      dctx.drawImage(video, 0, 0, dw, dh);
+      // Landmarks are normalized 0–1 on the downscaled canvas — same space as full-res.
+      detected = this.landmarker.detect(dcanvas, timestampMs);
+    } else {
+      detected = this.landmarker.detect(canvas, timestampMs);
+    }
+
     if (detected.result) {
       this.latestCapture = {
         imageData,

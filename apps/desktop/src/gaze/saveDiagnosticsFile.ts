@@ -40,6 +40,14 @@ import {
   webEyeTrackSpikeExportJson,
 } from "./webEyeTrackSpikeExport";
 import type { WebEyeTrackSpikeBundle } from "./webEyeTrackSpikeSession";
+import {
+  ENGINE_BENCHMARK_BANNED_TERM_SOURCE,
+  buildEngineBenchmarkExport,
+  defaultEngineBenchmarkFilename,
+  engineBenchmarkExportJson,
+  type EngineBenchmarkExportV1,
+} from "./engine/engineBenchmarkExport";
+import type { EngineBenchmarkBundle } from "./engine/types";
 import type { AccuracyReport, DiagnosticBundle } from "./types";
 
 export type SaveDiagnosticsResult =
@@ -69,6 +77,11 @@ export type SaveFullScreenFeasibilityResult =
 
 export type SaveWebEyeTrackSpikeResult =
   | { status: "saved"; path: string; payload: WebEyeTrackSpikeExportV1 }
+  | { status: "cancelled" }
+  | { status: "error"; message: string };
+
+export type SaveEngineBenchmarkResult =
+  | { status: "saved"; path: string; payload: EngineBenchmarkExportV1 }
   | { status: "cancelled" }
   | { status: "error"; message: string };
 
@@ -360,6 +373,43 @@ export async function exportFullScreenFeasibilityToNativeFile(options: {
         : typeof err === "string"
           ? err
           : "Could not save fullscreen-feasibility file.";
+    return { status: "error", message };
+  }
+}
+
+export async function exportEngineBenchmarkToNativeFile(options: {
+  bundle: EngineBenchmarkBundle;
+  nowMs?: number;
+  saveFn?: (
+    contents: string,
+    defaultFilename: string,
+  ) => Promise<string | null>;
+}): Promise<SaveEngineBenchmarkResult> {
+  const payload = buildEngineBenchmarkExport({
+    bundle: options.bundle,
+    nowMs: options.nowMs,
+  });
+  const contents = engineBenchmarkExportJson(payload);
+  const defaultFilename = defaultEngineBenchmarkFilename(payload.exportedAtMs);
+  const forbiddenPattern = new RegExp(ENGINE_BENCHMARK_BANNED_TERM_SOURCE, "i");
+  if (forbiddenPattern.test(contents)) {
+    return {
+      status: "error",
+      message:
+        "Refusing export: raw biometric fields or frame payload appeared in engine benchmark JSON.",
+    };
+  }
+  try {
+    const path = await nativeSave(contents, defaultFilename, options.saveFn);
+    if (path == null || path === "") return { status: "cancelled" };
+    return { status: "saved", path, payload };
+  } catch (err) {
+    const message =
+      err instanceof Error
+        ? err.message
+        : typeof err === "string"
+          ? err
+          : "Could not save engine benchmark file.";
     return { status: "error", message };
   }
 }

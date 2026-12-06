@@ -43,8 +43,12 @@ import {
 } from "./webEyeTrackSpikeRefit";
 import { truncateErrorMessage, WET_SPIKE_INSTRUCTION_TEXT } from "./webEyeTrackSpikeUi";
 
-/** Drift = 4 passes / long breaks (default). Legacy = 2 passes / 30s break. */
-export type SpikeProtocolKind = "drift" | "legacy";
+/**
+ * Drift = 4 passes / long breaks (default).
+ * Legacy = 2 passes / 30s break.
+ * Quick = 25-dot calib + ONE validation pass, no breaks (Task 04.3 accuracy check).
+ */
+export type SpikeProtocolKind = "drift" | "legacy" | "quick";
 
 export type MethodId =
   | "wet_raw"
@@ -512,9 +516,17 @@ export class WebEyeTrackSpikeSession {
     }
     if (options.protocolKind) this.protocolKind = options.protocolKind;
     this.passCount =
-      this.protocolKind === "legacy" ? 2 : SPIKE_VALIDATION_PASS_COUNT;
+      this.protocolKind === "legacy"
+        ? 2
+        : this.protocolKind === "quick"
+          ? 1
+          : SPIKE_VALIDATION_PASS_COUNT;
     this.breaksMs =
-      this.protocolKind === "legacy" ? [SPIKE_BREAK_MS] : [...SPIKE_BREAKS_MS];
+      this.protocolKind === "legacy"
+        ? [SPIKE_BREAK_MS]
+        : this.protocolKind === "quick"
+          ? []
+          : [...SPIKE_BREAKS_MS];
     this.message = "Loading WebEyeTrack model offline…";
     this.frozenPlane = { ...options.frozenPlane };
     this.frozenWindow = { ...options.frozenWindow };
