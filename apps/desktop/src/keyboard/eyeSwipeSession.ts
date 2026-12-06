@@ -78,6 +78,8 @@ export type GazePointIn = {
   facePresent: boolean;
 };
 
+export type CalibrationSource = "full" | "saved+refresh";
+
 export type EyeSwipeDiagnostics = {
   decoderReady: boolean;
   decodeInFlight: boolean;
@@ -90,6 +92,10 @@ export type EyeSwipeDiagnostics = {
   lastError: string | null;
   geometry: GeometryAlignReport;
   wetRefitValidationMedianDeg: number | null;
+  /** full = 25-dot calib; saved+refresh = loaded file + 5-dot refresh. */
+  calibrationSource: CalibrationSource;
+  refreshMedianDeg: number | null;
+  keyboardAccuracyMedianDeg: number | null;
 };
 
 export type EyeSwipeUiState = {
@@ -150,6 +156,8 @@ export class EyeSwipeSession {
   private geometryReport!: GeometryAlignReport;
   private wetRefitApplied = false;
   private wetRefitValidationMedianDeg: number | null = null;
+  private calibrationSource: CalibrationSource = "full";
+  private refreshMedianDeg: number | null = null;
   private lastError: string | null = null;
   private decoderReady = false;
   private accuracy = new KeyboardAccuracyCheck();
@@ -191,6 +199,8 @@ export class EyeSwipeSession {
     appGitSha?: string;
     wetRefitApplied?: boolean;
     wetRefitValidationMedianDeg?: number | null;
+    calibrationSource?: CalibrationSource;
+    refreshMedianDeg?: number | null;
     skipAccuracyCheck?: boolean;
     /** Override DPR in tests. */
     devicePixelRatio?: number;
@@ -234,6 +244,8 @@ export class EyeSwipeSession {
     this.wetRefitApplied = options.wetRefitApplied ?? false;
     this.wetRefitValidationMedianDeg =
       options.wetRefitValidationMedianDeg ?? null;
+    this.calibrationSource = options.calibrationSource ?? "full";
+    this.refreshMedianDeg = options.refreshMedianDeg ?? null;
     this.keysDeg = letterKeyCentresFromGeometry({
       letters: this.geo.letters,
       plane: this.localPlane,
@@ -421,8 +433,16 @@ export class EyeSwipeSession {
         lastError: this.lastError,
         geometry: this.geometryReport,
         wetRefitValidationMedianDeg: this.wetRefitValidationMedianDeg,
+        calibrationSource: this.calibrationSource,
+        refreshMedianDeg: this.refreshMedianDeg,
+        keyboardAccuracyMedianDeg: this.accuracy.getSnapshot().medianErrDeg,
       },
     };
+  }
+
+  /** Latest in-keyboard G/Q/M median (degrees), if the check finished. */
+  getKeyboardAccuracyMedianDeg(): number | null {
+    return this.accuracy.getSnapshot().medianErrDeg;
   }
 
   getGeometry(): KeyboardGeometryPx {

@@ -55,6 +55,9 @@ vi.mock("./eyeSwipeSession", async () => {
             localPlane: { left: 0, top: 0, width: 1710, height: 1073 },
           },
           wetRefitValidationMedianDeg: 1.1,
+          calibrationSource: "full" as const,
+          refreshMedianDeg: null,
+          keyboardAccuracyMedianDeg: null,
         },
       };
     }

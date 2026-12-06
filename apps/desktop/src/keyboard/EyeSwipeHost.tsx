@@ -7,6 +7,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { EyeSwipeKeyboard } from "./EyeSwipeKeyboard";
 import {
   EyeSwipeSession,
+  type CalibrationSource,
   type EyeSwipeDiagnostics,
   type EyeSwipeMode,
   type EyeSwipeUiState,
@@ -43,11 +44,20 @@ type Props = {
   onExportTypingTest?: (json: string) => Promise<void>;
   wetRefitApplied?: boolean;
   wetRefitValidationMedianDeg?: number | null;
+  calibrationSource?: CalibrationSource;
+  refreshMedianDeg?: number | null;
   /** Skip the 3 s splash (tests). */
   skipValidationSplash?: boolean;
+  onRecalibrate?: () => void;
+  /** Fired once when the in-keyboard G/Q/M check completes. */
+  onKeyboardAccuracyComplete?: (medianDeg: number | null) => void;
 };
 
-function emptyDiagnostics(plane: PlaneBounds): EyeSwipeDiagnostics {
+function emptyDiagnostics(
+  plane: PlaneBounds,
+  source: CalibrationSource,
+  refreshMedianDeg: number | null,
+): EyeSwipeDiagnostics {
   return {
     decoderReady: false,
     decodeInFlight: false,
@@ -68,6 +78,9 @@ function emptyDiagnostics(plane: PlaneBounds): EyeSwipeDiagnostics {
         typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1,
     }),
     wetRefitValidationMedianDeg: null,
+    calibrationSource: source,
+    refreshMedianDeg,
+    keyboardAccuracyMedianDeg: null,
   };
 }
 
@@ -84,10 +97,15 @@ export function EyeSwipeHost({
   onExportTypingTest,
   wetRefitApplied = false,
   wetRefitValidationMedianDeg = null,
+  calibrationSource = "full",
+  refreshMedianDeg = null,
   skipValidationSplash = false,
+  onRecalibrate,
+  onKeyboardAccuracyComplete,
 }: Props) {
   const localSession = useRef<EyeSwipeSession | null>(null);
   const dirtyRef = useRef(false);
+  const accuracyReportedRef = useRef(false);
 
   const sessionKey = useMemo(
     () =>
@@ -131,7 +149,7 @@ export function EyeSwipeHost({
     statusLine: "Loading decoder…",
     phase: "accuracy_check",
     accuracy: null,
-    diagnostics: emptyDiagnostics(plane),
+    diagnostics: emptyDiagnostics(plane, calibrationSource, refreshMedianDeg),
   }));
   /** Bumped when a session is created; drives RAF / Space without gating on decoder. */
   const [sessionEpoch, setSessionEpoch] = useState(0);
@@ -148,6 +166,7 @@ export function EyeSwipeHost({
   useEffect(() => {
     if (!splashDone) return;
     // Capture object props from this render (sessionKey already encodes values).
+    accuracyReportedRef.current = false;
     const session = new EyeSwipeSession({
       plane: {
         left: plane.left,
@@ -161,6 +180,8 @@ export function EyeSwipeHost({
       appGitSha,
       wetRefitApplied,
       wetRefitValidationMedianDeg,
+      calibrationSource,
+      refreshMedianDeg,
     });
     localSession.current = session;
     sessionRef.current = session;
@@ -206,11 +227,23 @@ export function EyeSwipeHost({
       if (!dirtyRef.current) return;
       dirtyRef.current = false;
       const s = localSession.current;
-      if (s) setUi(s.getUiState());
+      if (!s) return;
+      const next = s.getUiState();
+      setUi(next);
+      if (
+        !accuracyReportedRef.current &&
+        next.phase === "keyboard" &&
+        next.diagnostics.keyboardAccuracyMedianDeg != null
+      ) {
+        accuracyReportedRef.current = true;
+        onKeyboardAccuracyComplete?.(
+          next.diagnostics.keyboardAccuracyMedianDeg,
+        );
+      }
     };
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, [sessionEpoch]);
+  }, [sessionEpoch, onKeyboardAccuracyComplete]);
 
   // Space confirms accuracy-check targets (same protocol as calibration).
   useEffect(() => {
@@ -330,6 +363,11 @@ export function EyeSwipeHost({
         <button type="button" className="ghost-btn" onClick={onToggleGazeDot}>
           {showGazeDot ? "Hide gaze dot" : "Show gaze dot"}
         </button>
+        {onRecalibrate ? (
+          <button type="button" className="ghost-btn" onClick={onRecalibrate}>
+            Recalibrate
+          </button>
+        ) : null}
         {mode === "typing_test" && ui.phase === "complete" ? (
           <button
             type="button"
@@ -380,6 +418,13 @@ function DiagnosticsStrip({ diagnostics }: { diagnostics: EyeSwipeDiagnostics })
     `key ${diagnostics.keyUnderGaze ?? "—"}`,
     `gesture ${diagnostics.gesturePhase}`,
     diagnostics.wetRefitApplied ? "refit applied" : "refit missing",
+    `calib ${diagnostics.calibrationSource}`,
+    diagnostics.refreshMedianDeg != null
+      ? `refresh med ${diagnostics.refreshMedianDeg.toFixed(2)}°`
+      : "refresh med —",
+    diagnostics.keyboardAccuracyMedianDeg != null
+      ? `GQM med ${diagnostics.keyboardAccuracyMedianDeg.toFixed(2)}°`
+      : "GQM med —",
     diagnostics.wetRefitValidationMedianDeg != null
       ? `wet_refit med ${diagnostics.wetRefitValidationMedianDeg.toFixed(2)}°`
       : "wet_refit med —",
