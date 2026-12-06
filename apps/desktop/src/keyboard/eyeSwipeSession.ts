@@ -66,6 +66,12 @@ import {
 
 export type EyeSwipeMode = "free" | "typing_test";
 
+/** Decoder init must finish within this window or surface a visible error. */
+export const DECODER_INIT_TIMEOUT_MS = 15_000;
+
+/** Minimum gaze samples before Space starts an accuracy target. */
+export const MIN_ACCURACY_SPACE_SAMPLES = 5;
+
 export type GazePointIn = {
   tMs: number;
   planeNorm: { x: number; y: number };
@@ -148,6 +154,11 @@ export class EyeSwipeSession {
   private decoderReady = false;
   private accuracy = new KeyboardAccuracyCheck();
   private sampleTimesMs: number[] = [];
+  private pendingDecodes: Array<{
+    trace: { t_ms: number[]; x_deg: number[]; y_deg: number[] };
+    samples: GazeSampleIn[];
+  }> = [];
+  private disposed = false;
 
   /** Points handed to the session from the GazeEngine pump. */
   private gazeEnginePointsEmitted = 0;
@@ -165,10 +176,14 @@ export class EyeSwipeSession {
     trace: { t_ms: number[]; x_deg: number[]; y_deg: number[] },
   ) => Promise<{ candidates: DecoderV2Candidate[]; latencyMs: number }> =
     (trace) => this.decoder.decode(trace);
+  private initImpl: () => Promise<number> = () =>
+    this.decoder.init({ keys: this.keysDeg });
+  private initTimeoutId: ReturnType<typeof setTimeout> | null = null;
 
   constructor(options: {
-    viewportWidth: number;
-    viewportHeight: number;
+    /** @deprecated Keyboard root is the plane; kept for call-site compat. */
+    viewportWidth?: number;
+    viewportHeight?: number;
     plane: PlaneBounds;
     ctx: AngularGeometryContext;
     physical: PhysicalDisplayConfig;
@@ -177,13 +192,20 @@ export class EyeSwipeSession {
     wetRefitApplied?: boolean;
     wetRefitValidationMedianDeg?: number | null;
     skipAccuracyCheck?: boolean;
+    /** Override DPR in tests. */
+    devicePixelRatio?: number;
   }) {
+    // Keyboard root is positioned/sized to the calibration plane → compare
+    // like-for-like so mismatch is false when the root matches the plane.
     this.geometryReport = alignKeyboardGeometry({
       plane: options.plane,
-      viewportWidth: options.viewportWidth,
-      viewportHeight: options.viewportHeight,
+      viewportWidth: options.plane.width,
+      viewportHeight: options.plane.height,
+      viewportOriginX: options.plane.left,
+      viewportOriginY: options.plane.top,
       devicePixelRatio:
-        typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1,
+        options.devicePixelRatio ??
+        (typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1),
     });
     this.localPlane = this.geometryReport.localPlane;
     console.info("[eyeswipe] geometry", {
@@ -255,6 +277,19 @@ export class EyeSwipeSession {
     this.decodeImpl = fn;
   }
 
+  /** Override lexicon/worker init for tests. */
+  setInitImpl(fn: () => Promise<number>): void {
+    this.initImpl = fn;
+  }
+
+  /** Mark decoder ready without worker (tests). */
+  markDecoderReadyForTest(): void {
+    this.decoderReady = true;
+    this.lastError = null;
+    this.flushPendingDecodes();
+    this.markUiDirty();
+  }
+
   setUiDirtyCallback(cb: (() => void) | null): void {
     this.uiDirtyCallback = cb;
   }
@@ -268,22 +303,58 @@ export class EyeSwipeSession {
     this.uiDirtyCallback?.();
   }
 
-  async initDecoder(): Promise<void> {
+  async initDecoder(timeoutMs = DECODER_INIT_TIMEOUT_MS): Promise<void> {
     try {
-      await this.decoder.init({ keys: this.keysDeg });
+      await Promise.race([
+        this.initImpl(),
+        new Promise<never>((_, reject) => {
+          this.initTimeoutId = setTimeout(() => {
+            this.initTimeoutId = null;
+            reject(
+              new Error(
+                `decoder error: init timed out after ${timeoutMs}ms`,
+              ),
+            );
+          }, timeoutMs);
+        }),
+      ]);
+      if (this.initTimeoutId != null) {
+        clearTimeout(this.initTimeoutId);
+        this.initTimeoutId = null;
+      }
+      if (this.disposed) return;
       this.decoderReady = true;
       this.lastError = null;
+      this.markUiDirty();
+      this.flushPendingDecodes();
     } catch (err) {
+      if (this.initTimeoutId != null) {
+        clearTimeout(this.initTimeoutId);
+        this.initTimeoutId = null;
+      }
+      if (this.disposed) return;
       this.decoderReady = false;
-      this.lastError =
-        err instanceof Error ? err.message.slice(0, 160) : "decoder init failed";
-      throw err;
+      const reason =
+        err instanceof Error ? err.message : "decoder init failed";
+      const msg = reason.startsWith("decoder error:")
+        ? reason.slice(0, 160)
+        : `decoder error: ${reason}`.slice(0, 160);
+      this.lastError = msg;
+      this.statusLine = msg;
+      this.markUiDirty();
+      // Do not rethrow — keyboard/sample intake continue; UI reads lastError.
     }
   }
 
   /** Space during the in-keyboard accuracy check. */
   confirmAccuracySpace(tMs = performance.now()): void {
     if (this.phase !== "accuracy_check") return;
+    const n = this.reverse.getMedianSampleCount();
+    if (n < MIN_ACCURACY_SPACE_SAMPLES) {
+      this.statusLine = `too few samples (n=${n})`;
+      this.markUiDirty();
+      return;
+    }
     this.accuracy.confirmSpace(tMs);
     this.statusLine = this.accuracy.getSnapshot().instruction;
     this.markUiDirty();
@@ -294,7 +365,13 @@ export class EyeSwipeSession {
   }
 
   dispose(): void {
+    this.disposed = true;
+    if (this.initTimeoutId != null) {
+      clearTimeout(this.initTimeoutId);
+      this.initTimeoutId = null;
+    }
     this.queue = [];
+    this.pendingDecodes = [];
     this.decoder.dispose();
   }
 
@@ -557,19 +634,43 @@ export class EyeSwipeSession {
     trace: { t_ms: number[]; x_deg: number[]; y_deg: number[] },
     samples: GazeSampleIn[],
   ): Promise<void> {
+    if (!this.decoderReady) {
+      this.pendingDecodes.push({ trace, samples });
+      this.statusLine = "decode queued (decoder loading)";
+      this.markUiDirty();
+      return;
+    }
+    if (this.decodeInFlight) {
+      this.pendingDecodes.push({ trace, samples });
+      return;
+    }
     this.decodeInFlight = true;
     this.markUiDirty();
     try {
       const { candidates, latencyMs } = await this.decodeImpl(trace);
+      if (this.disposed) return;
       this.decodeLatencies.push(latencyMs);
       this.applyDecode(candidates, samples);
     } catch (err) {
+      if (this.disposed) return;
       this.statusLine =
         err instanceof Error ? err.message.slice(0, 120) : "decode failed";
+      this.lastError =
+        err instanceof Error
+          ? `decoder error: ${err.message}`.slice(0, 160)
+          : "decoder error: decode failed";
     } finally {
       this.decodeInFlight = false;
       this.markUiDirty();
+      this.flushPendingDecodes();
     }
+  }
+
+  private flushPendingDecodes(): void {
+    if (!this.decoderReady || this.decodeInFlight || this.disposed) return;
+    const next = this.pendingDecodes.shift();
+    if (!next) return;
+    void this.runDecode(next.trace, next.samples);
   }
 
   private applyDecode(

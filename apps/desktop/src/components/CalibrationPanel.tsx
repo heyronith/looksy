@@ -1,4 +1,4 @@
-import { useEffect, useEffectEvent, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 import { DiagnosticsPanel } from "./DiagnosticsPanel";
 import { GazePreview } from "./GazePreview";
 import { SignalAuditPanel } from "./SignalAuditPanel";
@@ -413,6 +413,75 @@ export function CalibrationPanel({
   );
   const [keyboardPlane, setKeyboardPlane] = useState<PlaneBounds | null>(null);
 
+  // Memoize by value so EyeSwipeHost does not see a new object every render.
+  const eyeswipePlane = useMemo(() => {
+    const fallbackW =
+      typeof window !== "undefined" ? window.innerWidth : 1280;
+    const fallbackH =
+      typeof window !== "undefined" ? window.innerHeight : 800;
+    return (
+      wetSpikeSession.frozenPlane ?? {
+        left: 0,
+        top: 0,
+        width: fallbackW,
+        height: fallbackH,
+      }
+    );
+    // Value-keyed on purpose — object identity must not churn the Host.
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- Task 05.3h
+  }, [
+    wetSpikeSession.frozenPlane?.left,
+    wetSpikeSession.frozenPlane?.top,
+    wetSpikeSession.frozenPlane?.width,
+    wetSpikeSession.frozenPlane?.height,
+  ]);
+
+  const eyeswipeWetRefitApplied = Boolean(
+    wetSpikeSession.bundle?.wetRefitMatrix,
+  );
+  const eyeswipeWetRefitMedian =
+    wetSpikeSession.bundle?.passes?.[0]?.summaryByMethod?.wet_refit?.median ??
+    null;
+
+  const eyeswipeAngularCtx = useMemo(
+    () =>
+      buildAngularGeometryContext({
+        physical: physicalDisplay,
+        frozen: {
+          window: {
+            outerX: 0,
+            outerY: 0,
+            // CSS px extents — scaleFactor must stay 1 (avoid DPR double-divide).
+            outerWidth: eyeswipePlane.width,
+            outerHeight: eyeswipePlane.height,
+            innerWidth: eyeswipePlane.width,
+            innerHeight: eyeswipePlane.height,
+            scaleFactor: 1,
+            fullscreen: true,
+            decorations: false,
+          },
+          plane: eyeswipePlane,
+          camera: {
+            widthPx: metrics.cameraWidth,
+            heightPx: metrics.cameraHeight,
+          },
+          devicePixelRatio:
+            typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1,
+        },
+      }),
+    // Primitives only — avoid physicalDisplay object identity churn.
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- Task 05.3h
+    [
+      physicalDisplay.widthMm,
+      physicalDisplay.heightMm,
+      physicalDisplay.viewingDistanceMm,
+      physicalDisplay.confirmed,
+      eyeswipePlane,
+      metrics.cameraWidth,
+      metrics.cameraHeight,
+    ],
+  );
+
   const notifyModel = useEffectEvent((m: CalibrationModelV1 | null) => {
     onModelChange?.(m);
   });
@@ -760,7 +829,9 @@ export function CalibrationPanel({
     };
   }, [runMode, wetSpikeSession.phase, trackingApi]);
 
-  // Quick-check + eye-swipe: GazeEngine video pump (RVFC when available).
+  // Quick-check + eye-swipe: one GazeEngine video pump (RVFC when available).
+  // Do not depend on wetSpikeSession.phase during eyeswipe — that restarted the
+  // pump and paired badly with session recreation (Task 05.3h).
   useEffect(() => {
     const eyeswipe = runMode === "eyeswipe";
     const quick =
@@ -769,6 +840,8 @@ export function CalibrationPanel({
     const video = trackingVideoEl;
     const engine = gazeEngineRef.current;
     if (!video || !engine) return;
+    // Keep landmarker paused so only GazeEngine owns inference in this mode.
+    trackingApi?.setLandmarkerPaused(true);
     let cancelled = false;
     const dummyFrame = new ImageData(1, 1);
     const { stop } = engine.startVideoPump(video, (point) => {
@@ -803,7 +876,9 @@ export function CalibrationPanel({
       cancelled = true;
       stop();
     };
-  }, [runMode, trackingVideoEl, wetSpikeSession.phase]);
+    // trackingApi is stable after mount; omit from deps to avoid pump churn.
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- Task 05.3h
+  }, [runMode, trackingVideoEl]);
 
   // After quick calib for eye-swipe: apply wet_refit and enter keyboard mode.
   useEffect(() => {
@@ -2012,63 +2087,15 @@ export function CalibrationPanel({
       {runMode === "eyeswipe" && eyeswipeMode ? (
         <EyeSwipeHost
           mode={eyeswipeMode}
-          viewportWidth={
-            typeof window !== "undefined" ? window.innerWidth : 1280
-          }
-          viewportHeight={
-            typeof window !== "undefined" ? window.innerHeight : 800
-          }
-          plane={
-            wetSpikeSession.frozenPlane ?? {
-              left: 0,
-              top: 0,
-              width: typeof window !== "undefined" ? window.innerWidth : 1280,
-              height: typeof window !== "undefined" ? window.innerHeight : 800,
-            }
-          }
-          ctx={buildAngularGeometryContext({
-            physical: physicalDisplay,
-            frozen: {
-              window: {
-                outerX: 0,
-                outerY: 0,
-                // CSS px extents — scaleFactor must stay 1 (avoid DPR double-divide).
-                outerWidth:
-                  typeof window !== "undefined" ? window.innerWidth : 1280,
-                outerHeight:
-                  typeof window !== "undefined" ? window.innerHeight : 800,
-                innerWidth:
-                  typeof window !== "undefined" ? window.innerWidth : 1280,
-                innerHeight:
-                  typeof window !== "undefined" ? window.innerHeight : 800,
-                scaleFactor: 1,
-                fullscreen: true,
-                decorations: false,
-              },
-              plane: wetSpikeSession.frozenPlane ?? {
-                left: 0,
-                top: 0,
-                width: typeof window !== "undefined" ? window.innerWidth : 1280,
-                height: typeof window !== "undefined" ? window.innerHeight : 800,
-              },
-              camera: {
-                widthPx: metrics.cameraWidth,
-                heightPx: metrics.cameraHeight,
-              },
-              devicePixelRatio:
-                typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1,
-            },
-          })}
+          plane={eyeswipePlane}
+          ctx={eyeswipeAngularCtx}
           physical={physicalDisplay}
           appGitSha={import.meta.env.VITE_GIT_SHA ?? "unknown"}
           sessionRef={eyeswipeSessionRef}
           showGazeDot={showGazeDot}
           onToggleGazeDot={() => setShowGazeDot((v) => !v)}
-          wetRefitApplied={Boolean(wetSpikeSession.bundle?.wetRefitMatrix)}
-          wetRefitValidationMedianDeg={
-            wetSpikeSession.bundle?.passes?.[0]?.summaryByMethod?.wet_refit
-              ?.median ?? null
-          }
+          wetRefitApplied={eyeswipeWetRefitApplied}
+          wetRefitValidationMedianDeg={eyeswipeWetRefitMedian}
           onExit={() => {
             setEyeswipeMode(null);
             eyeswipeSessionRef.current = null;

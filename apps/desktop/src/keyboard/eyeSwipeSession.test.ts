@@ -98,6 +98,7 @@ describe("EyeSwipeSession gaze queue (05.3a)", () => {
 
   it("keeps recording samples and can start the next word while a decode is in flight", async () => {
     const session = makeSession();
+    session.markDecoderReadyForTest();
     const geo = computeKeyboardGeometryPx(1000, 800);
     const start = geo.letters.find((k) => k.id === "t")!;
     const end = geo.letters.find((k) => k.id === "e")!;
@@ -176,21 +177,28 @@ describe("EyeSwipeSession diagnostics (05.3g)", () => {
     session.dispose();
   });
 
-  it("flags geometry mismatch when viewport differs from the calibration plane", () => {
+  it("keeps mismatch false when the keyboard root is the calibration plane (MacBook)", () => {
+    const plane = { left: 0, top: 0, width: 1710, height: 1073 };
     const session = makeSession("free", {
-      plane: { left: 12, top: 8, width: 1100, height: 700 },
-      viewportWidth: 1280,
-      viewportHeight: 800,
+      plane,
+      // Live window may differ; session aligns to the plane root.
+      viewportWidth: 1800,
+      viewportHeight: 1169,
     });
     const report = session.getGeometryAlign();
-    expect(report.mismatch).toBe(true);
-    expect(session.getUiState().diagnostics.geometry.mismatch).toBe(true);
-    // Mapping still uses plane size (local origin).
-    expect(report.localPlane).toEqual({
-      left: 0,
-      top: 0,
-      width: 1100,
-      height: 700,
+    expect(report.mismatch).toBe(false);
+    expect(report.plane).toEqual(plane);
+    expect(report.viewport).toEqual({
+      width: 1710,
+      height: 1073,
+      originX: 0,
+      originY: 0,
+    });
+    expect(report.delta).toEqual({
+      originX: 0,
+      originY: 0,
+      width: 0,
+      height: 0,
     });
     session.dispose();
   });
@@ -210,6 +218,15 @@ describe("EyeSwipeSession diagnostics (05.3g)", () => {
         x: (key.cx + 10) / 1000,
         y: (key.cy - 5) / 800,
       };
+      // Warm median (≥5 samples) before Space (Task 05.3h).
+      for (let i = 0; i < 6; i += 1) {
+        t += 30;
+        session.pushGazePoint({
+          tMs: t,
+          planeNorm: biased,
+          facePresent: true,
+        });
+      }
       session.confirmAccuracySpace(t);
       // Advance past settle, then stream record-window samples.
       t += SPIKE_VALIDATION_SETTLE_MS + 1;

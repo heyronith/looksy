@@ -40,9 +40,14 @@ export {
   typingTestExportJson,
   typingTestPassesAggregateGuard,
 } from "./typingTestExport";
-export { EyeSwipeSession } from "./eyeSwipeSession";
+export {
+  EyeSwipeSession,
+  DECODER_INIT_TIMEOUT_MS,
+  MIN_ACCURACY_SPACE_SAMPLES,
+} from "./eyeSwipeSession";
 export { EyeSwipeHost } from "./EyeSwipeHost";
 export { EyeSwipeKeyboard } from "./EyeSwipeKeyboard";
+export { eyeSwipeSessionKey } from "./eyeSwipeSessionKey";
 export { alignKeyboardGeometry, GEOMETRY_MISMATCH_PX } from "./geometryAlign";
 export {
   ACCURACY_TARGET_KEYS,

@@ -173,6 +173,11 @@ export class ReverseCrossingMachine {
     return { ...this.lastSmoothed };
   }
 
+  /** Samples currently in the hit-test median window. */
+  getMedianSampleCount(): number {
+    return this.median.size;
+  }
+
   isPadActive(): boolean {
     return this.s.phase === "anchored" || this.s.phase === "up_seen";
   }
