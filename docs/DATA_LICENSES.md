@@ -12,6 +12,10 @@ Third-party datasets, pretrained weights, fonts, icons, and other assets remain 
 | Contract fixtures (`fixtures/contracts/v1`) | Synthetic, project-authored | Apache-2.0 |
 | `@mediapipe/tasks-vision` 0.10.21 (JS/WASM) | Bundled under `apps/desktop/public/mediapipe/wasm` | Apache-2.0 ([npm](https://www.npmjs.com/package/@mediapipe/tasks-vision)) |
 | MediaPipe Face Landmarker float16 model (`face_landmarker.task`) | Bundled | Apache-2.0 model card / MediaPipe model distribution ([source](https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task)) |
+| SCOWL word lists (lexicon vocabulary) | Used offline to build `ml/data/lexicon_en_v1.tsv` | See `ml/data/LEXICON_NOTICE.md` (Kevin Atkinson / SCOWL copyrights) |
+| Google Books Ngram English 1-grams (lexicon frequencies) | Used offline to build `ml/data/lexicon_en_v1.tsv` | [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/); see `ml/data/LEXICON_NOTICE.md` |
+| WebEyeTrack TypeScript port (`apps/desktop/src/vendor/webeyetrack`) | Vendored | MIT (upstream WebEyeTrack) |
+| BlazeGaze weights (`apps/desktop/public/models/blazegaze`) | Bundled | Distributed under MIT by upstream; trained on MPIIFaceGaze / GazeCapture / EyeDiap / EOTT — **commercial status unresolved** (roadmap Task 07.2) |
 | Gaze datasets | Not included | — |
 | GazeSwipeNet-G / ONNX weights | Not included | — |
 
@@ -21,6 +25,16 @@ Third-party datasets, pretrained weights, fonts, icons, and other assets remain 
 - The `.task` model is downloaded at **asset setup / build time** (or committed after setup) and served locally at runtime.
 - SHA-256 digests are recorded in `apps/desktop/public/mediapipe/SHA256SUMS`.
 - Users of Looksy binaries receive these third-party components under their Apache-2.0 terms; retain notices when redistributing.
+
+### Lexicon redistribution notes
+
+- `ml/data/lexicon_en_v1.tsv` is an aggregate word→count table. Rebuild with `ml/scripts/build_lexicon.py` (offline only; CI must never download corpora).
+- Retain `ml/data/LEXICON_NOTICE.md` when redistributing the lexicon.
+
+### WebEyeTrack / BlazeGaze notes
+
+- WebEyeTrack code is MIT-licensed upstream; Looksy’s vendored copy keeps that license.
+- BlazeGaze weights are redistributed under MIT by the WebEyeTrack project, but training corpora include datasets whose commercial terms are not fully resolved for Looksy’s shipping app — tracked in roadmap Task 07.2.
 
 ## Before adding data or weights
 

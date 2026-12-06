@@ -2,30 +2,38 @@
 
 Lightweight Python package for Looksy research experiments.
 
-## Included (Task 01)
+## Included
 
-- Configuration loading
-- Dataset / experiment interfaces (stubs)
-- Deterministic seeding utilities
-- Shared contract parsing (Pydantic), compatible with `fixtures/contracts/v1`
-- Experiment metadata schema for future checkpoints/results
-- Placeholder package for synthetic gaze generation (`looksy_ml.synth`)
+- Configuration loading, seeds, contract parsing (`fixtures/contracts/v1`)
+- Task 05.1 geometric decoder track:
+  - Committed lexicon `data/lexicon_en_v1.tsv` (+ `LEXICON_NOTICE.md`)
+  - Keyboard geometry in visual degrees (`looksy_ml.decoder.geometry`)
+  - Gaze-swipe simulator (`looksy_ml.decoder.simulate`)
+  - SHARK²-style decoder v1 (`looksy_ml.decoder.shark`)
+  - Offline eval reports under `reports/`
 
 ## Explicitly not included
 
 - PyTorch / training loops
-- Dataset downloads
+- Automatic corpus downloads in CI (lexicon rebuild is offline-only)
 - Paid Modal / Colab jobs
 - ONNX Runtime
 
-## Planned model track
+## Lexicon rebuild (offline only — never in CI)
 
-```text
-Webcam → Local Gaze Estimation → Uncertainty/Drift → GazeSwipeNet-G
-      → Geometry-Aware Decoder → Text Output
+```bash
+cd ml
+uv run python scripts/build_lexicon.py --corpus eng-all
+# If eng-all exceeds the 3 GB gate (~4.8 GB), use fiction shards:
+uv run python scripts/build_lexicon.py --corpus eng-fiction-all
 ```
 
-Candidates: **TCN**, **Conformer-lite**, evaluated against a **geometric baseline**. None is selected yet.
+## Decoder eval
+
+```bash
+cd ml
+uv run python scripts/eval_decoder.py
+```
 
 ## Usage
 
