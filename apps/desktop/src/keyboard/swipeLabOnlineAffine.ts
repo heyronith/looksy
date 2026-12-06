@@ -56,20 +56,26 @@ export function transformTrace(
 }
 
 /**
- * Backtrack DP matches into fixation → key-centre pairs (gaze space → key).
+ * Backtrack DP matches into fixation → key-centre pairs.
+ *
+ * DP runs on `alignFixations` (already in keyboard space). Pair `src` always
+ * comes from `rawFixations` at the same index so the fitted matrix maps
+ * raw → keyboard.
  */
 export function fixationKeyPairs(
-  fixations: readonly Fixation[],
+  alignFixations: readonly Fixation[],
   word: string,
   keys: KeyCentreMap,
+  rawFixations: readonly Fixation[] = alignFixations,
 ): AffinePair[] {
   const letters = collapseDuplicateLetters(word.toLowerCase());
-  if (!letters.length || !fixations.length) return [];
+  if (!letters.length || !alignFixations.length) return [];
+  if (rawFixations.length !== alignFixations.length) {
+    throw new Error("rawFixations and alignFixations must be the same length");
+  }
   const keyXY = wordKeyXY(word, keys);
-  // Run alignment once to get cost path; reconstruct matches via second pass
-  // with the same params (mirrors alignFixationsToKeys backtrack).
   const params = DEFAULT_ALIGN_PARAMS;
-  const m = fixations.length;
+  const m = alignFixations.length;
   const n = letters.length;
   const cols = n + 1;
   const dp = new Float64Array((m + 1) * cols).fill(1e12);
@@ -83,7 +89,7 @@ export function fixationKeyPairs(
     bt[j] = OP_SKIP;
   }
   for (let i = 1; i <= m; i += 1) {
-    const f = fixations[i - 1]!;
+    const f = alignFixations[i - 1]!;
     let pen = params.extra_fix_penalty;
     if (f.duration_ms < params.short_fix_ms) pen *= params.short_extra_scale;
     dp[i * cols] = dp[(i - 1) * cols]! + pen;
@@ -91,7 +97,7 @@ export function fixationKeyPairs(
   }
   const twoSigmaSq = 2 * params.sigma_deg * params.sigma_deg;
   for (let i = 1; i <= m; i += 1) {
-    const f = fixations[i - 1]!;
+    const f = alignFixations[i - 1]!;
     let pen = params.extra_fix_penalty;
     if (f.duration_ms < params.short_fix_ms) pen *= params.short_extra_scale;
     const row = i * cols;
@@ -130,9 +136,9 @@ export function fixationKeyPairs(
       continue;
     }
     if (op === OP_MATCH) {
-      const f = fixations[i - 1]!;
+      const raw = rawFixations[i - 1]!;
       pairs.push({
-        src: { x: f.x_deg, y: f.y_deg },
+        src: { x: raw.x_deg, y: raw.y_deg },
         dst: { x: keyXY[(j - 1) * 2]!, y: keyXY[(j - 1) * 2 + 1]! },
       });
       i -= 1;
@@ -147,17 +153,65 @@ export function fixationKeyPairs(
   return pairs;
 }
 
+/**
+ * Detect fixations on the raw trace; align DP on centres transformed by the
+ * current matrix; store raw centres as pair.src. The fitted matrix always
+ * maps raw → keyboard space.
+ */
+export function pairsFromLabeledRawTrace(options: {
+  rawTrace: GazeTrace;
+  labelWord: string;
+  keys: KeyCentreMap;
+  /** Current raw→keyboard matrix (identity before the first refit). */
+  matrix: readonly number[];
+}): AffinePair[] {
+  const rawFixations = detectFixationsFromTrace(options.rawTrace, {
+    minDurationMs: V2_30_PARAMS.min_duration_ms,
+    dispersionDeg: V2_30_PARAMS.dispersion_deg,
+    smoothSamples: V2_30_PARAMS.smooth_samples,
+  });
+  if (!rawFixations.length) return [];
+  const alignFixations = rawFixations.map((f) => {
+    const t = applyOnlineAffine(options.matrix, { x: f.x_deg, y: f.y_deg });
+    return { ...f, x_deg: t.x, y_deg: t.y };
+  });
+  return fixationKeyPairs(
+    alignFixations,
+    options.labelWord,
+    options.keys,
+    rawFixations,
+  );
+}
+
+/** @deprecated Prefer {@link pairsFromLabeledRawTrace}. */
 export function pairsFromLabeledTrace(options: {
   trace: GazeTrace;
   labelWord: string;
   keys: KeyCentreMap;
 }): AffinePair[] {
-  const fixations = detectFixationsFromTrace(options.trace, {
-    minDurationMs: V2_30_PARAMS.min_duration_ms,
-    dispersionDeg: V2_30_PARAMS.dispersion_deg,
-    smoothSamples: V2_30_PARAMS.smooth_samples,
+  return pairsFromLabeledRawTrace({
+    rawTrace: options.trace,
+    labelWord: options.labelWord,
+    keys: options.keys,
+    matrix: IDENTITY_AFFINE_2X3,
   });
-  return fixationKeyPairs(fixations, options.labelWord, options.keys);
+}
+
+/** Median residual of pairs under a candidate matrix (degrees). */
+export function medianPairResidualDeg(
+  matrix: readonly number[],
+  pairs: readonly AffinePair[],
+): number | null {
+  if (!pairs.length) return null;
+  const errs = pairs.map((p) => {
+    const pred = applyOnlineAffine(matrix, p.src);
+    return Math.hypot(pred.x - p.dst.x, pred.y - p.dst.y);
+  });
+  errs.sort((a, b) => a - b);
+  const mid = errs.length >> 1;
+  return errs.length % 2 === 1
+    ? errs[mid]!
+    : (errs[mid - 1]! + errs[mid]!) / 2;
 }
 
 /**

@@ -71,6 +71,10 @@ export {
   selfcalLabelFromDecoderOnly,
 } from "./swipeLabDecode";
 export {
+  pairsFromLabeledRawTrace,
+  medianPairResidualDeg,
+} from "./swipeLabOnlineAffine";
+export {
   buildSwipeLabExport,
   swipeLabExportJson,
   swipeLabPassesAggregateGuard,

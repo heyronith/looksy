@@ -71,8 +71,8 @@ export const INTERACTION = {
   swipeLabOnlineAffineMinPairs: 8,
   /** Huber δ (degrees) for online affine weights. */
   swipeLabOnlineAffineHuberDeltaDeg: 2.0,
-  /** Ridge pull of the linear part toward identity. */
-  swipeLabOnlineAffineRidge: 0.5,
+  /** Ridge pull of the linear part toward identity (keep mild so scale/shear recover). */
+  swipeLabOnlineAffineRidge: 0.05,
   /** Feedback flash duration after each word (selfcal top-1 ✓/✗). */
   swipeLabFeedbackMs: 1_000,
 

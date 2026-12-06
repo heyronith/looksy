@@ -10,7 +10,7 @@ import type { DecoderV2Candidate, GazeTrace, KeyCentreMap } from "../decoder/typ
 import { rankOfIntended } from "./metrics";
 import {
   maybeRefitOnlineAffine,
-  pairsFromLabeledTrace,
+  pairsFromLabeledRawTrace,
   transformTrace,
   type OnlineAffineState,
 } from "./swipeLabOnlineAffine";
@@ -122,19 +122,23 @@ export async function decodeSwipeLabTriple(options: {
         ? selfcalPacked.top1
         : null;
   if (selfcalLabel) {
-    const pairs = pairsFromLabeledTrace({
-      trace: selfcalTrace,
+    // Pairs always use raw fixation centres as src; DP aligns in current
+    // matrix space. Fitted matrix maps raw → keyboard (Task 05.4a).
+    const pairs = pairsFromLabeledRawTrace({
+      rawTrace: options.trace,
       labelWord: selfcalLabel,
       keys: options.keys,
+      matrix: options.selfcalState.matrix,
     });
     nextSelfcal = maybeRefitOnlineAffine(options.selfcalState, pairs);
   }
 
-  // --- oracle learning: prompted word ---
-  const oraclePairs = pairsFromLabeledTrace({
-    trace: oracleTrace,
+  // --- oracle learning: prompted word (same raw-src contract) ---
+  const oraclePairs = pairsFromLabeledRawTrace({
+    rawTrace: options.trace,
     labelWord: options.target,
     keys: options.keys,
+    matrix: options.oracleState.matrix,
   });
   const nextOracle = maybeRefitOnlineAffine(options.oracleState, oraclePairs);
 
