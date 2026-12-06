@@ -55,7 +55,7 @@ import {
 } from "./webEyeTrackSpikeUi";
 import {
   applyAffine2x3Flat,
-  fitTrimmedAffine2d,
+  fitLsAllAffine2d,
 } from "./webEyeTrackSpikeRefit";
 
 const EXPORT_SIZE_LIMIT_BYTES = 200 * 1024;
@@ -160,7 +160,8 @@ function fixtureBundle(): WebEyeTrackSpikeBundle {
     lastErrorMessage: null,
     wetAffineMatrix: [1, 0, 0.01, 0, 1, -0.02],
     wetRefitMatrix: [1, 0, 0, 0, 1, 0],
-    wetRefitDroppedIds: ["calib-3", "calib-7", "calib-12", "calib-19", "calib-22"],
+    wetRefitDroppedIds: [],
+    refitMethod: "ls_all",
     memory: {
       afterCalib: { liveObjects: 120, liveBytes: 4_000_000 },
       afterPasses: [
@@ -918,7 +919,7 @@ describe("webeyetrack spike session timing and concurrency", () => {
     expect(calib[0]!.msToConfirm).toBe(250);
   });
 
-  it("trimmed affine recovers known transform when 5 of 25 points are gross outliers", () => {
+  it("ls_all affine recovers known transform to 1e-6 and drops no dots", () => {
     // True affine: x' = 1.1 x + 0.05, y' = 0.9 y - 0.02
     const trueFlat = [1.1, 0, 0.05, 0, 0.9, -0.02];
     const points = Array.from({ length: 25 }, (_, i) => {
@@ -927,17 +928,11 @@ describe("webeyetrack spike session timing and concurrency", () => {
       const dst = applyAffine2x3Flat(trueFlat, { x, y });
       return { id: `p-${i}`, src: { x, y }, dst };
     });
-    for (let i = 0; i < 5; i += 1) {
-      points[i]!.dst = { x: 0.9, y: 0.05 }; // bottom-centre-ish outliers
-    }
-    const fit = fitTrimmedAffine2d({
-      points,
-      dropFraction: 0.2,
-      maxIterations: 3,
-    });
-    expect(fit.droppedIds.length).toBeGreaterThanOrEqual(4);
+    const fit = fitLsAllAffine2d({ points });
+    expect(fit.droppedIds).toEqual([]);
+    expect(fit.keptIds).toHaveLength(25);
     for (let i = 0; i < 6; i += 1) {
-      expect(Math.abs(fit.matrixFlat[i]! - trueFlat[i]!)).toBeLessThan(0.05);
+      expect(Math.abs(fit.matrixFlat[i]! - trueFlat[i]!)).toBeLessThan(1e-6);
     }
   });
 
@@ -1008,7 +1003,8 @@ describe("webeyetrack spike session timing and concurrency", () => {
     expect(snap.bundle!.calibration.every((d) => d.msToConfirm != null)).toBe(true);
     expect(snap.bundle!.wetRefitMatrix).not.toBeNull();
     expect(snap.bundle!.wetRefitMatrix).toHaveLength(6);
-    expect(Array.isArray(snap.bundle!.wetRefitDroppedIds)).toBe(true);
+    expect(snap.bundle!.wetRefitDroppedIds).toEqual([]);
+    expect(snap.bundle!.refitMethod).toBe("ls_all");
     expect(snap.bundle!.passes).toHaveLength(4);
     expect(snap.bundle!.passes.every((p) => p.dots.length === 16)).toBe(true);
     expect(snap.bundle!.passes[0]!.minutesSinceCalibration).toBe(0);
@@ -1158,18 +1154,19 @@ describe("Task 04.3d C8 full-res MediaPipe + quick export meta", () => {
     expect(c8!.config.delegate).toBe(c4!.config.delegate);
     expect(c8!.config.cropReadback).toBe(c4!.config.cropReadback);
     expect(c8!.config.useWetWorker).toBe(c4!.config.useWetWorker);
-    expect(QUICK_CHECK_ENGINE_CONFIGS.some((c) => c.id === "C8")).toBe(true);
     expect(ENGINE_BENCHMARK_SUITE.map((c) => c.id)).toEqual([
       "C4",
       "C6",
       "C7",
       "C8",
     ]);
+    // C8 is benchmark-only — not in the quick-check selector.
+    expect(QUICK_CHECK_ENGINE_CONFIGS.map((c) => c.id)).toEqual(["C4"]);
   });
 
   it("quick-run export contains engineConfigId and full engine config", async () => {
     const { QUICK_CHECK_ENGINE_CONFIGS } = await import("./engine/benchmarkConfigs");
-    const c8 = QUICK_CHECK_ENGINE_CONFIGS.find((c) => c.id === "C8")!;
+    const c4 = QUICK_CHECK_ENGINE_CONFIGS[0]!;
     const clock = { now: 50_000 };
     const session = new WebEyeTrackSpikeSession({
       nowMs: () => clock.now,
@@ -1178,7 +1175,7 @@ describe("Task 04.3d C8 full-res MediaPipe + quick export meta", () => {
       createEngine: makeFakeEngine({ stepMs: 1 }),
     });
     session.markPreparing();
-    session.setEngineConfigMeta(c8.id, c8.config);
+    session.setEngineConfigMeta(c4.id, c4.config);
     await session.loadAndStart({
       seed: 9,
       maxPoints: SPIKE_MAX_POINTS,
@@ -1193,15 +1190,93 @@ describe("Task 04.3d C8 full-res MediaPipe + quick export meta", () => {
     const snap = session.getSnapshot();
     expect(snap.phase).toBe("complete");
     expect(snap.bundle).not.toBeNull();
-    expect(snap.bundle!.engineConfigId).toBe("C8");
-    expect(snap.bundle!.engineConfig).toEqual(c8.config);
-    expect(snap.bundle!.engineConfig!.mediapipeInput).toBe("full");
+    expect(snap.bundle!.engineConfigId).toBe("C4");
+    expect(snap.bundle!.engineConfig).toEqual(c4.config);
+    expect(snap.bundle!.refitMethod).toBe("ls_all");
+    expect(snap.bundle!.wetRefitDroppedIds).toEqual([]);
     expect(snap.bundle!.timing.recordWindowFps).toBeGreaterThan(0);
     const json = webEyeTrackSpikeExportJson(
       buildWebEyeTrackSpikeExport({ bundle: snap.bundle!, nowMs: clock.now }),
     );
-    expect(json).toMatch(/"engineConfigId":"C8"/);
-    expect(json).toMatch(/"mediapipeInput":"full"/);
+    expect(json).toMatch(/"engineConfigId":"C4"/);
+    expect(json).toMatch(/"refitMethod":"ls_all"/);
     expect(json).toMatch(/"recordWindowFps"/);
+  });
+});
+
+describe("Task 04.3e defaults + recordWindowFps settle exclusion", () => {
+  it("default config is C4 for quick check, GazeEngine, and live tracking", async () => {
+    const {
+      DEFAULT_ENGINE_CONFIG_ID,
+      QUICK_CHECK_ENGINE_CONFIGS,
+      ENGINE_BENCHMARK_SUITE,
+    } = await import("./engine/benchmarkConfigs");
+    const { DEFAULT_GAZE_ENGINE_CONFIG } = await import("./engine/types");
+    const c4 = ENGINE_BENCHMARK_SUITE.find((c) => c.id === "C4")!;
+    expect(DEFAULT_ENGINE_CONFIG_ID).toBe("C4");
+    expect(QUICK_CHECK_ENGINE_CONFIGS).toHaveLength(1);
+    expect(QUICK_CHECK_ENGINE_CONFIGS[0]!.id).toBe("C4");
+    expect(DEFAULT_GAZE_ENGINE_CONFIG).toEqual(c4.config);
+    const { TrackingController } = await import("../tracking/trackingController");
+    const controller = new TrackingController();
+    expect(controller.getInferenceIntervalMs()).toBe(33);
+    expect(controller.isMediapipeDownscale()).toBe(true);
+  });
+
+  it("recordWindowFps ignores frames from the settle period", async () => {
+    const clock = { now: 80_000 };
+    const session = new WebEyeTrackSpikeSession({
+      nowMs: () => clock.now,
+      appGitSha: "testsha",
+      protocolKind: "quick",
+      createEngine: makeFakeEngine({ stepMs: 1 }),
+    });
+    session.markPreparing();
+    await session.loadAndStart({
+      seed: 3,
+      maxPoints: SPIKE_MAX_POINTS,
+      protocolKind: "quick",
+      ...frozenFixtures(),
+    });
+    session.confirmAttention(clock.now);
+    clock.now += 1;
+    for (let i = 0; i < 25; i += 1) await runCalibDot(session, clock);
+    expect(session.getSnapshot().phase).toBe("validation_pass1");
+
+    // First validation dot: settle-period timestamps must not count.
+    showAndConfirm(session, clock);
+    const confirmed = clock.now;
+    const settleEnd = confirmed + SPIKE_VALIDATION_SETTLE_MS;
+    const recordEnd = settleEnd + SPIKE_VALIDATION_RECORD_MS;
+    // Gate uses wall clock — advance past settle so ingest runs.
+    clock.now = settleEnd + 1;
+    // Timestamps still inside settle → ignored for recordWindowFps.
+    for (let s = 0; s < 5; s += 1) {
+      await ingestAccepted(session, confirmed + 10 + s);
+    }
+    // Exactly 10 frames inside the 1000 ms record window.
+    for (let s = 0; s < 10; s += 1) {
+      await ingestAccepted(session, settleEnd + 50 + s * 80);
+    }
+    clock.now = recordEnd;
+    await ingestAccepted(session, recordEnd);
+    // Dot should have advanced (11th frame at boundary may also count).
+    expect(session.getSnapshot().index).toBeGreaterThanOrEqual(1);
+
+    for (let i = 1; i < 16; i += 1) await runValDot(session, clock);
+    const snap = session.getSnapshot();
+    expect(snap.phase).toBe("complete");
+    // Settle stamps ignored: record-window fps is from record-window frames only.
+    // First dot had 10 (or 11 with boundary) frames in 1000 ms → ~10–11 fps;
+    // remaining dots via runValDot accept 6 frames → 6 fps. Median of those.
+    expect(snap.bundle!.timing.recordWindowFps).toBeGreaterThanOrEqual(6);
+    expect(snap.bundle!.timing.recordWindowFps).toBeLessThan(20);
+    // If settle frames had been counted, first-dot fps would be ≥15 and could
+    // pull the median higher; assert settle stamps did not inflate past 11.
+    const counts = (
+      session as unknown as { recordWindowAcceptedCounts: number[] }
+    ).recordWindowAcceptedCounts;
+    expect(counts[0]).toBeLessThanOrEqual(11);
+    expect(counts[0]).toBeGreaterThanOrEqual(10);
   });
 });

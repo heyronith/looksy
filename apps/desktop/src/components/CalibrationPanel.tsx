@@ -14,7 +14,6 @@ import {
   isWorkerSupported,
   runEngineBenchmarkSuite,
   type EngineBenchmarkBundle,
-  type EngineBenchmarkConfigId,
 } from "../gaze/engine";
 import {
   gazeEnginePointToGazeResult,
@@ -362,8 +361,6 @@ export function CalibrationPanel({
   const [fullscreenTransitionBusy, setFullscreenTransitionBusy] =
     useState(false);
   const [runMode, setRunMode] = useState<RunMode>("calibration");
-  const [selectedEngineConfigId, setSelectedEngineConfigId] =
-    useState<EngineBenchmarkConfigId>("C4");
   const [engineBenchBundle, setEngineBenchBundle] =
     useState<EngineBenchmarkBundle | null>(null);
   const [engineBenchRunning, setEngineBenchRunning] = useState(false);
@@ -1092,9 +1089,8 @@ export function CalibrationPanel({
   }
 
   function applySelectedEngineConfigToTracking(): void {
-    const named =
-      QUICK_CHECK_ENGINE_CONFIGS.find((c) => c.id === selectedEngineConfigId) ??
-      ENGINE_BENCHMARK_SUITE[0]!;
+    // Live tracking + quick check always use C4 (Task 04.3e).
+    const named = QUICK_CHECK_ENGINE_CONFIGS[0] ?? ENGINE_BENCHMARK_SUITE[0]!;
     trackingApi?.setInferenceIntervalMs(named.config.inferenceIntervalMs);
     trackingApi?.setMediapipeDownscale(
       named.config.mediapipeInput === "downscale_640x360",
@@ -1191,10 +1187,7 @@ export function CalibrationPanel({
         applySelectedEngineConfigToTracking();
 
         if (protocolKind === "quick") {
-          const named =
-            QUICK_CHECK_ENGINE_CONFIGS.find(
-              (c) => c.id === selectedEngineConfigId,
-            ) ?? ENGINE_BENCHMARK_SUITE[0]!;
+          const named = QUICK_CHECK_ENGINE_CONFIGS[0] ?? ENGINE_BENCHMARK_SUITE[0]!;
           const engine = new GazeEngine({ config: named.config });
           const status = await engine.init();
           gazeEngineRef.current = engine;
@@ -1208,8 +1201,7 @@ export function CalibrationPanel({
           setSaveNote(
             `Quick check on ${named.id} (delegate=${status.delegateUsed}` +
               `${status.workerActive ? ", wet-worker" : ""}` +
-              `${named.config.cropReadback ? ", crop" : ""}` +
-              `${named.config.mediapipeInput === "full" ? ", full-MP" : ""})`,
+              `${named.config.cropReadback ? ", crop" : ""})`,
           );
         } else {
           trackingApi?.setCaptureMode(true);
@@ -1808,24 +1800,8 @@ export function CalibrationPanel({
         >
           {active && runMode === "wetspike"
             ? "Quick check…"
-            : "Quick check (calib + 1 val)"}
+            : "Quick check C4 (calib + 1 val)"}
         </button>
-        <label className="inline-check">
-          Engine cfg
-          <select
-            value={selectedEngineConfigId}
-            disabled={active || engineBenchRunning}
-            onChange={(e) =>
-              setSelectedEngineConfigId(e.target.value as EngineBenchmarkConfigId)
-            }
-          >
-            {QUICK_CHECK_ENGINE_CONFIGS.map((c) => (
-              <option key={c.id} value={c.id}>
-                {c.id}
-              </option>
-            ))}
-          </select>
-        </label>
         <button type="button" className="ghost-btn" onClick={onCancel} disabled={!active}>
           Cancel
         </button>

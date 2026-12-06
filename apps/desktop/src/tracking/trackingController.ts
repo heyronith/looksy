@@ -12,8 +12,10 @@ import {
 import { VideoFrameSource } from "./videoFrameSource";
 
 export type TrackingControllerOptions = {
-  /** Minimum ms between MediaPipe inferences (default ~15 Hz). */
+  /** Minimum ms between MediaPipe inferences (default C4: 33 ms / ~30 Hz). */
   inferenceIntervalMs?: number;
+  /** Default true (C4): MediaPipe on 640×360; capture stays full-res. */
+  mediapipeDownscale?: boolean;
   onUpdate?: (snapshot: TrackingSnapshot) => void;
 };
 
@@ -68,7 +70,9 @@ export class TrackingController {
   private mediapipeDownscale = false;
 
   constructor(options: TrackingControllerOptions = {}) {
-    this.inferenceIntervalMs = options.inferenceIntervalMs ?? 66;
+    // Default matches C4 (Task 04.3e): ~30 Hz + 640×360 MediaPipe input.
+    this.inferenceIntervalMs = options.inferenceIntervalMs ?? 33;
+    this.mediapipeDownscale = options.mediapipeDownscale ?? true;
     this.onUpdate = options.onUpdate;
   }
 

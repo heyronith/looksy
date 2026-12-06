@@ -54,8 +54,12 @@ export const ENGINE_BENCHMARK_SUITE: NamedEngineConfig[] = [
   },
 ];
 
-/** Configs selectable for quick accuracy check (C4/C6/C7/C8). */
-export const QUICK_CHECK_ENGINE_CONFIGS = ENGINE_BENCHMARK_SUITE;
+/** Quick check + live tracking default: C4 only (C6/C7/C8 are benchmark-panel only). */
+export const QUICK_CHECK_ENGINE_CONFIGS: NamedEngineConfig[] =
+  ENGINE_BENCHMARK_SUITE.filter((c) => c.id === "C4");
+
+/** Alias for the live/quick default config id. */
+export const DEFAULT_ENGINE_CONFIG_ID: EngineBenchmarkConfigId = "C4";
 
 export const BENCHMARK_RUN_MS = 15_000;
 export const BENCHMARK_TARGET_MIN_FPS = 28;

@@ -25,8 +25,6 @@ import {
   SPIKE_CALIB_SETTLE_MS,
   SPIKE_CALIB_TIMEOUT_MS,
   SPIKE_MAX_POINTS,
-  SPIKE_REFIT_DROP_FRACTION,
-  SPIKE_REFIT_MAX_ITERATIONS,
   SPIKE_VALIDATION_DOT_COUNT,
   SPIKE_VALIDATION_MIN_ACCEPTED,
   SPIKE_VALIDATION_PASS_COUNT,
@@ -39,7 +37,7 @@ import {
 } from "./webEyeTrackSpikeTargets";
 import {
   applyAffine2x3Flat,
-  fitTrimmedAffine2d,
+  fitLsAllAffine2d,
 } from "./webEyeTrackSpikeRefit";
 import { truncateErrorMessage, WET_SPIKE_INSTRUCTION_TEXT } from "./webEyeTrackSpikeUi";
 import type {
@@ -211,10 +209,12 @@ export type WebEyeTrackSpikeBundle = {
   lastErrorMessage: string | null;
   /** Fitted WebEyeTrack 2×3 affine, row-major (6 numbers), or null. */
   wetAffineMatrix: number[] | null;
-  /** Post-calib trimmed LS affine from medianPred.wetModel → target (6 numbers). */
+  /** Post-calib OLS affine from medianPred.wetModel → target (6 numbers). */
   wetRefitMatrix: number[] | null;
-  /** Calibration target IDs dropped by trimmed LS. */
+  /** Always [] for `ls_all` (no trimming). */
   wetRefitDroppedIds: string[];
+  /** Refit method used for wetRefitMatrix. */
+  refitMethod: "ls_all";
   memory: {
     afterCalib: SpikeTfMemorySnap | null;
     afterPasses: Array<SpikeTfMemorySnap | null>;
@@ -761,10 +761,19 @@ export class WebEyeTrackSpikeSession {
     if (this.phase === "calibration") {
       await this.collectCalibrationSample(current, options.features, wetResult);
     } else {
-      this.currentRecordWindowAccepted += 1;
+      // recordWindowFps: only frames whose timestamp falls in the 1000 ms record
+      // window after settle — not the 300 ms settle period.
+      const recordStart =
+        this.confirmedAtMs! + SPIKE_VALIDATION_SETTLE_MS;
+      const recordEnd = recordStart + SPIKE_VALIDATION_RECORD_MS;
+      if (
+        options.timestampMs >= recordStart &&
+        options.timestampMs <= recordEnd
+      ) {
+        this.currentRecordWindowAccepted += 1;
+      }
       this.collectValidationSample(current, options.features, wetResult);
-      const recordAt =
-        this.confirmedAtMs + SPIKE_VALIDATION_SETTLE_MS + SPIKE_VALIDATION_RECORD_MS;
+      const recordAt = recordEnd;
       if (
         this.nowMs() >= recordAt &&
         this.pointSamples.length >= SPIKE_VALIDATION_MIN_ACCEPTED
@@ -1273,13 +1282,9 @@ export class WebEyeTrackSpikeSession {
       return;
     }
     try {
-      const fit = fitTrimmedAffine2d({
-        points,
-        dropFraction: SPIKE_REFIT_DROP_FRACTION,
-        maxIterations: SPIKE_REFIT_MAX_ITERATIONS,
-      });
+      const fit = fitLsAllAffine2d({ points });
       this.wetRefitMatrix = fit.matrixFlat;
-      this.wetRefitDroppedIds = fit.droppedIds;
+      this.wetRefitDroppedIds = [];
     } catch {
       this.wetRefitMatrix = null;
       this.wetRefitDroppedIds = [];
@@ -1387,6 +1392,7 @@ export class WebEyeTrackSpikeSession {
       wetAffineMatrix: this.wetAffineMatrix,
       wetRefitMatrix: this.wetRefitMatrix,
       wetRefitDroppedIds: [...this.wetRefitDroppedIds],
+      refitMethod: "ls_all",
       memory: {
         afterCalib: this.memorySnaps.afterCalib,
         afterPasses: [...this.memorySnaps.afterPasses],

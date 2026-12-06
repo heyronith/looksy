@@ -6,7 +6,7 @@ export type MediaPipeDelegateUsed = "CPU" | "GPU";
 export type MediaPipeInputSize = "full" | "downscale_640x360";
 
 export type GazeEngineConfig = {
-  /** Min ms between inferences. Default 66 (current ~15 Hz). */
+  /** Min ms between inferences. Default 33 (C4 / ~30 Hz). */
   inferenceIntervalMs: number;
   /** Preferred MediaPipe delegate; falls back to CPU if GPU init fails. */
   delegate: MediaPipeDelegatePreference;
@@ -24,10 +24,11 @@ export type GazeEngineConfig = {
   useWetWorker: boolean;
 };
 
+/** Default matches C4 (Task 04.3e): 30 Hz, GPU, 640×360 MediaPipe, main thread. */
 export const DEFAULT_GAZE_ENGINE_CONFIG: GazeEngineConfig = {
-  inferenceIntervalMs: 66,
-  delegate: "CPU",
-  mediapipeInput: "full",
+  inferenceIntervalMs: 33,
+  delegate: "GPU",
+  mediapipeInput: "downscale_640x360",
   cropReadback: false,
   useWetWorker: false,
 };
