@@ -48,6 +48,44 @@ function robustSigma(values: readonly number[], bias: number): number | null {
   return m == null ? null : MAD_TO_SIGMA * m;
 }
 
+/**
+ * Shared dx/dy noise summary used by the glance-lab typing cell and the
+ * swipe-lab v2 glance check (Task 05.6b) — same bias / σ computation.
+ */
+export function computeDxDyNoiseStats(
+  samples: readonly { dxDeg: number; dyDeg: number }[],
+): {
+  n: number;
+  biasDxDeg: number | null;
+  biasDyDeg: number | null;
+  sigmaXDeg: number | null;
+  sigmaYDeg: number | null;
+  medianErrDeg: number | null;
+} {
+  if (!samples.length) {
+    return {
+      n: 0,
+      biasDxDeg: null,
+      biasDyDeg: null,
+      sigmaXDeg: null,
+      sigmaYDeg: null,
+      medianErrDeg: null,
+    };
+  }
+  const dxs = samples.map((s) => s.dxDeg);
+  const dys = samples.map((s) => s.dyDeg);
+  const biasDxDeg = median(dxs)!;
+  const biasDyDeg = median(dys)!;
+  return {
+    n: samples.length,
+    biasDxDeg,
+    biasDyDeg,
+    sigmaXDeg: robustSigma(dxs, biasDxDeg),
+    sigmaYDeg: robustSigma(dys, biasDyDeg),
+    medianErrDeg: median(samples.map((s) => Math.hypot(s.dxDeg, s.dyDeg))),
+  };
+}
+
 function rowOf(keyId: string): string {
   const rows = GLANCE_LAB_LAYOUT.letterRows;
   for (let r = 0; r < rows.length; r += 1) {
@@ -110,10 +148,7 @@ export function computeGlanceBlockStats(
       biasByThird: {},
     };
   }
-  const dxs = records.map((r) => r.dxDeg);
-  const dys = records.map((r) => r.dyDeg);
-  const biasDx = median(dxs)!;
-  const biasDy = median(dys)!;
+  const noise = computeDxDyNoiseStats(records);
   let exact = 0;
   let within = 0;
   for (const r of records) {
@@ -122,10 +157,10 @@ export function computeGlanceBlockStats(
   }
   return {
     n: records.length,
-    biasDxDeg: biasDx,
-    biasDyDeg: biasDy,
-    sigmaXDeg: robustSigma(dxs, biasDx),
-    sigmaYDeg: robustSigma(dys, biasDy),
+    biasDxDeg: noise.biasDxDeg,
+    biasDyDeg: noise.biasDyDeg,
+    sigmaXDeg: noise.sigmaXDeg,
+    sigmaYDeg: noise.sigmaYDeg,
     pctExactKey: exact / records.length,
     pctWithinOneKey: within / records.length,
     biasByRow: biasGroup(records, (r) => rowOf(r.targetKey)),

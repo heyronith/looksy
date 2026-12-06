@@ -1,9 +1,12 @@
 /**
- * Aggregate swipe-lab v2 export (Task 05.6).
+ * Aggregate swipe-lab v2 export (Task 05.6 / 05.6b).
  */
 
 import { TYPING_TEST_BANNED_TERM_SOURCE } from "./typingTestExport";
-import type { GlanceCheckStats } from "./swipeLabV2Noise";
+import type {
+  GateAttemptRecord,
+  GlanceCheckStats,
+} from "./swipeLabV2Noise";
 import type { SwipeLabV2VariantResult } from "./swipeLabV2Decode";
 
 export type SwipeLabV2TracePoint = {
@@ -43,6 +46,8 @@ export type SwipeLabV2Bundle = {
   appGitSha: string;
   camera: { widthPx: number; heightPx: number };
   glanceCheck: GlanceCheckStats;
+  /** Every gate attempt (pass / fail + user choice). */
+  gateAttempts: GateAttemptRecord[];
   practiceWordCount: number;
   scoredWordCount: number;
   words: SwipeLabV2WordRow[];
@@ -68,6 +73,10 @@ export type SwipeLabV2ExportV1 = {
   };
   experiment: SwipeLabV2Bundle;
 };
+
+/** Allowed keys on an opt-in swipe gaze-trace row / point (Task 05.6b). */
+export const SWIPE_LAB_V2_TRACE_ROW_KEYS = ["points", "target"] as const;
+export const SWIPE_LAB_V2_TRACE_POINT_KEYS = ["tMs", "xDeg", "yDeg"] as const;
 
 function lengthBucket(len: number): string {
   if (len <= 3) return "1-3";
@@ -161,7 +170,7 @@ export function buildSwipeLabV2Export(options: {
         options.includeTraces && experiment.traces?.length,
       ),
       note: options.includeTraces
-        ? "Swipe-lab v2 aggregate metrics plus opt-in screen-point traces. No camera frames, face mesh, eye crops, or head pose."
+        ? "Swipe-lab v2 aggregate metrics plus opt-in keyboard-degree swipe traces (tMs/xDeg/yDeg + target). No camera frames, face mesh, eye crops, or head pose."
         : "Aggregate-only swipe-lab v2 metrics (Task 05.6).",
     },
     experiment,
@@ -172,23 +181,32 @@ export function swipeLabV2ExportJson(payload: SwipeLabV2ExportV1): string {
   return `${JSON.stringify(payload)}\n`;
 }
 
+/**
+ * Aggregate guard (Task 05.6b). Word-boundary match so camera `widthPx` /
+ * `containsPerFrameSeries` / similar keys do not trip `pixel` / `frameData`.
+ * Opt-in traces are validated separately via {@link swipeLabV2TraceFieldsAreAllowed}.
+ */
 export function swipeLabV2PassesAggregateGuard(json: string): boolean {
-  return !new RegExp(TYPING_TEST_BANNED_TERM_SOURCE, "i").test(json);
+  const terms = TYPING_TEST_BANNED_TERM_SOURCE.split("|");
+  const re = new RegExp(`\\b(?:${terms.join("|")})\\b`, "i");
+  return !re.test(json);
 }
 
+/** Opt-in traces may only contain target + tMs/xDeg/yDeg points. */
 export function swipeLabV2TraceFieldsAreAllowed(
   traces: SwipeLabV2Bundle["traces"],
 ): boolean {
   if (!traces) return true;
-  const rowKeys = new Set(["target", "points"]);
-  const pointKeys = new Set(["tMs", "xDeg", "yDeg"]);
+  const rowAllowed = new Set<string>(SWIPE_LAB_V2_TRACE_ROW_KEYS);
+  const pointAllowed = new Set<string>(SWIPE_LAB_V2_TRACE_POINT_KEYS);
   for (const row of traces) {
     for (const k of Object.keys(row)) {
-      if (!rowKeys.has(k)) return false;
+      if (!rowAllowed.has(k)) return false;
     }
+    if (!Array.isArray(row.points)) return false;
     for (const p of row.points) {
       for (const k of Object.keys(p)) {
-        if (!pointKeys.has(k)) return false;
+        if (!pointAllowed.has(k)) return false;
       }
     }
   }

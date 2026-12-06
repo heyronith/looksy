@@ -24,6 +24,7 @@ import {
 import {
   GLANCE_LAB_TIMING,
   medianSmoothedGlance,
+  samplesInGlanceWindow,
 } from "./glanceLabWindows";
 import { INTERACTION } from "./interactionConstants";
 import {
@@ -50,6 +51,7 @@ import {
 } from "./swipeLabV2Heatmap";
 import {
   computeGlanceCheckStats,
+  type GateAttemptRecord,
   type GlanceCheckSample,
   type GlanceCheckStats,
 } from "./swipeLabV2Noise";
@@ -93,6 +95,16 @@ export type SwipeLabV2UiState = {
   statusLine: string | null;
   highlightKey: string | null;
   gateMessage: string | null;
+  gateDetails: {
+    medianErrDeg: number | null;
+    sigmaXDeg: number;
+    sigmaYDeg: number;
+    biasDxDeg: number;
+    biasDyDeg: number;
+    distanceLiveMm: number | null;
+    distanceBaselineMm: number;
+    samplesPerLetter: number[];
+  } | null;
   heatMapOn: boolean;
   heatMapGlows: HeatmapKeyGlow[];
   gazePx: { x: number; y: number } | null;
@@ -135,6 +147,8 @@ export class SwipeLabV2Session {
   private glanceCheckOnsetMs: number | null = null;
   private glanceSamples: GlanceCheckSample[] = [];
   private glanceStats: GlanceCheckStats | null = null;
+  private gateAttempts: GateAttemptRecord[] = [];
+  private pendingGateFail: GlanceCheckStats | null = null;
   private wordIndex = 0;
   private retryingInvalid = false;
   private feedback: { top1: string; correct: boolean } | null = null;
@@ -300,14 +314,33 @@ export class SwipeLabV2Session {
 
   continueAnyway(): void {
     if (this.phase !== "gate") return;
+    this.recordGateAttempt("fail_continue");
     this.phase = "lab";
     this.armWord();
     this.markDirty();
   }
 
   requestRecalibrate(): void {
+    if (this.phase === "gate") {
+      this.recordGateAttempt("fail_recalibrate");
+    }
     this.statusLine = "recalibrate";
     this.markDirty();
+  }
+
+  private recordGateAttempt(
+    outcome: GateAttemptRecord["outcome"],
+  ): void {
+    const stats = this.glanceStats ?? this.pendingGateFail;
+    if (!stats) return;
+    this.gateAttempts.push({
+      atMs: Date.now(),
+      stats: structuredClone(stats),
+      distanceLiveMm: this.distance.getSnapshot().lastDistanceMm,
+      distanceBaselineMm: this.physical.viewingDistanceMm,
+      outcome,
+    });
+    this.pendingGateFail = null;
   }
 
   setGlanceStatsForTest(stats: GlanceCheckStats): void {
@@ -482,15 +515,23 @@ export class SwipeLabV2Session {
     }
     const letter = letters[this.glanceCheckIndex]!;
     const key = this.keysDeg[letter];
+    const onsetMs = this.glanceCheckOnsetMs;
+    const inWin = samplesInGlanceWindow({
+      samples: this.glanceSampleBuf,
+      onsetMs,
+      windowStartMs: GLANCE_LAB_TIMING.typingWindowStartMs,
+      windowEndMs: GLANCE_LAB_TIMING.typingWindowEndMs,
+    });
     const glance = medianSmoothedGlance({
       samples: this.glanceSampleBuf,
-      onsetMs: this.glanceCheckOnsetMs,
+      onsetMs,
       block: "typing",
     });
     if (glance && key) {
       this.glanceSamples.push({
         dxDeg: glance.xDeg - key.x_deg,
         dyDeg: glance.yDeg - key.y_deg,
+        windowSampleCount: inWin.length,
       });
     }
     this.glanceCheckIndex += 1;
@@ -507,9 +548,11 @@ export class SwipeLabV2Session {
   private finishGlanceCheck(): void {
     this.glanceStats = computeGlanceCheckStats(this.glanceSamples);
     if (!this.glanceStats.gatePass) {
+      this.pendingGateFail = this.glanceStats;
       this.phase = "gate";
       this.statusLine = "Calibration not good enough — recalibrate";
     } else {
+      this.recordGateAttempt("pass");
       this.phase = "lab";
       this.armWord();
     }
@@ -537,6 +580,7 @@ export class SwipeLabV2Session {
       n: 0,
       medianErrDeg: null,
       gatePass: true,
+      samplesPerLetter: [],
     };
     const region = this.regions.getSnapshot();
     if (region.phase !== "swiping" && region.phase !== "ending") {
@@ -741,6 +785,19 @@ export class SwipeLabV2Session {
         this.phase === "gate"
           ? "Calibration not good enough — recalibrate"
           : null,
+      gateDetails:
+        this.phase === "gate" && this.glanceStats
+          ? {
+              medianErrDeg: this.glanceStats.medianErrDeg,
+              sigmaXDeg: this.glanceStats.sigmaXDeg,
+              sigmaYDeg: this.glanceStats.sigmaYDeg,
+              biasDxDeg: this.glanceStats.biasDxDeg,
+              biasDyDeg: this.glanceStats.biasDyDeg,
+              distanceLiveMm: this.distance.getSnapshot().lastDistanceMm,
+              distanceBaselineMm: this.physical.viewingDistanceMm,
+              samplesPerLetter: this.glanceStats.samplesPerLetter,
+            }
+          : null,
       heatMapOn: this.heatMapEnabledForCurrentWord(),
       heatMapGlows: this.heatMapGlows,
       gazePx: this.gazePx,
@@ -774,6 +831,7 @@ export class SwipeLabV2Session {
       glanceCheck:
         this.glanceStats ??
         computeGlanceCheckStats([]),
+      gateAttempts: structuredClone(this.gateAttempts),
       practiceWordCount: SWIPE_LAB_V2_PRACTICE_COUNT,
       scoredWordCount: SWIPE_LAB_V2_SCORED_COUNT,
       words: structuredClone(this.wordRows),

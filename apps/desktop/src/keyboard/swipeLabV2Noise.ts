@@ -1,10 +1,10 @@
 /**
- * Measured noise model for swipe lab v2 (Task 05.6).
+ * Measured noise model for swipe lab v2 (Task 05.6 / 05.6b).
  * σ / bias from the post-calib 12-letter glance check; soft per-key likelihood.
+ * Bias / σ match the glance-lab typing cell via {@link computeDxDyNoiseStats}.
  */
 
-import { MAD_TO_SIGMA } from "./glanceLabStats";
-import { median } from "./glanceLabDistance";
+import { computeDxDyNoiseStats } from "./glanceLabStats";
 
 /** Gate fails when median Euclidean glance error exceeds this. */
 export const SWIPE_LAB_V2_GATE_MEDIAN_DEG = 2.6;
@@ -16,6 +16,8 @@ export type GlanceCheckSample = {
   /** Gaze − target, degrees. */
   dxDeg: number;
   dyDeg: number;
+  /** Samples that fell in the typing window for this letter. */
+  windowSampleCount?: number;
 };
 
 export type GlanceCheckStats = {
@@ -23,26 +25,37 @@ export type GlanceCheckStats = {
   medianErrDeg: number | null;
   biasDxDeg: number;
   biasDyDeg: number;
+  /** Same robust σ as the glance-lab typing cell (no decoder floor). */
   sigmaXDeg: number;
   sigmaYDeg: number;
   /** σ used by the DP aligner = mean(σx, σy) after floor. */
   alignSigmaDeg: number;
   gatePass: boolean;
+  /** Per-letter typing-window sample counts. */
+  samplesPerLetter: number[];
 };
 
-function robustSigma(values: readonly number[], center: number): number {
-  if (!values.length) return SWIPE_LAB_V2_SIGMA_FLOOR_DEG;
-  const m = median(values.map((v) => Math.abs(v - center)));
-  if (m == null) return SWIPE_LAB_V2_SIGMA_FLOOR_DEG;
-  return Math.max(SWIPE_LAB_V2_SIGMA_FLOOR_DEG, MAD_TO_SIGMA * m);
-}
+export type GateAttemptOutcome =
+  | "pass"
+  | "fail_recalibrate"
+  | "fail_continue";
+
+export type GateAttemptRecord = {
+  atMs: number;
+  stats: GlanceCheckStats;
+  distanceLiveMm: number | null;
+  distanceBaselineMm: number;
+  outcome: GateAttemptOutcome;
+};
 
 /** Aggregate 12-letter glance-check samples into σ / bias / gate. */
 export function computeGlanceCheckStats(
   samples: readonly GlanceCheckSample[],
   gateThresholdDeg = SWIPE_LAB_V2_GATE_MEDIAN_DEG,
 ): GlanceCheckStats {
-  if (!samples.length) {
+  const noise = computeDxDyNoiseStats(samples);
+  const samplesPerLetter = samples.map((s) => s.windowSampleCount ?? 0);
+  if (!samples.length || noise.biasDxDeg == null || noise.biasDyDeg == null) {
     return {
       n: 0,
       medianErrDeg: null,
@@ -52,30 +65,34 @@ export function computeGlanceCheckStats(
       sigmaYDeg: SWIPE_LAB_V2_SIGMA_FLOOR_DEG,
       alignSigmaDeg: SWIPE_LAB_V2_SIGMA_FLOOR_DEG,
       gatePass: false,
+      samplesPerLetter,
     };
   }
-  const dxs = samples.map((s) => s.dxDeg);
-  const dys = samples.map((s) => s.dyDeg);
-  const biasDxDeg = median(dxs) ?? 0;
-  const biasDyDeg = median(dys) ?? 0;
-  const errs = samples.map((s) => Math.hypot(s.dxDeg, s.dyDeg));
-  const medianErrDeg = median(errs);
-  const sigmaXDeg = robustSigma(dxs, biasDxDeg);
-  const sigmaYDeg = robustSigma(dys, biasDyDeg);
+  const sigmaXDeg = Math.max(
+    0,
+    noise.sigmaXDeg ?? SWIPE_LAB_V2_SIGMA_FLOOR_DEG,
+  );
+  const sigmaYDeg = Math.max(
+    0,
+    noise.sigmaYDeg ?? SWIPE_LAB_V2_SIGMA_FLOOR_DEG,
+  );
   const alignSigmaDeg = Math.max(
     SWIPE_LAB_V2_SIGMA_FLOOR_DEG,
-    (sigmaXDeg + sigmaYDeg) / 2,
+    (Math.max(SWIPE_LAB_V2_SIGMA_FLOOR_DEG, sigmaXDeg) +
+      Math.max(SWIPE_LAB_V2_SIGMA_FLOOR_DEG, sigmaYDeg)) /
+      2,
   );
   return {
     n: samples.length,
-    medianErrDeg,
-    biasDxDeg,
-    biasDyDeg,
+    medianErrDeg: noise.medianErrDeg,
+    biasDxDeg: noise.biasDxDeg,
+    biasDyDeg: noise.biasDyDeg,
     sigmaXDeg,
     sigmaYDeg,
     alignSigmaDeg,
     gatePass:
-      medianErrDeg != null && medianErrDeg <= gateThresholdDeg,
+      noise.medianErrDeg != null && noise.medianErrDeg <= gateThresholdDeg,
+    samplesPerLetter,
   };
 }
 

@@ -71,33 +71,52 @@ function sampleBundle(withTraces: boolean): SwipeLabV2Bundle {
     appGitSha: "test",
     camera: { widthPx: 1920, heightPx: 1080 },
     glanceCheck: computeGlanceCheckStats([
-      { dxDeg: 0.5, dyDeg: -0.2 },
-      { dxDeg: 0.4, dyDeg: -0.1 },
+      { dxDeg: 0.5, dyDeg: -0.2, windowSampleCount: 8 },
+      { dxDeg: 0.4, dyDeg: -0.1, windowSampleCount: 9 },
     ]),
+    gateAttempts: [
+      {
+        atMs: 1,
+        stats: computeGlanceCheckStats([
+          { dxDeg: 0.5, dyDeg: -0.2, windowSampleCount: 8 },
+        ]),
+        distanceLiveMm: 548,
+        distanceBaselineMm: 550,
+        outcome: "pass",
+      },
+    ],
     practiceWordCount: 3,
     scoredWordCount: 30,
     words,
     totals: computeSwipeLabV2Totals(words),
     traces: withTraces
-      ? [{ target: "to", points: [{ tMs: 0, xDeg: 1, yDeg: 2 }] }]
+      ? [
+          {
+            target: "to",
+            points: [
+              { tMs: 0, xDeg: 1, yDeg: 2 },
+              { tMs: 33, xDeg: 1.1, yDeg: 1.9 },
+            ],
+          },
+        ]
       : undefined,
   };
 }
 
-describe("swipe lab v2 export (05.6)", () => {
+describe("swipe lab v2 export (05.6b)", () => {
   it("aggregate export passes the guard and omits traces when off", () => {
     const payload = buildSwipeLabV2Export({
       bundle: sampleBundle(true),
       includeTraces: false,
     });
     expect(payload.experiment.traces).toBeUndefined();
-    expect(payload.experiment.glanceCheck.sigmaXDeg).toBeGreaterThan(0);
+    expect(payload.experiment.gateAttempts).toHaveLength(1);
     const json = swipeLabV2ExportJson(payload);
     expect(swipeLabV2PassesAggregateGuard(json)).toBe(true);
     expect(json).not.toMatch(/"points"/);
   });
 
-  it("opt-in traces only allow screen-point fields", () => {
+  it("opt-in export succeeds and contains only allowed trace fields", () => {
     const payload = buildSwipeLabV2Export({
       bundle: sampleBundle(true),
       includeTraces: true,
@@ -106,13 +125,36 @@ describe("swipe lab v2 export (05.6)", () => {
       swipeLabV2TraceFieldsAreAllowed(payload.experiment.traces),
     ).toBe(true);
     const json = swipeLabV2ExportJson(payload);
+    // widthPx / containsPerFrameSeries must not trip the guard (word boundaries).
+    expect(json).toMatch(/widthPx/);
+    expect(json).toMatch(/containsPerFrameSeries/);
     expect(swipeLabV2PassesAggregateGuard(json)).toBe(true);
+    expect(json).toMatch(/"tMs"/);
+    expect(json).toMatch(/"xDeg"/);
+    expect(json).toMatch(/"yDeg"/);
+    expect(json).toMatch(/"target"/);
   });
 
-  it("rejects biometric smuggling", () => {
+  it("rejects an injected forbidden field while allowing clean traces", () => {
+    expect(
+      swipeLabV2TraceFieldsAreAllowed([
+        {
+          target: "to",
+          points: [{ tMs: 0, xDeg: 1, yDeg: 2, landmark: true } as never],
+        },
+      ]),
+    ).toBe(false);
     expect(
       swipeLabV2PassesAggregateGuard(
         JSON.stringify({ landmark: true, experiment: sampleBundle(false) }),
+      ),
+    ).toBe(false);
+    expect(
+      swipeLabV2PassesAggregateGuard(
+        JSON.stringify({
+          left_iris: [],
+          experiment: sampleBundle(true),
+        }),
       ),
     ).toBe(false);
   });

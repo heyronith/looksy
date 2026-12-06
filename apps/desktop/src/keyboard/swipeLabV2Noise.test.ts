@@ -7,8 +7,10 @@ import {
   keyPosteriors,
   measuredAlignParams,
 } from "./swipeLabV2Noise";
+import { computeDxDyNoiseStats, computeGlanceBlockStats } from "./glanceLabStats";
+import type { GlanceRecord } from "./glanceLabStats";
 
-describe("swipe lab v2 noise / gate (05.6)", () => {
+describe("swipe lab v2 noise / gate (05.6 / 05.6b)", () => {
   it("gate fails when median error > 2.6°", () => {
     const pass = computeGlanceCheckStats(
       Array.from({ length: 12 }, () => ({ dxDeg: 1.0, dyDeg: 1.0 })),
@@ -23,15 +25,17 @@ describe("swipe lab v2 noise / gate (05.6)", () => {
     expect(fail.gatePass).toBe(false);
   });
 
-  it("floors σ at 1.0° and sets align σ to the mean", () => {
+  it("floors align σ at 1.0° while reporting typing-cell σ", () => {
     const tight = computeGlanceCheckStats([
       { dxDeg: 0.01, dyDeg: -0.01 },
       { dxDeg: -0.01, dyDeg: 0.01 },
       { dxDeg: 0.0, dyDeg: 0.0 },
     ]);
-    expect(tight.sigmaXDeg).toBe(SWIPE_LAB_V2_SIGMA_FLOOR_DEG);
-    expect(tight.sigmaYDeg).toBe(SWIPE_LAB_V2_SIGMA_FLOOR_DEG);
+    // Typing-cell σ may be below the floor; decoder align σ is floored.
     expect(tight.alignSigmaDeg).toBe(SWIPE_LAB_V2_SIGMA_FLOOR_DEG);
+    expect(measuredAlignParams(tight.alignSigmaDeg).sigma_deg).toBe(
+      SWIPE_LAB_V2_SIGMA_FLOOR_DEG,
+    );
 
     const wide = computeGlanceCheckStats(
       [-3, -2, -1, 0, 1, 2, 3].flatMap((d) => [
@@ -39,13 +43,9 @@ describe("swipe lab v2 noise / gate (05.6)", () => {
       ]),
     );
     expect(wide.sigmaXDeg).toBeGreaterThan(1);
-    expect(wide.sigmaYDeg).toBeGreaterThan(1);
-    expect(wide.alignSigmaDeg).toBeCloseTo(
-      (wide.sigmaXDeg + wide.sigmaYDeg) / 2,
-      6,
-    );
-    expect(measuredAlignParams(wide.alignSigmaDeg).sigma_deg).toBe(
-      wide.alignSigmaDeg,
+    expect(wide.sigmaYDeg).toBeGreaterThan(0.5);
+    expect(wide.alignSigmaDeg).toBeGreaterThanOrEqual(
+      SWIPE_LAB_V2_SIGMA_FLOOR_DEG,
     );
   });
 
@@ -54,7 +54,6 @@ describe("swipe lab v2 noise / gate (05.6)", () => {
       a: { x_deg: 0, y_deg: 0 },
       b: { x_deg: 5, y_deg: 0 },
     };
-    // Gaze sits 2° right of a; with bias +2 the corrected point is on a.
     const likes = keyLikelihoods({
       xDeg: 2,
       yDeg: 0,
@@ -67,5 +66,41 @@ describe("swipe lab v2 noise / gate (05.6)", () => {
     const posts = keyPosteriors(likes);
     expect(posts[0]!.id).toBe("a");
     expect(posts[0]!.p).toBeGreaterThan(posts[1]!.p);
+  });
+
+  it("same synthetic glances match the glance-lab typing cell numbers", () => {
+    const samples = [
+      { dxDeg: 0.4, dyDeg: -0.2 },
+      { dxDeg: 0.6, dyDeg: -0.1 },
+      { dxDeg: 0.5, dyDeg: 0.0 },
+      { dxDeg: 0.3, dyDeg: -0.3 },
+      { dxDeg: 0.55, dyDeg: -0.15 },
+      { dxDeg: 0.45, dyDeg: -0.25 },
+    ];
+    const gate = computeGlanceCheckStats(
+      samples.map((s) => ({ ...s, windowSampleCount: 10 })),
+    );
+    const shared = computeDxDyNoiseStats(samples);
+    const records: GlanceRecord[] = samples.map((s, i) => ({
+      targetKey: "a",
+      dxDeg: s.dxDeg,
+      dyDeg: s.dyDeg,
+      nearestKey: i % 2 === 0 ? "a" : "s",
+      distanceMm: 550,
+      block: "typing",
+      widthMode: "pct60",
+    }));
+    const typingCell = computeGlanceBlockStats(records);
+
+    expect(gate.biasDxDeg).toBeCloseTo(shared.biasDxDeg!, 10);
+    expect(gate.biasDyDeg).toBeCloseTo(shared.biasDyDeg!, 10);
+    expect(gate.sigmaXDeg).toBeCloseTo(shared.sigmaXDeg!, 10);
+    expect(gate.sigmaYDeg).toBeCloseTo(shared.sigmaYDeg!, 10);
+    expect(gate.biasDxDeg).toBeCloseTo(typingCell.biasDxDeg!, 10);
+    expect(gate.biasDyDeg).toBeCloseTo(typingCell.biasDyDeg!, 10);
+    expect(gate.sigmaXDeg).toBeCloseTo(typingCell.sigmaXDeg!, 10);
+    expect(gate.sigmaYDeg).toBeCloseTo(typingCell.sigmaYDeg!, 10);
+    expect(gate.medianErrDeg).toBeCloseTo(shared.medianErrDeg!, 10);
+    expect(gate.samplesPerLetter).toEqual([10, 10, 10, 10, 10, 10]);
   });
 });

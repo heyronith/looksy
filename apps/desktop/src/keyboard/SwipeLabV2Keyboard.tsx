@@ -18,6 +18,16 @@ type Props = {
   statusLine: string | null;
   highlightKey: string | null;
   gateMessage: string | null;
+  gateDetails: {
+    medianErrDeg: number | null;
+    sigmaXDeg: number;
+    sigmaYDeg: number;
+    biasDxDeg: number;
+    biasDyDeg: number;
+    distanceLiveMm: number | null;
+    distanceBaselineMm: number;
+    samplesPerLetter: number[];
+  } | null;
   heatMapGlows: HeatmapKeyGlow[];
   showGazeDot: boolean;
   gazePx: { x: number; y: number } | null;
@@ -38,6 +48,7 @@ export function SwipeLabV2Keyboard({
   statusLine,
   highlightKey,
   gateMessage,
+  gateDetails,
   heatMapGlows,
   showGazeDot,
   gazePx,
@@ -91,6 +102,29 @@ export function SwipeLabV2Keyboard({
         }}
       >
         <div style={{ fontSize: 28, fontWeight: 600 }}>{gateMessage}</div>
+        {gateDetails ? (
+          <pre
+            style={{
+              margin: 0,
+              padding: "12px 16px",
+              fontSize: 13,
+              lineHeight: 1.45,
+              fontFamily: '"IBM Plex Mono", ui-monospace, monospace',
+              background: "rgba(255,255,255,0.06)",
+              borderRadius: 8,
+              maxWidth: "min(520px, 90vw)",
+              whiteSpace: "pre-wrap",
+            }}
+          >
+            {[
+              `median error  ${gateDetails.medianErrDeg != null ? `${gateDetails.medianErrDeg.toFixed(2)}°` : "—"}`,
+              `σx / σy       ${gateDetails.sigmaXDeg.toFixed(2)}° / ${gateDetails.sigmaYDeg.toFixed(2)}°`,
+              `bias dx/dy    ${gateDetails.biasDxDeg.toFixed(2)}° / ${gateDetails.biasDyDeg.toFixed(2)}°`,
+              `distance      live ${gateDetails.distanceLiveMm != null ? `${gateDetails.distanceLiveMm.toFixed(0)} mm` : "—"} · baseline ${gateDetails.distanceBaselineMm.toFixed(0)} mm`,
+              `samples/letter ${gateDetails.samplesPerLetter.join(", ") || "—"}`,
+            ].join("\n")}
+          </pre>
+        ) : null}
         <div style={{ display: "flex", gap: 12 }}>
           <button type="button" className="ghost-btn" onClick={onRecalibrate}>
             Recalibrate

@@ -138,7 +138,11 @@ export {
   glanceLabPassesAggregateGuard,
   glanceLabGlanceFieldsAreAllowed,
 } from "./glanceLabExport";
-export { MAD_TO_SIGMA, computeGlanceBlockStats } from "./glanceLabStats";
+export {
+  MAD_TO_SIGMA,
+  computeGlanceBlockStats,
+  computeDxDyNoiseStats,
+} from "./glanceLabStats";
 export {
   GlanceLabSession,
   glanceLabFullscreenGate,

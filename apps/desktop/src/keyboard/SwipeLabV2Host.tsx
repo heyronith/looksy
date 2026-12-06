@@ -56,6 +56,8 @@ export function SwipeLabV2Host({
   const dirtyRef = useRef(false);
   const [includeTraces, setIncludeTraces] = useState(false);
   const [exportNote, setExportNote] = useState<string | null>(null);
+  /** Session stays alive after a failed export so the owner can retry (05.6b). */
+  const [exportFailed, setExportFailed] = useState(false);
   const [sessionEpoch, setSessionEpoch] = useState(0);
   const [ui, setUi] = useState<SwipeLabV2UiState | null>(null);
 
@@ -163,32 +165,50 @@ export function SwipeLabV2Host({
     return () => window.removeEventListener("keydown", onKey);
   }, [sessionEpoch]);
 
-  async function doExport() {
+  async function doExport(options?: { aggregateOnly?: boolean }) {
     const s = localSession.current;
     if (!s || !onExport) return;
+    const wantTraces = options?.aggregateOnly ? false : includeTraces;
     const bundle = s.buildBundle();
     const payload = buildSwipeLabV2Export({
       bundle,
-      includeTraces,
+      includeTraces: wantTraces,
     });
     if (
-      includeTraces &&
+      wantTraces &&
       !swipeLabV2TraceFieldsAreAllowed(payload.experiment.traces)
     ) {
-      setExportNote("Export blocked: unexpected trace fields.");
+      setExportFailed(true);
+      setExportNote(
+        "Export blocked: unexpected trace fields. Session kept — retry or export aggregate only.",
+      );
       return;
     }
     const json = swipeLabV2ExportJson(payload);
     if (!swipeLabV2PassesAggregateGuard(json)) {
-      setExportNote("Export blocked by aggregate guard.");
+      setExportFailed(true);
+      setExportNote(
+        "Export blocked by aggregate guard. Session kept — retry or export aggregate only.",
+      );
       return;
     }
-    await onExport(json);
-    setExportNote(
-      includeTraces
-        ? "Swipe-lab v2 export saved (with traces)."
-        : "Swipe-lab v2 export saved.",
-    );
+    try {
+      await onExport(json);
+      setExportFailed(false);
+      setExportNote(
+        wantTraces
+          ? "Swipe-lab v2 export saved (with traces)."
+          : "Swipe-lab v2 export saved.",
+      );
+    } catch (err) {
+      // Keep the session in memory — never lose a completed lab (Task 05.6b).
+      setExportFailed(true);
+      setExportNote(
+        err instanceof Error
+          ? `Export failed: ${err.message}. Session kept — retry or export aggregate only.`
+          : "Export failed. Session kept — retry or export aggregate only.",
+      );
+    }
   }
 
   if (!ui) return null;
@@ -210,6 +230,7 @@ export function SwipeLabV2Host({
         statusLine={ui.statusLine}
         highlightKey={ui.highlightKey}
         gateMessage={ui.gateMessage}
+        gateDetails={ui.gateDetails}
         heatMapGlows={ui.heatMapGlows}
         showGazeDot={ui.showGazeDot}
         gazePx={ui.gazePx}
@@ -285,7 +306,7 @@ export function SwipeLabV2Host({
           />
           Include swipe gaze traces
         </label>
-        {ui.phase === "complete" && onExport ? (
+        {ui.phase === "complete" && onExport && !exportFailed ? (
           <button
             type="button"
             className="ghost-btn"
@@ -293,6 +314,24 @@ export function SwipeLabV2Host({
           >
             Export
           </button>
+        ) : null}
+        {ui.phase === "complete" && onExport && exportFailed ? (
+          <>
+            <button
+              type="button"
+              className="ghost-btn"
+              onClick={() => void doExport()}
+            >
+              Retry export
+            </button>
+            <button
+              type="button"
+              className="ghost-btn"
+              onClick={() => void doExport({ aggregateOnly: true })}
+            >
+              Export aggregate only
+            </button>
+          </>
         ) : null}
         <button type="button" className="ghost-btn" onClick={onExit}>
           Exit
@@ -307,6 +346,7 @@ export function SwipeLabV2Host({
             zIndex: 10001,
             opacity: 0.8,
             color: "#e8e6e1",
+            maxWidth: "min(420px, 90vw)",
           }}
         >
           {exportNote}
