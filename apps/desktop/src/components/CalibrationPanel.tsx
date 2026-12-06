@@ -8,10 +8,17 @@ import { FullScreenFeasibilityPanel } from "./FullScreenFeasibilityPanel";
 import { WebEyeTrackSpikePanel } from "./WebEyeTrackSpikePanel";
 import { EngineBenchmarkPanel } from "./EngineBenchmarkPanel";
 import { EyeSwipeHost } from "../keyboard/EyeSwipeHost";
+import { SwipeLabHost } from "../keyboard/SwipeLabHost";
 import type {
   CalibrationSource,
   EyeSwipeMode,
 } from "../keyboard/eyeSwipeSession";
+import type { SwipeLabSession } from "../keyboard/swipeLabSession";
+import { swipeLabFullscreenGate } from "../keyboard/swipeLabSession";
+import {
+  defaultSwipeLabFilename,
+} from "../keyboard/swipeLabExport";
+import { invoke } from "@tauri-apps/api/core";
 import {
   CalibrationRefreshSession,
   type CalibrationRefreshSnapshot,
@@ -370,6 +377,10 @@ export function CalibrationPanel({
   const eyeswipeSessionRef = useRef<import("../keyboard/eyeSwipeSession").EyeSwipeSession | null>(
     null,
   );
+  const swipeLabSessionRef = useRef<SwipeLabSession | null>(null);
+  const eyeswipeFrozenWindowRef = useRef<WindowGeometrySnapshot | null>(null);
+  const [eyeswipeFrozenWindow, setEyeswipeFrozenWindow] =
+    useState<WindowGeometrySnapshot | null>(null);
   const [eyeswipeMode, setEyeswipeMode] = useState<EyeSwipeMode | null>(null);
   const [eyeswipeCalibSource, setEyeswipeCalibSource] =
     useState<CalibrationSource>("full");
@@ -885,11 +896,13 @@ export function CalibrationPanel({
       if (cancelled || !point) return;
       if (eyeswipe) {
         // Push straight into the session — do not bounce through React state.
-        eyeswipeSessionRef.current?.pushGazePoint({
+        const gazeIn = {
           tMs: point.frameTimestampMs,
           planeNorm: point.planeNormRefit ?? point.planeNorm,
           facePresent: point.gazeState !== "no_face",
-        });
+        };
+        eyeswipeSessionRef.current?.pushGazePoint(gazeIn);
+        swipeLabSessionRef.current?.pushGazePoint(gazeIn);
         return;
       }
       if (refresh) {
@@ -1283,6 +1296,24 @@ export function CalibrationPanel({
         }
       : pendingSavedCalibRef.current;
     eyeswipeAfterCalibRef.current = null;
+
+    if (options.mode === "swipe_lab") {
+      const plane =
+        wetSpikeSession.frozenPlane ?? eyeswipePlane;
+      const gate = swipeLabFullscreenGate(
+        plane,
+        eyeswipeFrozenWindowRef.current,
+      );
+      if (!gate.ok) {
+        setSaveNote(gate.reason ?? "Swipe lab needs fullscreen");
+        setEyeswipeMode(null);
+        setRunMode("calibration");
+        void disposeGazeEngine();
+        void restoreFeasibilityWindow();
+        return;
+      }
+    }
+
     setEyeswipeMode(options.mode);
     setRunMode("eyeswipe");
     setRefreshSnap(null);
@@ -1291,9 +1322,13 @@ export function CalibrationPanel({
     setSaveNote(
       options.mode === "typing_test"
         ? "Typing test: 3 practice + 15 scored phrases. Look at ↵ to submit."
-        : options.source === "saved+refresh"
-          ? "Eye-swipe keyboard ready (saved calibration + refresh)."
-          : "Eye-swipe keyboard ready (25-dot calib).",
+        : options.mode === "swipe_lab"
+          ? options.source === "saved+refresh"
+            ? "Swipe lab ready (saved calibration + refresh)."
+            : "Swipe lab ready (25-dot calib)."
+          : options.source === "saved+refresh"
+            ? "Eye-swipe keyboard ready (saved calibration + refresh)."
+            : "Eye-swipe keyboard ready (25-dot calib).",
     );
   }
 
@@ -1480,6 +1515,8 @@ export function CalibrationPanel({
           camera: { widthPx: metrics.cameraWidth, heightPx: metrics.cameraHeight },
           devicePixelRatio: outcome.devicePixelRatio,
         };
+        eyeswipeFrozenWindowRef.current = outcome.frozenWindow;
+        setEyeswipeFrozenWindow(outcome.frozenWindow);
         const angularCtx = buildAngularGeometryContext({
           physical: physicalDisplay,
           frozen,
@@ -2216,6 +2253,17 @@ export function CalibrationPanel({
         >
           G4 typing test
         </button>
+        <button
+          type="button"
+          className="ghost-btn"
+          onClick={() => {
+            eyeswipeAfterCalibRef.current = "swipe_lab";
+            onStartWetSpike("eyeswipe");
+          }}
+          disabled={active || !trackingLive || fullscreenTransitionBusy || engineBenchRunning}
+        >
+          Swipe lab
+        </button>
         <button type="button" className="ghost-btn" onClick={onCancel} disabled={!active}>
           Cancel
         </button>
@@ -2474,7 +2522,42 @@ export function CalibrationPanel({
         </div>
       ) : null}
 
-      {runMode === "eyeswipe" && eyeswipeMode ? (
+      {runMode === "eyeswipe" && eyeswipeMode === "swipe_lab" ? (
+        <SwipeLabHost
+          plane={eyeswipePlane}
+          ctx={eyeswipeAngularCtx}
+          physical={physicalDisplay}
+          appGitSha={import.meta.env.VITE_GIT_SHA ?? "unknown"}
+          sessionRef={swipeLabSessionRef}
+          calibrationSource={eyeswipeCalibSource}
+          refreshMedianDeg={eyeswipeRefreshMedianDeg}
+          windowGeo={eyeswipeFrozenWindow}
+          onKeyboardAccuracyComplete={onKeyboardAccuracyComplete}
+          onRecalibrate={() => {
+            setEyeswipeMode(null);
+            swipeLabSessionRef.current = null;
+            eyeswipeAfterCalibRef.current = "swipe_lab";
+            setEyeswipeCalibSource("full");
+            void disposeGazeEngine().then(() => onStartWetSpike("eyeswipe"));
+          }}
+          onExport={async (json) => {
+            const path = await invoke<string | null>("save_diagnostics_json", {
+              contents: json,
+              defaultFilename: defaultSwipeLabFilename(Date.now()),
+            });
+            if (!path) throw new Error("Export cancelled");
+          }}
+          onExit={() => {
+            setEyeswipeMode(null);
+            swipeLabSessionRef.current = null;
+            setRunMode("calibration");
+            void disposeGazeEngine();
+            void restoreFeasibilityWindow();
+          }}
+        />
+      ) : null}
+
+      {runMode === "eyeswipe" && eyeswipeMode && eyeswipeMode !== "swipe_lab" ? (
         <EyeSwipeHost
           mode={eyeswipeMode}
           plane={eyeswipePlane}

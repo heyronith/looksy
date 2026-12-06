@@ -54,3 +54,31 @@ export {
   KeyboardAccuracyCheck,
   computeAccuracyOffset,
 } from "./accuracyCheck";
+export {
+  SWIPE_LAB_LAYOUT,
+  computeSwipeLabGeometryPx,
+} from "./swipeLabLayout";
+export { SwipeLabRegionMachine } from "./swipeLabRegions";
+export {
+  SWIPE_LAB_PRACTICE_COUNT,
+  SWIPE_LAB_SCORED_COUNT,
+  swipeLabWordList,
+  swipeLabPracticeWords,
+  swipeLabScoredWords,
+} from "./swipeLabWords";
+export {
+  decodeSwipeLabTriple,
+  selfcalLabelFromDecoderOnly,
+} from "./swipeLabDecode";
+export {
+  buildSwipeLabExport,
+  swipeLabExportJson,
+  swipeLabPassesAggregateGuard,
+  swipeLabTraceFieldsAreAllowed,
+} from "./swipeLabExport";
+export {
+  SwipeLabSession,
+  swipeLabFullscreenGate,
+} from "./swipeLabSession";
+export { SwipeLabHost } from "./SwipeLabHost";
+export { SwipeLabKeyboard } from "./SwipeLabKeyboard";

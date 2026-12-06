@@ -44,6 +44,38 @@ export const INTERACTION = {
   /** Cancel swipe if it lasts longer than this. */
   swipeMaxDurationMs: 8_000,
 
+  // --- Task 05.4: swipe-lab region boundaries (no dwell / pads) ---
+  /**
+   * Keyboard hit rectangle expands by this × key height on each side
+   * for swipe start / in-keyboard tests.
+   */
+  swipeLabKeyboardPadKeyHeights: 0.25,
+  /** Gaze must stay inside the expanded keyboard for this long to start. */
+  swipeLabStartHoldMs: 150,
+  /**
+   * End: gaze must be ≥ this × key height above the keyboard top edge
+   * for this long.
+   */
+  swipeLabEndAboveKeyHeights: 1.0,
+  swipeLabEndHoldMs: 200,
+  /** Invalid if fewer than this many fixations. */
+  swipeLabMinFixations: 3,
+  /** Invalid if swipe lasts longer than this (alias of swipeMaxDurationMs). */
+  swipeLabMaxDurationMs: 8_000,
+  /**
+   * Selfcal label confidence: top-1 accepted when score[#2] − score[#1]
+   * (lower-is-better) is ≥ this margin.
+   */
+  swipeLabSelfcalScoreMargin: 0.15,
+  /** Online affine refit needs at least this many fixation→key pairs. */
+  swipeLabOnlineAffineMinPairs: 8,
+  /** Huber δ (degrees) for online affine weights. */
+  swipeLabOnlineAffineHuberDeltaDeg: 2.0,
+  /** Ridge pull of the linear part toward identity. */
+  swipeLabOnlineAffineRidge: 0.5,
+  /** Feedback flash duration after each word (selfcal top-1 ✓/✗). */
+  swipeLabFeedbackMs: 1_000,
+
   /** @deprecated Alias for {@link gestureWindowMs}. */
   reverseCrossingWindowMs: 1_500,
   /** @deprecated Alias for {@link fixationWindowMs}. */
