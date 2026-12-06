@@ -55,9 +55,6 @@ export const V2_30_PARAMS: DecoderV2Params = {
  * Candidate vocabulary = top-N lexicon words by count. The eval tuned and
  * gated v2_30 on this pool (`TOP_POOL` in ml/scripts/eval_decoder.py).
  */
-export const DECODER_CANDIDATE_POOL = 20_000;
-
-/** Alias used by the worker / parity harness. */
-export const CANDIDATE_POOL_SIZE = DECODER_CANDIDATE_POOL;
+export const CANDIDATE_POOL_SIZE = 20_000;
 
 export const DEFAULT_LEXICON_URL = "/decoder/lexicon_en_v2.tsv";

@@ -149,8 +149,7 @@ def main() -> int:
                 "x_deg": trace.x_deg.tolist(),
                 "y_deg": trace.y_deg.tolist(),
                 "top3": [
-                    {"word": c.word, "score": round(float(c.score), DECIMALS)}
-                    for c in cands[:3]
+                    {"word": c.word, "score": round(float(c.score), DECIMALS)} for c in cands[:3]
                 ],
             }
         )
@@ -182,10 +181,7 @@ def main() -> int:
         "cases": cases,
     }
 
-    out = (
-        repo_root()
-        / "apps/desktop/src/decoder/testdata/decoder_parity_golden_v2_30.json"
-    )
+    out = repo_root() / "apps/desktop/src/decoder/testdata/decoder_parity_golden_v2_30.json"
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(golden, separators=(",", ":")) + "\n", encoding="utf-8")
     print(
