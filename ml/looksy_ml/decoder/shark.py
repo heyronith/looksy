@@ -169,11 +169,17 @@ class SharkDecoder:
         self._tmpl_shape = centered / rms[:, :, None]
 
     def decode_trace(self, trace: GazeTrace) -> list[SharkCandidate]:
-        pts = np.column_stack([trace.x_deg, trace.y_deg])
-        return self.decode_points(pts)
+        return self.decode_trace_topk(trace, top_k=self.params.top_k)
 
-    def decode_points(self, points: np.ndarray) -> list[SharkCandidate]:
+    def decode_trace_topk(self, trace: GazeTrace, *, top_k: int) -> list[SharkCandidate]:
+        pts = np.column_stack([trace.x_deg, trace.y_deg])
+        return self.decode_points(pts, top_k=top_k)
+
+    def decode_points(
+        self, points: np.ndarray, *, top_k: int | None = None
+    ) -> list[SharkCandidate]:
         p = self.params
+        k_out = p.top_k if top_k is None else top_k
         n_cand = self._templates.shape[0]
         if points.shape[0] < 2 or n_cand == 0:
             return []
@@ -208,7 +214,7 @@ class SharkDecoder:
         if keep.size < 8:
             keep = np.where((span_err <= prune * 1.75) & len_ok)[0]
         if keep.size == 0:
-            keep = np.argsort(span_err)[:80]
+            keep = np.argsort(span_err)[: max(80, k_out)]
 
         tmpls = self._templates[keep]  # (K, 32, 2)
         # Unaligned mean distance.
@@ -251,7 +257,7 @@ class SharkDecoder:
 
         nlp = self._neg_log[keep]
         scores = p.w_location * loc + p.w_shape * shp + p.lambda_lm * nlp
-        order = np.argsort(scores)[: p.top_k]
+        order = np.argsort(scores)[:k_out]
         out: list[SharkCandidate] = []
         for j in order:
             idx = int(keep[int(j)])

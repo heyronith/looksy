@@ -12,7 +12,19 @@ def ml_root() -> Path:
 
 
 def default_lexicon_path() -> Path:
+    """Prefer v2 (full eng-all); fall back to v1 for older checkouts."""
+    v2 = ml_root() / "data" / "lexicon_en_v2.tsv"
+    if v2.is_file():
+        return v2
     return ml_root() / "data" / "lexicon_en_v1.tsv"
+
+
+def lexicon_v1_path() -> Path:
+    return ml_root() / "data" / "lexicon_en_v1.tsv"
+
+
+def lexicon_v2_path() -> Path:
+    return ml_root() / "data" / "lexicon_en_v2.tsv"
 
 
 def default_notice_path() -> Path:
