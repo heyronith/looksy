@@ -6,9 +6,10 @@ export type SpikeAffinePoint = {
   dst: { x: number; y: number };
 };
 
-export type TrimmedAffineFit = {
+export type AffineFitResult = {
   /** Row-major 2×3 affine: [a00, a01, a02, a10, a11, a12]. */
   matrixFlat: number[];
+  /** Always empty for `ls_all` (no trimming). */
   droppedIds: string[];
   keptIds: string[];
 };
@@ -39,58 +40,34 @@ export function fitAffine2d(
   return [t[0]![0]!, t[0]![1]!, t[0]![2]!, t[1]![0]!, t[1]![1]!, t[1]![2]!];
 }
 
-function residual(
-  flat: number[],
-  src: { x: number; y: number },
-  dst: { x: number; y: number },
-): number {
-  const p = applyAffine2x3Flat(flat, src);
-  const dx = p.x - dst.x;
-  const dy = p.y - dst.y;
-  return Math.hypot(dx, dy);
+/**
+ * Ordinary least squares on all points (Task 04.3e `ls_all`).
+ * No trimming — `droppedIds` is always [].
+ */
+export function fitLsAllAffine2d(options: {
+  points: SpikeAffinePoint[];
+}): AffineFitResult {
+  if (options.points.length < 3) {
+    throw new Error("fitLsAllAffine2d requires ≥3 points");
+  }
+  const matrixFlat = fitAffine2d(
+    options.points.map((p) => p.src),
+    options.points.map((p) => p.dst),
+  );
+  return {
+    matrixFlat,
+    droppedIds: [],
+    keptIds: options.points.map((p) => p.id),
+  };
 }
 
-/**
- * Trimmed least squares: fit, drop worst `dropFraction` by residual, refit.
- * Up to `maxIterations` rounds. Dropped IDs are those excluded from the final fit.
- */
+/** @deprecated Prefer fitLsAllAffine2d — kept as an alias for callers/tests. */
 export function fitTrimmedAffine2d(options: {
   points: SpikeAffinePoint[];
   dropFraction?: number;
   maxIterations?: number;
-}): TrimmedAffineFit {
-  const dropFraction = options.dropFraction ?? 0.2;
-  const maxIterations = options.maxIterations ?? 3;
-  let active = [...options.points];
-  if (active.length < 3) {
-    throw new Error("fitTrimmedAffine2d requires ≥3 points");
-  }
-
-  let matrixFlat = fitAffine2d(
-    active.map((p) => p.src),
-    active.map((p) => p.dst),
-  );
-
-  for (let iter = 0; iter < maxIterations; iter += 1) {
-    if (active.length <= 3) break;
-    const dropCount = Math.min(
-      active.length - 3,
-      Math.floor(active.length * dropFraction),
-    );
-    if (dropCount <= 0) break;
-
-    const scored = active
-      .map((p) => ({ p, r: residual(matrixFlat, p.src, p.dst) }))
-      .sort((a, b) => b.r - a.r);
-    active = scored.slice(dropCount).map((s) => s.p);
-    matrixFlat = fitAffine2d(
-      active.map((p) => p.src),
-      active.map((p) => p.dst),
-    );
-  }
-
-  const keptIds = active.map((p) => p.id);
-  const kept = new Set(keptIds);
-  const droppedIds = options.points.map((p) => p.id).filter((id) => !kept.has(id));
-  return { matrixFlat, droppedIds, keptIds };
+}): AffineFitResult {
+  void options.dropFraction;
+  void options.maxIterations;
+  return fitLsAllAffine2d({ points: options.points });
 }

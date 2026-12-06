@@ -25,8 +25,6 @@ import {
   SPIKE_CALIB_SETTLE_MS,
   SPIKE_CALIB_TIMEOUT_MS,
   SPIKE_MAX_POINTS,
-  SPIKE_REFIT_DROP_FRACTION,
-  SPIKE_REFIT_MAX_ITERATIONS,
   SPIKE_VALIDATION_DOT_COUNT,
   SPIKE_VALIDATION_MIN_ACCEPTED,
   SPIKE_VALIDATION_PASS_COUNT,
@@ -39,12 +37,20 @@ import {
 } from "./webEyeTrackSpikeTargets";
 import {
   applyAffine2x3Flat,
-  fitTrimmedAffine2d,
+  fitLsAllAffine2d,
 } from "./webEyeTrackSpikeRefit";
 import { truncateErrorMessage, WET_SPIKE_INSTRUCTION_TEXT } from "./webEyeTrackSpikeUi";
+import type {
+  EngineBenchmarkConfigId,
+  GazeEngineConfig,
+} from "./engine/types";
 
-/** Drift = 4 passes / long breaks (default). Legacy = 2 passes / 30s break. */
-export type SpikeProtocolKind = "drift" | "legacy";
+/**
+ * Drift = 4 passes / long breaks (default).
+ * Legacy = 2 passes / 30s break.
+ * Quick = 25-dot calib + ONE validation pass, no breaks (Task 04.3 accuracy check).
+ */
+export type SpikeProtocolKind = "drift" | "legacy" | "quick";
 
 export type MethodId =
   | "wet_raw"
@@ -152,12 +158,16 @@ export type SpikePassAggregate = {
 };
 
 export type WebEyeTrackSpikeBundle = {
-  schemaVersion: 3;
+  schemaVersion: 4;
   createdAtMs: number;
   appGitSha: string;
   upstreamCommit: string;
   modelSha256: { modelJson: string; group1Shard1of1: string };
   tfjsBackend: "webgl" | "cpu";
+  /** Quick-check GazeEngine config id (null for drift/legacy). */
+  engineConfigId: EngineBenchmarkConfigId | null;
+  /** Full GazeEngine config used for the run (null for drift/legacy). */
+  engineConfig: GazeEngineConfig | null;
   protocol: {
     kind: SpikeProtocolKind;
     calibration: {
@@ -199,15 +209,27 @@ export type WebEyeTrackSpikeBundle = {
   lastErrorMessage: string | null;
   /** Fitted WebEyeTrack 2×3 affine, row-major (6 numbers), or null. */
   wetAffineMatrix: number[] | null;
-  /** Post-calib trimmed LS affine from medianPred.wetModel → target (6 numbers). */
+  /** Post-calib OLS affine from medianPred.wetModel → target (6 numbers). */
   wetRefitMatrix: number[] | null;
-  /** Calibration target IDs dropped by trimmed LS. */
+  /** Always [] for `ls_all` (no trimming). */
   wetRefitDroppedIds: string[];
+  /** Refit method used for wetRefitMatrix. */
+  refitMethod: "ls_all";
   memory: {
     afterCalib: SpikeTfMemorySnap | null;
     afterPasses: Array<SpikeTfMemorySnap | null>;
   };
-  timing: { medianStepMs: number | null; p90StepMs: number | null; effectiveFps: number | null };
+  timing: {
+    medianStepMs: number | null;
+    p90StepMs: number | null;
+    /**
+     * Session-wide accepted fps from first→last accepted step (includes settle
+     * and idle gaps between dots). Prefer `recordWindowFps` for throughput.
+     */
+    effectiveFps: number | null;
+    /** Median accepted frames/sec inside validation record windows only. */
+    recordWindowFps: number | null;
+  };
   calibration: SpikeDotAggregate[];
   passes: SpikePassAggregate[];
 };
@@ -268,6 +290,12 @@ export type WetEngine = {
     frame: ImageData,
     result: FaceLandmarkerResult,
     timestampMs: number,
+    geometry?: {
+      fullWidth: number;
+      fullHeight: number;
+      offsetX: number;
+      offsetY: number;
+    },
   ): Promise<GazeResult>;
   adapt(
     eyePatches: ImageData[],
@@ -412,6 +440,11 @@ export class WebEyeTrackSpikeSession {
   private physicalDisplay: PhysicalDisplayConfig | null = null;
   private stepDurations: number[] = [];
   private acceptedStepTimestamps: number[] = [];
+  /** Accepted-frame counts per completed validation record window (for FPS). */
+  private recordWindowAcceptedCounts: number[] = [];
+  private currentRecordWindowAccepted = 0;
+  private engineConfigId: EngineBenchmarkConfigId | null = null;
+  private engineConfig: GazeEngineConfig | null = null;
   private counts = {
     noFace: 0,
     closedEye: 0,
@@ -424,7 +457,7 @@ export class WebEyeTrackSpikeSession {
   private ingestInFlight = false;
   private readonly nowMs: () => number;
   private readonly appGitSha: string;
-  private readonly createEngine: WetEngineFactory;
+  private createEngine: WetEngineFactory;
   private protocolKind: SpikeProtocolKind;
 
   constructor(options: WebEyeTrackSpikeSessionOptions = {}) {
@@ -432,6 +465,28 @@ export class WebEyeTrackSpikeSession {
     this.appGitSha = options.appGitSha ?? "unknown";
     this.createEngine = options.createEngine ?? defaultCreateEngine;
     this.protocolKind = options.protocolKind ?? "drift";
+  }
+
+  /**
+   * Swap the WetEngine factory before `loadAndStart` (e.g. after GazeEngine
+   * is created post-fullscreen). Does not change phase — keep one session
+   * instance from markPreparing() through finish.
+   */
+  setEngineFactory(factory: WetEngineFactory): void {
+    this.createEngine = factory;
+  }
+
+  /** Attach GazeEngine config metadata for quick-check exports (Task 04.3d). */
+  setEngineConfigMeta(
+    id: EngineBenchmarkConfigId,
+    config: GazeEngineConfig,
+  ): void {
+    this.engineConfigId = id;
+    this.engineConfig = { ...config };
+  }
+
+  setProtocolKind(kind: SpikeProtocolKind): void {
+    this.protocolKind = kind;
   }
 
   clock(): () => number {
@@ -468,6 +523,10 @@ export class WebEyeTrackSpikeSession {
     this.baselineFit = null;
     this.stepDurations = [];
     this.acceptedStepTimestamps = [];
+    this.recordWindowAcceptedCounts = [];
+    this.currentRecordWindowAccepted = 0;
+    this.engineConfigId = null;
+    this.engineConfig = null;
     this.counts = {
       noFace: 0,
       closedEye: 0,
@@ -512,9 +571,17 @@ export class WebEyeTrackSpikeSession {
     }
     if (options.protocolKind) this.protocolKind = options.protocolKind;
     this.passCount =
-      this.protocolKind === "legacy" ? 2 : SPIKE_VALIDATION_PASS_COUNT;
+      this.protocolKind === "legacy"
+        ? 2
+        : this.protocolKind === "quick"
+          ? 1
+          : SPIKE_VALIDATION_PASS_COUNT;
     this.breaksMs =
-      this.protocolKind === "legacy" ? [SPIKE_BREAK_MS] : [...SPIKE_BREAKS_MS];
+      this.protocolKind === "legacy"
+        ? [SPIKE_BREAK_MS]
+        : this.protocolKind === "quick"
+          ? []
+          : [...SPIKE_BREAKS_MS];
     this.message = "Loading WebEyeTrack model offline…";
     this.frozenPlane = { ...options.frozenPlane };
     this.frozenWindow = { ...options.frozenWindow };
@@ -607,6 +674,8 @@ export class WebEyeTrackSpikeSession {
     features: FaceFeaturesV1 | null;
     result: FaceLandmarkerResult | null;
     timestampMs: number;
+    /** When set (quick-check via GazeEngine), skip wet.stepWithLandmarks. */
+    precomputedWet?: GazeResult;
   }): Promise<WebEyeTrackSpikeSnapshot | null> {
     if (this.ingestInFlight) {
       this.counts.droppedBusy += 1;
@@ -625,8 +694,9 @@ export class WebEyeTrackSpikeSession {
     features: FaceFeaturesV1 | null;
     result: FaceLandmarkerResult | null;
     timestampMs: number;
+    precomputedWet?: GazeResult;
   }): Promise<WebEyeTrackSpikeSnapshot> {
-    if (!this.wet) return this.getSnapshot();
+    if (!this.wet && !options.precomputedWet) return this.getSnapshot();
     if (this.phase !== "calibration" && !this.isValidationPhase()) {
       return this.getSnapshot();
     }
@@ -657,22 +727,30 @@ export class WebEyeTrackSpikeSession {
     }
 
     const gate = auditCollectionGate(options.features);
-    if (!gate.ok || !options.features || !options.result) {
+    if (
+      !gate.ok ||
+      !options.features ||
+      (!options.result && !options.precomputedWet)
+    ) {
       if (!gate.ok && (gate.reason === "no_face" || gate.reason === "null_frame")) {
         this.counts.noFace += 1;
       }
       return this.getSnapshot();
     }
     let wetResult: GazeResult;
-    try {
-      wetResult = await this.wet.stepWithLandmarks(
-        options.frame,
-        options.result,
-        options.timestampMs,
-      );
-    } catch (err) {
-      this.recordEngineError(err);
-      return this.getSnapshot();
+    if (options.precomputedWet) {
+      wetResult = options.precomputedWet;
+    } else {
+      try {
+        wetResult = await this.wet!.stepWithLandmarks(
+          options.frame,
+          options.result!,
+          options.timestampMs,
+        );
+      } catch (err) {
+        this.recordEngineError(err);
+        return this.getSnapshot();
+      }
     }
     if (wetResult.gazeState !== "open") {
       this.counts.closedEye += 1;
@@ -683,9 +761,19 @@ export class WebEyeTrackSpikeSession {
     if (this.phase === "calibration") {
       await this.collectCalibrationSample(current, options.features, wetResult);
     } else {
+      // recordWindowFps: only frames whose timestamp falls in the 1000 ms record
+      // window after settle — not the 300 ms settle period.
+      const recordStart =
+        this.confirmedAtMs! + SPIKE_VALIDATION_SETTLE_MS;
+      const recordEnd = recordStart + SPIKE_VALIDATION_RECORD_MS;
+      if (
+        options.timestampMs >= recordStart &&
+        options.timestampMs <= recordEnd
+      ) {
+        this.currentRecordWindowAccepted += 1;
+      }
       this.collectValidationSample(current, options.features, wetResult);
-      const recordAt =
-        this.confirmedAtMs + SPIKE_VALIDATION_SETTLE_MS + SPIKE_VALIDATION_RECORD_MS;
+      const recordAt = recordEnd;
       if (
         this.nowMs() >= recordAt &&
         this.pointSamples.length >= SPIKE_VALIDATION_MIN_ACCEPTED
@@ -926,6 +1014,10 @@ export class WebEyeTrackSpikeSession {
     current: CalibrationTarget,
     status: DotStatus,
   ): Promise<void> {
+    if (this.currentRecordWindowAccepted > 0) {
+      this.recordWindowAcceptedCounts.push(this.currentRecordWindowAccepted);
+    }
+    this.currentRecordWindowAccepted = 0;
     const samples = this.pointSamples;
     let dot: SpikeDotAggregate;
     if (status === "skipped_timeout" && samples.length < SPIKE_VALIDATION_TIMEOUT_MIN_SAMPLES) {
@@ -1137,19 +1229,25 @@ export class WebEyeTrackSpikeSession {
     this.confirmedAtMs = null;
     this.pendingMsToConfirm = null;
     this.pointSamples = [];
+    this.currentRecordWindowAccepted = 0;
     if (this.index < this.currentTargets.length) return;
     if (this.phase === "calibration") {
       const now = this.nowMs();
       this.calibrationEndedAtMs = now;
-      if (!this.baselineFit && this.fitRows.length >= 6) {
-        const fitOpts: FitOptions = {
-          basisKind: "affine",
-          featureSubset: "iris",
-          ridgeLambda: 0.08,
-        };
-        this.baselineFit = fitCalibrationModel(this.fitRows as never, fitOpts);
+      // Quick check (Task 04.3a): skip landmark UV baseline; wet_refit only.
+      if (this.protocolKind !== "quick") {
+        if (!this.baselineFit && this.fitRows.length >= 6) {
+          const fitOpts: FitOptions = {
+            basisKind: "affine",
+            featureSubset: "iris",
+            ridgeLambda: 0.08,
+          };
+          this.baselineFit = fitCalibrationModel(this.fitRows as never, fitOpts);
+        }
+        this.backfillCalibBaseline();
+      } else {
+        this.baselineFit = null;
       }
-      this.backfillCalibBaseline();
       this.fitWetRefitFromCalibration();
       this.backfillCalibWetRefit();
       this.wetAffineMatrix = this.wet?.getAffineMatrixFlat?.() ?? this.wetAffineMatrix;
@@ -1184,13 +1282,9 @@ export class WebEyeTrackSpikeSession {
       return;
     }
     try {
-      const fit = fitTrimmedAffine2d({
-        points,
-        dropFraction: SPIKE_REFIT_DROP_FRACTION,
-        maxIterations: SPIKE_REFIT_MAX_ITERATIONS,
-      });
+      const fit = fitLsAllAffine2d({ points });
       this.wetRefitMatrix = fit.matrixFlat;
-      this.wetRefitDroppedIds = fit.droppedIds;
+      this.wetRefitDroppedIds = [];
     } catch {
       this.wetRefitMatrix = null;
       this.wetRefitDroppedIds = [];
@@ -1245,8 +1339,11 @@ export class WebEyeTrackSpikeSession {
         ? this.acceptedStepTimestamps[this.acceptedStepTimestamps.length - 1]! -
           this.acceptedStepTimestamps[0]!
         : 0;
+    const recordWindowFpses = this.recordWindowAcceptedCounts.map(
+      (n) => (n * 1000) / SPIKE_VALIDATION_RECORD_MS,
+    );
     this.bundle = {
-      schemaVersion: 3,
+      schemaVersion: 4,
       createdAtMs: this.nowMs(),
       appGitSha: this.appGitSha,
       upstreamCommit: "75fbd2f5f784f2eb3a39675a8dcbf1b01c697f1c",
@@ -1255,6 +1352,8 @@ export class WebEyeTrackSpikeSession {
         group1Shard1of1: "c030a762a2d21ac0f3c59700a723b2d8790f2003b3f8e72fbe31129fcb234e58",
       },
       tfjsBackend: this.backend ?? "cpu",
+      engineConfigId: this.engineConfigId,
+      engineConfig: this.engineConfig ? { ...this.engineConfig } : null,
       protocol: {
         kind: this.protocolKind,
         calibration: {
@@ -1293,6 +1392,7 @@ export class WebEyeTrackSpikeSession {
       wetAffineMatrix: this.wetAffineMatrix,
       wetRefitMatrix: this.wetRefitMatrix,
       wetRefitDroppedIds: [...this.wetRefitDroppedIds],
+      refitMethod: "ls_all",
       memory: {
         afterCalib: this.memorySnaps.afterCalib,
         afterPasses: [...this.memorySnaps.afterPasses],
@@ -1300,8 +1400,10 @@ export class WebEyeTrackSpikeSession {
       timing: {
         medianStepMs: median(this.stepDurations),
         p90StepMs: p90(this.stepDurations),
+        // Includes settle + idle between dots; see recordWindowFps for throughput.
         effectiveFps:
           elapsedMs > 0 ? (this.acceptedStepTimestamps.length * 1000) / elapsedMs : null,
+        recordWindowFps: median(recordWindowFpses),
       },
       calibration: this.calibDots,
       passes,

@@ -6,6 +6,19 @@ import { StableGazePanel } from "./StableGazePanel";
 import { HeadPosePanel } from "./HeadPosePanel";
 import { FullScreenFeasibilityPanel } from "./FullScreenFeasibilityPanel";
 import { WebEyeTrackSpikePanel } from "./WebEyeTrackSpikePanel";
+import { EngineBenchmarkPanel } from "./EngineBenchmarkPanel";
+import {
+  ENGINE_BENCHMARK_SUITE,
+  GazeEngine,
+  QUICK_CHECK_ENGINE_CONFIGS,
+  isWorkerSupported,
+  runEngineBenchmarkSuite,
+  type EngineBenchmarkBundle,
+} from "../gaze/engine";
+import {
+  gazeEnginePointToGazeResult,
+  makeGazeEngineWetBridge,
+} from "../gaze/engine/gazeEngineBridge";
 import {
   CalibrationSession,
   type SessionSnapshot,
@@ -329,6 +342,8 @@ export function CalibrationPanel({
       appGitSha: import.meta.env.VITE_GIT_SHA ?? "unknown",
     }),
   );
+  const gazeEngineRef = useRef<GazeEngine | null>(null);
+  const quickCheckActiveRef = useRef(false);
   const fullscreenTransitionRef = useRef<FullscreenTransitionController | null>(
     null,
   );
@@ -346,6 +361,16 @@ export function CalibrationPanel({
   const [fullscreenTransitionBusy, setFullscreenTransitionBusy] =
     useState(false);
   const [runMode, setRunMode] = useState<RunMode>("calibration");
+  const [engineBenchBundle, setEngineBenchBundle] =
+    useState<EngineBenchmarkBundle | null>(null);
+  const [engineBenchRunning, setEngineBenchRunning] = useState(false);
+  const [engineBenchProgress, setEngineBenchProgress] = useState("");
+  const [engineWorkerNote] = useState<string | null>(() => {
+    const w = isWorkerSupported();
+    return w.ok
+      ? "C7 uses a WebEyeTrack-only module worker (MediaPipe stays on main). If init fails, the exact reason is recorded and C7 falls back to main-thread WET."
+      : `WET worker unavailable in this WebView: ${w.reason}. C7 will fall back to main thread.`;
+  });
   const [physicalDisplay, setPhysicalDisplay] = useState<PhysicalDisplayConfig>(
     {
       widthMm: 345,
@@ -519,10 +544,15 @@ export function CalibrationPanel({
       if (isWetSpikeOverlayActive(phase)) {
         fullscreenTransitionRef.current?.requestCancel();
         setWetSpikeSession(wetSpikeRef.current.cancel());
+        quickCheckActiveRef.current = false;
+        trackingApi?.setLandmarkerPaused(false);
+        const eng = gazeEngineRef.current;
+        gazeEngineRef.current = null;
+        if (eng) void eng.dispose();
         void terminalFullscreenRestore();
       }
     }
-  }, [trackingState, runMode]);
+  }, [trackingState, runMode, trackingApi]);
 
   useEffect(() => {
     const audit = auditRef.current;
@@ -710,13 +740,49 @@ export function CalibrationPanel({
   }, [runMode]);
 
   useEffect(() => {
+    // Drift/legacy use TrackingController capture; quick-check uses GazeEngine (no capture).
     const wetActive =
-      runMode === "wetspike" && isWetSpikeOverlayActive(wetSpikeSession.phase);
+      runMode === "wetspike" &&
+      isWetSpikeOverlayActive(wetSpikeSession.phase) &&
+      !quickCheckActiveRef.current;
     trackingApi?.setCaptureMode(wetActive);
     return () => {
       trackingApi?.setCaptureMode(false);
     };
   }, [runMode, wetSpikeSession.phase, trackingApi]);
+
+  // Quick-check: GazeEngine video pump (RVFC when available; else soft-throttled rAF).
+  useEffect(() => {
+    if (runMode !== "wetspike" || !quickCheckActiveRef.current) return;
+    const video = trackingVideoEl;
+    const engine = gazeEngineRef.current;
+    if (!video || !engine) return;
+    let cancelled = false;
+    const dummyFrame = new ImageData(1, 1);
+    const { stop } = engine.startVideoPump(video, (point) => {
+      if (cancelled || !point) return;
+      const phase = wetSpikeRef.current.getSnapshot().phase;
+      if (!wetSpikeAcceptsFrames(phase)) return;
+      if (!point.wet || point.gazeState === "no_face") return;
+      const precomputed = gazeEnginePointToGazeResult(point);
+      if (!precomputed) return;
+      void wetSpikeRef.current
+        .ingest({
+          frame: dummyFrame,
+          features: point.features ?? null,
+          result: null,
+          timestampMs: point.frameTimestampMs,
+          precomputedWet: precomputed,
+        })
+        .then((snap) => {
+          if (snap && !cancelled) setWetSpikeSession(snap);
+        });
+    });
+    return () => {
+      cancelled = true;
+      stop();
+    };
+  }, [runMode, trackingVideoEl, wetSpikeSession.phase]);
 
   const ingestFrame = useEffectEvent((frame: FaceFeaturesV1 | null) => {
     if (runMode === "audit") {
@@ -749,6 +815,8 @@ export function CalibrationPanel({
       return;
     }
     if (runMode === "wetspike") {
+      // Quick-check uses GazeEngine RAF loop (landmarker paused) — skip capture path.
+      if (quickCheckActiveRef.current) return;
       const phase = wetSpikeRef.current.getSnapshot().phase;
       if (!wetSpikeAcceptsFrames(phase)) {
         return;
@@ -1020,7 +1088,24 @@ export function CalibrationPanel({
     })();
   }
 
-  function onStartWetSpike(protocolKind: "drift" | "legacy" = "drift") {
+  function applySelectedEngineConfigToTracking(): void {
+    // Live tracking + quick check always use C4 (Task 04.3e).
+    const named = QUICK_CHECK_ENGINE_CONFIGS[0] ?? ENGINE_BENCHMARK_SUITE[0]!;
+    trackingApi?.setInferenceIntervalMs(named.config.inferenceIntervalMs);
+    trackingApi?.setMediapipeDownscale(
+      named.config.mediapipeInput === "downscale_640x360",
+    );
+  }
+
+  async function disposeGazeEngine(): Promise<void> {
+    quickCheckActiveRef.current = false;
+    trackingApi?.setLandmarkerPaused(false);
+    const eng = gazeEngineRef.current;
+    gazeEngineRef.current = null;
+    if (eng) await eng.dispose();
+  }
+
+  function onStartWetSpike(protocolKind: "drift" | "legacy" | "quick" = "drift") {
     if (!trackingLive) {
       setSaveNote("Start landmark tracking before WebEyeTrack spike.");
       return;
@@ -1056,8 +1141,15 @@ export function CalibrationPanel({
         headPoseRef.current.cancel();
         fullscreenRef.current.cancel();
         wetSpikeRef.current.cancel();
+        await disposeGazeEngine();
         await restoreFeasibilityWindow();
 
+        // One session instance from preparing → finish (do not replace after markPreparing).
+        wetSpikeRef.current = new WebEyeTrackSpikeSession({
+          nowMs: monotonicNow,
+          appGitSha: import.meta.env.VITE_GIT_SHA ?? "unknown",
+          protocolKind,
+        });
         const prep = wetSpikeRef.current.markPreparing();
         setWetSpikeSession(prep);
         setRunMode("wetspike");
@@ -1092,7 +1184,29 @@ export function CalibrationPanel({
           physical: physicalDisplay,
           frozen,
         });
-        trackingApi?.setCaptureMode(true);
+        applySelectedEngineConfigToTracking();
+
+        if (protocolKind === "quick") {
+          const named = QUICK_CHECK_ENGINE_CONFIGS[0] ?? ENGINE_BENCHMARK_SUITE[0]!;
+          const engine = new GazeEngine({ config: named.config });
+          const status = await engine.init();
+          gazeEngineRef.current = engine;
+          quickCheckActiveRef.current = true;
+          trackingApi?.setLandmarkerPaused(true);
+          trackingApi?.setCaptureMode(false);
+          wetSpikeRef.current.setEngineFactory(async () =>
+            makeGazeEngineWetBridge(engine),
+          );
+          wetSpikeRef.current.setEngineConfigMeta(named.id, named.config);
+          setSaveNote(
+            `Quick check on ${named.id} (delegate=${status.delegateUsed}` +
+              `${status.workerActive ? ", wet-worker" : ""}` +
+              `${named.config.cropReadback ? ", crop" : ""})`,
+          );
+        } else {
+          trackingApi?.setCaptureMode(true);
+        }
+
         const snap = await wetSpikeRef.current.loadAndStart({
           seed: Date.now() >>> 0,
           maxPoints: SPIKE_MAX_POINTS,
@@ -1105,14 +1219,21 @@ export function CalibrationPanel({
           protocolKind,
         });
         setWetSpikeSession(snap);
-        if (snap.phase === "cancelled") {
+        // Success path is instructions (Space → calibration). Anything else is a failure.
+        if (snap.phase !== "instructions" && snap.phase !== "calibration") {
           trackingApi?.setCaptureMode(false);
-          setSaveNote(snap.lastErrorMessage ?? snap.message);
+          trackingApi?.setLandmarkerPaused(false);
+          await disposeGazeEngine();
+          setSaveNote(snap.message || snap.lastErrorMessage || "Spike start failed.");
           await restoreFeasibilityWindow();
+          refreshSession();
+          return;
         }
         refreshSession();
       } catch (err) {
         trackingApi?.setCaptureMode(false);
+        trackingApi?.setLandmarkerPaused(false);
+        await disposeGazeEngine();
         const msg = (err instanceof Error ? err.message : String(err)).slice(0, 200);
         setWetSpikeSession(wetSpikeRef.current.getSnapshot());
         setSaveNote(msg);
@@ -1139,6 +1260,7 @@ export function CalibrationPanel({
       fullscreenTransitionRef.current?.requestCancel();
       wetSpikeRef.current.cancel();
       trackingApi?.setCaptureMode(false);
+      void disposeGazeEngine();
       void restoreFeasibilityWindow();
     } else {
       sessionRef.current.cancel();
@@ -1670,6 +1792,16 @@ export function CalibrationPanel({
             ? "Fullscreen teardown…"
             : "Start legacy spike (2-pass)"}
         </button>
+        <button
+          type="button"
+          className="ghost-btn"
+          onClick={() => onStartWetSpike("quick")}
+          disabled={active || !trackingLive || fullscreenTransitionBusy || engineBenchRunning}
+        >
+          {active && runMode === "wetspike"
+            ? "Quick check…"
+            : "Quick check C4 (calib + 1 val)"}
+        </button>
         <button type="button" className="ghost-btn" onClick={onCancel} disabled={!active}>
           Cancel
         </button>
@@ -1812,6 +1944,61 @@ export function CalibrationPanel({
       {wetSpikeSession.bundle ? (
         <WebEyeTrackSpikePanel bundle={wetSpikeSession.bundle} />
       ) : null}
+
+      <EngineBenchmarkPanel
+        bundle={engineBenchBundle}
+        running={engineBenchRunning}
+        progressMessage={engineBenchProgress}
+        workerNote={engineWorkerNote}
+        onStart={() => {
+          if (!trackingVideoEl || !trackingLive || active || engineBenchRunning) {
+            setSaveNote(
+              !trackingLive
+                ? "Start the camera before running the engine benchmark."
+                : "Finish or cancel the active experiment first.",
+            );
+            return;
+          }
+          void (async () => {
+            setEngineBenchRunning(true);
+            setEngineBenchProgress("Starting…");
+            setSaveNote(null);
+            const prevInterval = trackingApi?.getInferenceIntervalMs() ?? 66;
+            trackingApi?.setLandmarkerPaused(true);
+            try {
+              const bundle = await runEngineBenchmarkSuite({
+                video: trackingVideoEl,
+                appGitSha:
+                  typeof import.meta.env.VITE_GIT_SHA === "string"
+                    ? import.meta.env.VITE_GIT_SHA
+                    : "unknown",
+                onProgress: (p) => {
+                  setEngineBenchProgress(
+                    `${p.configId}: ${p.message} (${Math.round(p.elapsedMs / 1000)}s)`,
+                  );
+                },
+              });
+              setEngineBenchBundle(bundle);
+              const c7 = bundle.rows.find((r) => r.configId === "C7");
+              if (c7?.workerFailureReason) {
+                setEngineBenchProgress(
+                  `Done. WET worker did not stay active: ${c7.workerFailureReason}`,
+                );
+              } else {
+                setEngineBenchProgress("Done.");
+              }
+            } catch (err) {
+              setSaveNote(
+                err instanceof Error ? err.message : String(err),
+              );
+            } finally {
+              trackingApi?.setLandmarkerPaused(false);
+              trackingApi?.setInferenceIntervalMs(prevInterval);
+              setEngineBenchRunning(false);
+            }
+          })();
+        }}
+      />
 
       <div className="button-row">
         <button type="button" className="ghost-btn" onClick={onSave} disabled={!model}>

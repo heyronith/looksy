@@ -8,6 +8,13 @@ import { matrixToHeadPose } from "./headPoseGeometry";
 import type { FaceFeaturesV1, LandmarkPoint } from "./types";
 import { validateFaceFeaturesV1 } from "./validateFeatures";
 
+export type FaceLandmarkerDelegate = "CPU" | "GPU";
+
+export type FaceLandmarkerInitOptions = {
+  /** Preferred delegate. Falls back to CPU if GPU init fails. Default CPU. */
+  delegate?: FaceLandmarkerDelegate;
+};
+
 function toPoints(
   landmarks: Array<{ x: number; y: number; z?: number }> | undefined,
 ): LandmarkPoint[] {
@@ -46,27 +53,53 @@ function blendshapeScore(
 
 export class FaceLandmarkerService {
   private landmarker: FaceLandmarker | null = null;
+  private delegateUsed: FaceLandmarkerDelegate | null = null;
 
-  async init(): Promise<void> {
+  /** Which MediaPipe delegate actually initialized (after optional GPU→CPU fallback). */
+  getDelegateUsed(): FaceLandmarkerDelegate | null {
+    return this.delegateUsed;
+  }
+
+  async init(options: FaceLandmarkerInitOptions = {}): Promise<void> {
     await assertLocalModelPresent();
-    // Prefer CPU for predictable offline desktop behavior; fall back message if init fails.
+    const preferred = options.delegate ?? "CPU";
     const vision = await FilesetResolver.forVisionTasks(MEDIAPIPE_WASM_BASE);
-    try {
+    const tryCreate = async (delegate: FaceLandmarkerDelegate) => {
       this.landmarker = await FaceLandmarker.createFromOptions(vision, {
         baseOptions: {
           modelAssetPath: FACE_LANDMARKER_MODEL,
-          delegate: "CPU",
+          delegate,
         },
         runningMode: "VIDEO",
         numFaces: 1,
         outputFaceBlendshapes: true,
         outputFacialTransformationMatrixes: true,
       });
-    } catch (err) {
+      this.delegateUsed = delegate;
+    };
+
+    try {
+      await tryCreate(preferred);
+    } catch (firstErr) {
+      if (preferred === "GPU") {
+        try {
+          await tryCreate("CPU");
+          return;
+        } catch (cpuErr) {
+          throw Object.assign(
+            new Error(
+              `Face Landmarker model failed to initialize (GPU then CPU): ${
+                cpuErr instanceof Error ? cpuErr.message : String(cpuErr)
+              }`,
+            ),
+            { name: "model_error" },
+          );
+        }
+      }
       throw Object.assign(
         new Error(
           `Face Landmarker model failed to initialize: ${
-            err instanceof Error ? err.message : String(err)
+            firstErr instanceof Error ? firstErr.message : String(firstErr)
           }`,
         ),
         { name: "model_error" },
@@ -79,7 +112,7 @@ export class FaceLandmarkerService {
   }
 
   detect(
-    source: HTMLVideoElement | HTMLCanvasElement,
+    source: HTMLVideoElement | HTMLCanvasElement | OffscreenCanvas,
     timestampMs: number,
   ): {
     features: FaceFeaturesV1 | null;
@@ -98,7 +131,7 @@ export class FaceLandmarkerService {
         return { features: null, result: null };
       }
     } else {
-      const canvas = source as HTMLCanvasElement;
+      const canvas = source as HTMLCanvasElement | OffscreenCanvas;
       if (canvas.width === 0 || canvas.height === 0) {
         return { features: null, result: null };
       }
@@ -106,7 +139,11 @@ export class FaceLandmarkerService {
 
     let result: FaceLandmarkerResult;
     try {
-      result = this.landmarker.detectForVideo(source, timestampMs);
+      // MediaPipe accepts CanvasImageSource; OffscreenCanvas is supported in workers.
+      result = this.landmarker.detectForVideo(
+        source as HTMLVideoElement | HTMLCanvasElement,
+        timestampMs,
+      );
     } catch (err) {
       throw Object.assign(
         new Error(err instanceof Error ? err.message : String(err)),
@@ -144,5 +181,6 @@ export class FaceLandmarkerService {
       this.landmarker.close();
       this.landmarker = null;
     }
+    this.delegateUsed = null;
   }
 }

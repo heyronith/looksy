@@ -123,7 +123,18 @@ export default class WebEyeTrack {
     this.calibData.ptType = this.calibData.ptType.slice(-this.maxPoints);
   }
 
-  computeFaceOrigin3D(frame: ImageData, normFaceLandmarks: Point[], faceLandmarks: Point[], faceRT: Matrix): number[] {
+  /**
+   * Optional crop geometry (Task 04.3a): `frame` may be an eye-region ImageData
+   * while intrinsics / landmark→px use the full camera frame. Landmarks for
+   * obtainEyePatch are converted into crop-local pixels via offset.
+   */
+  computeFaceOrigin3D(
+    frameWidth: number,
+    frameHeight: number,
+    normFaceLandmarks: Point[],
+    faceLandmarks: Point[],
+    faceRT: Matrix,
+  ): number[] {
 
     if (this.faceWidthComputed === false) {
       this.faceWidthCm = estimateFaceWidth(faceLandmarks);
@@ -135,8 +146,8 @@ export default class WebEyeTrack {
       faceRT,
       this.intrinsicsMatrix,
       this.faceWidthCm,
-      frame.width,
-      frame.height,
+      frameWidth,
+      frameHeight,
       this.latestGazeResult?.faceOrigin3D?.[2] ?? 60
     );
     void metricTransform;
@@ -146,40 +157,59 @@ export default class WebEyeTrack {
     return faceOrigin3D;
   }
 
-  prepareInput(frame: ImageData, result: FaceLandmarkerResult):  [ImageData, number[], number[]] {
+  prepareInput(
+    frame: ImageData,
+    result: FaceLandmarkerResult,
+    geometry?: {
+      fullWidth: number;
+      fullHeight: number;
+      offsetX: number;
+      offsetY: number;
+    },
+  ):  [ImageData, number[], number[]] {
 
-    const width = frame.width;
-    const height = frame.height;
+    const fullWidth = geometry?.fullWidth ?? frame.width;
+    const fullHeight = geometry?.fullHeight ?? frame.height;
+    const offsetX = geometry?.offsetX ?? 0;
+    const offsetY = geometry?.offsetY ?? 0;
 
     if (!this.perspectiveMatrixSet) {
-      const aspectRatio = width / height;
+      const aspectRatio = fullWidth / fullHeight;
       this.perspectiveMatrix = createPerspectiveMatrix(aspectRatio);
       this.perspectiveMatrixSet = true;
     }
 
     if (!this.intrinsicsMatrixSet) {
-      this.intrinsicsMatrix = createIntrinsicsMatrix(width, height);
+      // Use full-frame size even when `frame` is a crop (Looksy 04.3a).
+      this.intrinsicsMatrix = createIntrinsicsMatrix(fullWidth, fullHeight);
+      this.intrinsicsMatrixSet = true;
     }
 
     const landmarks = result.faceLandmarks[0];
-    const landmarks2d: Point[] = landmarks.map((landmark: NormalizedLandmark) => {
+    // Full-frame pixel coords (for face-width / 3D); crop-local for eye-patch sampling.
+    const landmarks2dFull: Point[] = landmarks.map((landmark: NormalizedLandmark) => {
       return [
-        Math.floor(landmark.x * width),
-        Math.floor(landmark.y * height),
+        Math.floor(landmark.x * fullWidth),
+        Math.floor(landmark.y * fullHeight),
       ];
     });
+    const landmarks2dCrop: Point[] = landmarks2dFull.map(([x, y]) => [
+      x - offsetX,
+      y - offsetY,
+    ]);
 
     const faceRT = translateMatrix(result.facialTransformationMatrixes[0]);
 
     const eyePatch = obtainEyePatch(
       frame,
-      landmarks2d,
+      landmarks2dCrop,
     );
 
     const face_origin_3d = this.computeFaceOrigin3D(
-      frame,
+      fullWidth,
+      fullHeight,
       landmarks.map((l: NormalizedLandmark) => [l.x, l.y]),
-      landmarks2d,
+      landmarks2dFull,
       faceRT
     )
 
@@ -285,6 +315,12 @@ export default class WebEyeTrack {
     frame: ImageData,
     result: FaceLandmarkerResult | null,
     timestampMs: number,
+    geometry?: {
+      fullWidth: number;
+      fullHeight: number;
+      offsetX: number;
+      offsetY: number;
+    },
   ): Promise<GazeResult> {
     const tic1 = performance.now();
     const tic2 = performance.now();
@@ -312,7 +348,11 @@ export default class WebEyeTrack {
       };
     }
 
-    const [eyePatch, headVector, faceOrigin3D] = this.prepareInput(frame, result);
+    const [eyePatch, headVector, faceOrigin3D] = this.prepareInput(
+      frame,
+      result,
+      geometry,
+    );
     const tic3 = performance.now();
 
     let gaze_state: "open" | "closed" = "open";
@@ -368,8 +408,11 @@ export default class WebEyeTrack {
       return [modelTensor, rawTensor, tic4];
     });
 
-    const normPogModel = predModel.arraySync() as number[][];
-    const normPogRaw = predRaw.arraySync() as number[][];
+    // Async reads (await .array()) — avoids dataSync / main-thread stalls in workers.
+    const [normPogModel, normPogRaw] = (await Promise.all([
+      predModel.array() as Promise<number[][]>,
+      predRaw.array() as Promise<number[][]>,
+    ])) as [number[][], number[][]];
     if (predModel === predRaw) {
       tf.dispose(predModel);
     } else {

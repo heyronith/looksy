@@ -26,9 +26,6 @@ export const SPIKE_BREAK_MS = 30_000;
 /** WET calibData cap — only the 3×3 adapt subset is pushed to adapt(). */
 export const SPIKE_MAX_POINTS = 9;
 /** Trimmed LS for wet_refit: drop worst fraction each iteration. */
-export const SPIKE_REFIT_DROP_FRACTION = 0.2;
-export const SPIKE_REFIT_MAX_ITERATIONS = 3;
-
 export const WET_SPIKE_BREAK_TEXT =
   "Break — sit as you normally would. You can look away or at your phone. Don't leave this screen.";
 
