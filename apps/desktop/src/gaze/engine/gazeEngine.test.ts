@@ -167,6 +167,44 @@ describe("GazeEngine fake clock / models", () => {
     await engine.dispose();
   });
 
+  it("soft throttle accepts frames arriving 30–33 ms apart at 30 Hz setting", async () => {
+    let now = 0;
+    const engine = new GazeEngine({
+      config: { inferenceIntervalMs: 33, useWetWorker: false },
+      nowMs: () => now,
+      fakePipeline: {
+        process: async () => ({
+          planeNorm: { x: 0.5, y: 0.5 },
+          gazeState: "open",
+          timings: fakeTimings(),
+        }),
+      },
+    });
+    await engine.init();
+    const video = {
+      videoWidth: 640,
+      videoHeight: 360,
+      readyState: 4,
+    } as HTMLVideoElement;
+    expect(await engine.processVideoFrame(video, 1)).not.toBeNull();
+    now += 30; // early vs 33 ms hard interval — must still accept
+    expect(await engine.processVideoFrame(video, 2)).not.toBeNull();
+    now += 33;
+    expect(await engine.processVideoFrame(video, 3)).not.toBeNull();
+    // 15 Hz setting still throttles aggressive bursts
+    engine.setConfig({ inferenceIntervalMs: 66 });
+    now += 20;
+    expect(await engine.processVideoFrame(video, 4)).toBeNull();
+    now += 40; // 60 ms from last ≥ 66-8
+    expect(await engine.processVideoFrame(video, 5)).not.toBeNull();
+    // RVFC path ignores soft throttle
+    now += 1;
+    expect(
+      await engine.processVideoFrame(video, 6, { fromRvfc: true }),
+    ).not.toBeNull();
+    await engine.dispose();
+  });
+
   it("GPU preference can fall back to CPU in fake mode", async () => {
     const engine = new GazeEngine({
       config: { delegate: "GPU", useWetWorker: false },

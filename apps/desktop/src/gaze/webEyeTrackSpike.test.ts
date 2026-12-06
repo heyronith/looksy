@@ -1089,3 +1089,48 @@ describe("webeyetrack spike session timing and concurrency", () => {
     expect(savedContents).toMatch(/"usedForAdapt"/);
   });
 });
+
+describe("Task 04.3b spike start session lifecycle", () => {
+  it("quick and full spike start with fake engine reach calibration (not cancelled)", async () => {
+    for (const protocolKind of ["quick", "drift"] as const) {
+      const clock = { now: 1000 };
+      const session = new WebEyeTrackSpikeSession({
+        nowMs: () => clock.now,
+        appGitSha: "testsha",
+        protocolKind,
+        createEngine: makeFakeEngine(),
+      });
+      session.markPreparing();
+      expect(session.getSnapshot().phase).toBe("preparing");
+      // Simulate GazeEngine created after fullscreen — factory set on same instance.
+      session.setEngineFactory(makeFakeEngine());
+      const started = await session.loadAndStart({
+        seed: 7,
+        maxPoints: SPIKE_MAX_POINTS,
+        protocolKind,
+        ...frozenFixtures(),
+      });
+      expect(started.phase).toBe("instructions");
+      expect(started.phase).not.toBe("cancelled");
+      session.confirmAttention(clock.now);
+      expect(session.getSnapshot().phase).toBe("calibration");
+      expect(session.getSnapshot().phase).not.toBe("cancelled");
+    }
+  });
+
+  it("loadAndStart without markPreparing surfaces a restart message", async () => {
+    const session = new WebEyeTrackSpikeSession({
+      nowMs: () => 1,
+      createEngine: makeFakeEngine(),
+    });
+    expect(session.getSnapshot().phase).toBe("idle");
+    const snap = await session.loadAndStart({
+      seed: 1,
+      maxPoints: SPIKE_MAX_POINTS,
+      ...frozenFixtures(),
+    });
+    expect(snap.phase).not.toBe("instructions");
+    expect(snap.phase).not.toBe("calibration");
+    expect(snap.message ?? "").toMatch(/not preparing|restart/i);
+  });
+});

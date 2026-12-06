@@ -754,7 +754,7 @@ export function CalibrationPanel({
     };
   }, [runMode, wetSpikeSession.phase, trackingApi]);
 
-  // Quick-check: drive GazeEngine from the live video (MediaPipe paused on TrackingController).
+  // Quick-check: GazeEngine video pump (RVFC when available; else soft-throttled rAF).
   useEffect(() => {
     if (runMode !== "wetspike" || !quickCheckActiveRef.current) return;
     const video = trackingVideoEl;
@@ -762,36 +762,28 @@ export function CalibrationPanel({
     if (!video || !engine) return;
     let cancelled = false;
     const dummyFrame = new ImageData(1, 1);
-    const loop = () => {
-      if (cancelled) return;
-      void (async () => {
-        const phase = wetSpikeRef.current.getSnapshot().phase;
-        if (!wetSpikeAcceptsFrames(phase)) {
-          if (!cancelled) requestAnimationFrame(loop);
-          return;
-        }
-        const point = await engine.processVideoFrame(video, performance.now());
-        if (cancelled) return;
-        if (point?.wet && point.gazeState !== "no_face") {
-          const precomputed = gazeEnginePointToGazeResult(point);
-          if (precomputed) {
-            const snap = await wetSpikeRef.current.ingest({
-              frame: dummyFrame,
-              features: point.features ?? null,
-              result: null,
-              timestampMs: point.frameTimestampMs,
-              precomputedWet: precomputed,
-            });
-            if (snap && !cancelled) setWetSpikeSession(snap);
-          }
-        }
-        if (!cancelled) requestAnimationFrame(loop);
-      })();
-    };
-    const id = requestAnimationFrame(loop);
+    const stop = engine.startVideoPump(video, (point) => {
+      if (cancelled || !point) return;
+      const phase = wetSpikeRef.current.getSnapshot().phase;
+      if (!wetSpikeAcceptsFrames(phase)) return;
+      if (!point.wet || point.gazeState === "no_face") return;
+      const precomputed = gazeEnginePointToGazeResult(point);
+      if (!precomputed) return;
+      void wetSpikeRef.current
+        .ingest({
+          frame: dummyFrame,
+          features: point.features ?? null,
+          result: null,
+          timestampMs: point.frameTimestampMs,
+          precomputedWet: precomputed,
+        })
+        .then((snap) => {
+          if (snap && !cancelled) setWetSpikeSession(snap);
+        });
+    });
     return () => {
       cancelled = true;
-      cancelAnimationFrame(id);
+      stop();
     };
   }, [runMode, trackingVideoEl, wetSpikeSession.phase]);
 
@@ -1153,8 +1145,15 @@ export function CalibrationPanel({
         headPoseRef.current.cancel();
         fullscreenRef.current.cancel();
         wetSpikeRef.current.cancel();
+        await disposeGazeEngine();
         await restoreFeasibilityWindow();
 
+        // One session instance from preparing → finish (do not replace after markPreparing).
+        wetSpikeRef.current = new WebEyeTrackSpikeSession({
+          nowMs: monotonicNow,
+          appGitSha: import.meta.env.VITE_GIT_SHA ?? "unknown",
+          protocolKind,
+        });
         const prep = wetSpikeRef.current.markPreparing();
         setWetSpikeSession(prep);
         setRunMode("wetspike");
@@ -1196,32 +1195,22 @@ export function CalibrationPanel({
             QUICK_CHECK_ENGINE_CONFIGS.find(
               (c) => c.id === selectedEngineConfigId,
             ) ?? ENGINE_BENCHMARK_SUITE[0]!;
-          await disposeGazeEngine();
           const engine = new GazeEngine({ config: named.config });
           const status = await engine.init();
           gazeEngineRef.current = engine;
           quickCheckActiveRef.current = true;
           trackingApi?.setLandmarkerPaused(true);
           trackingApi?.setCaptureMode(false);
-          wetSpikeRef.current = new WebEyeTrackSpikeSession({
-            nowMs: monotonicNow,
-            appGitSha: import.meta.env.VITE_GIT_SHA ?? "unknown",
-            protocolKind: "quick",
-            createEngine: async () => makeGazeEngineWetBridge(engine),
-          });
+          wetSpikeRef.current.setEngineFactory(async () =>
+            makeGazeEngineWetBridge(engine),
+          );
           setSaveNote(
             `Quick check on ${named.id} (delegate=${status.delegateUsed}` +
               `${status.workerActive ? ", wet-worker" : ""}` +
               `${named.config.cropReadback ? ", crop" : ""})`,
           );
         } else {
-          await disposeGazeEngine();
           trackingApi?.setCaptureMode(true);
-          wetSpikeRef.current = new WebEyeTrackSpikeSession({
-            nowMs: monotonicNow,
-            appGitSha: import.meta.env.VITE_GIT_SHA ?? "unknown",
-            protocolKind,
-          });
         }
 
         const snap = await wetSpikeRef.current.loadAndStart({
@@ -1236,15 +1225,20 @@ export function CalibrationPanel({
           protocolKind,
         });
         setWetSpikeSession(snap);
-        if (snap.phase === "cancelled") {
+        // Success path is instructions (Space → calibration). Anything else is a failure.
+        if (snap.phase !== "instructions" && snap.phase !== "calibration") {
           trackingApi?.setCaptureMode(false);
+          trackingApi?.setLandmarkerPaused(false);
           await disposeGazeEngine();
-          setSaveNote(snap.lastErrorMessage ?? snap.message);
+          setSaveNote(snap.message || snap.lastErrorMessage || "Spike start failed.");
           await restoreFeasibilityWindow();
+          refreshSession();
+          return;
         }
         refreshSession();
       } catch (err) {
         trackingApi?.setCaptureMode(false);
+        trackingApi?.setLandmarkerPaused(false);
         await disposeGazeEngine();
         const msg = (err instanceof Error ? err.message : String(err)).slice(0, 200);
         setWetSpikeSession(wetSpikeRef.current.getSnapshot());

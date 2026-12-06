@@ -103,7 +103,7 @@ export class GazeEngine {
   private detectCanvas: HTMLCanvasElement | null = null;
   private detectCtx: CanvasRenderingContext2D | null = null;
 
-  private lastInferAt = 0;
+  private lastInferAt = Number.NEGATIVE_INFINITY;
   /** Main-thread MP+pipeline gate (non-worker). */
   private busy = false;
   /** At most one WET worker step in flight. */
@@ -319,17 +319,29 @@ export class GazeEngine {
     await this.wet.adapt(eyePatches, headVectors, faceOrigins3D, targets);
   }
 
+  /**
+   * Process one camera frame.
+   *
+   * - `fromRvfc: true` (requestVideoFrameCallback): no time throttle — every
+   *   newly delivered frame is eligible; only the in-flight / busy guard drops.
+   * - otherwise: soft throttle at `inferenceIntervalMs - 8` so 30–33 ms gaps
+   *   at a 33 ms setting are accepted (keeps 15 Hz / 66 ms usable too).
+   */
   async processVideoFrame(
     video: HTMLVideoElement,
     frameTimestampMs: number,
+    opts?: { fromRvfc?: boolean },
   ): Promise<GazeEnginePoint | null> {
     if (!this.ready || this.disposed) return null;
     const now = this.nowMs();
-    if (now - this.lastInferAt < this.config.inferenceIntervalMs) {
-      return null;
+    if (!opts?.fromRvfc) {
+      const throttleMs = Math.max(1, this.config.inferenceIntervalMs - 8);
+      if (now - this.lastInferAt < throttleMs) {
+        return null;
+      }
     }
 
-    // Worker path: MP can run, but drop if WET worker already has a frame.
+    // Worker path: drop if WET worker already has a frame.
     if (this.workerActive && this.wetWorkerInFlight) {
       this.timings.noteBusyDrop();
       return null;
@@ -358,6 +370,58 @@ export class GazeEngine {
       this.busy = false;
       this.wetWorkerInFlight = false;
     }
+  }
+
+  /**
+   * Prefer requestVideoFrameCallback: process every newly presented frame with
+   * only the one-in-flight guard. Falls back to rAF + soft throttle.
+   */
+  startVideoPump(
+    video: HTMLVideoElement,
+    onPoint?: (point: GazeEnginePoint | null) => void,
+  ): () => void {
+    type VideoWithRvfc = HTMLVideoElement & {
+      requestVideoFrameCallback?: (
+        cb: (now: number, meta: { mediaTime?: number }) => void,
+      ) => number;
+      cancelVideoFrameCallback?: (handle: number) => void;
+    };
+    const v = video as VideoWithRvfc;
+    let stopped = false;
+    let rvfcHandle: number | null = null;
+    let rafHandle = 0;
+
+    if (typeof v.requestVideoFrameCallback === "function") {
+      const pump = (_now: number, meta: { mediaTime?: number }) => {
+        if (stopped) return;
+        const ts =
+          typeof meta.mediaTime === "number"
+            ? meta.mediaTime * 1000
+            : this.nowMs();
+        void this.processVideoFrame(video, ts, { fromRvfc: true }).then((p) => {
+          onPoint?.(p);
+        });
+        rvfcHandle = v.requestVideoFrameCallback!(pump);
+      };
+      rvfcHandle = v.requestVideoFrameCallback(pump);
+      return () => {
+        stopped = true;
+        if (rvfcHandle != null && typeof v.cancelVideoFrameCallback === "function") {
+          v.cancelVideoFrameCallback(rvfcHandle);
+        }
+      };
+    }
+
+    const rafPump = () => {
+      if (stopped) return;
+      void this.processVideoFrame(video, this.nowMs()).then((p) => onPoint?.(p));
+      rafHandle = requestAnimationFrame(rafPump);
+    };
+    rafHandle = requestAnimationFrame(rafPump);
+    return () => {
+      stopped = true;
+      cancelAnimationFrame(rafHandle);
+    };
   }
 
   private async processVideoFrameBody(

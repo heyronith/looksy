@@ -434,7 +434,7 @@ export class WebEyeTrackSpikeSession {
   private ingestInFlight = false;
   private readonly nowMs: () => number;
   private readonly appGitSha: string;
-  private readonly createEngine: WetEngineFactory;
+  private createEngine: WetEngineFactory;
   private protocolKind: SpikeProtocolKind;
 
   constructor(options: WebEyeTrackSpikeSessionOptions = {}) {
@@ -442,6 +442,19 @@ export class WebEyeTrackSpikeSession {
     this.appGitSha = options.appGitSha ?? "unknown";
     this.createEngine = options.createEngine ?? defaultCreateEngine;
     this.protocolKind = options.protocolKind ?? "drift";
+  }
+
+  /**
+   * Swap the WetEngine factory before `loadAndStart` (e.g. after GazeEngine
+   * is created post-fullscreen). Does not change phase — keep one session
+   * instance from markPreparing() through finish.
+   */
+  setEngineFactory(factory: WetEngineFactory): void {
+    this.createEngine = factory;
+  }
+
+  setProtocolKind(kind: SpikeProtocolKind): void {
+    this.protocolKind = kind;
   }
 
   clock(): () => number {
