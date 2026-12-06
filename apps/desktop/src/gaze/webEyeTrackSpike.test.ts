@@ -50,6 +50,7 @@ import {
   isWetSpikeSpaceCaptureActive,
   shouldConfirmWetSpikeSpace,
   shouldUseFullscreenCalibrationPlane,
+  wetSpikeAcceptsFrames,
   WET_SPIKE_INSTRUCTION_TEXT,
 } from "./webEyeTrackSpikeUi";
 import {
@@ -608,6 +609,24 @@ describe("webeyetrack spike session timing and concurrency", () => {
     expect(
       (session as unknown as { counts: { droppedBusy: number } }).counts.droppedBusy,
     ).toBe(1);
+  });
+
+  it("wetSpikeAcceptsFrames covers calibration and all validation passes", () => {
+    expect(wetSpikeAcceptsFrames("calibration")).toBe(true);
+    expect(wetSpikeAcceptsFrames("validation_pass1")).toBe(true);
+    expect(wetSpikeAcceptsFrames("validation_pass2")).toBe(true);
+    expect(wetSpikeAcceptsFrames("validation_pass3")).toBe(true);
+    expect(wetSpikeAcceptsFrames("validation_pass4")).toBe(true);
+    expect(wetSpikeAcceptsFrames("break")).toBe(false);
+    expect(wetSpikeAcceptsFrames("break_ready")).toBe(false);
+    expect(wetSpikeAcceptsFrames("instructions")).toBe(false);
+    expect(wetSpikeAcceptsFrames("analyzing")).toBe(false);
+    expect(wetSpikeAcceptsFrames("complete")).toBe(false);
+  });
+
+  it("CalibrationPanel does not hard-code validation_pass2 in the ingest gate", () => {
+    const src = readFileSync("src/components/CalibrationPanel.tsx", "utf8");
+    expect(src).not.toContain("validation_pass2");
   });
 
   it("applies the fullscreen plane class while wetspike overlay phases are active", () => {

@@ -3,8 +3,13 @@ import type { WebEyeTrackSpikePhase } from "./webEyeTrackSpikeSession";
 export const WET_SPIKE_INSTRUCTION_TEXT =
   "Look at each dot. When you are looking right at it, press Space. Keep your head still.";
 
-function isValidationPhaseName(phase: string): boolean {
+export function isValidationPhaseName(phase: string): boolean {
   return /^validation_pass\d+$/.test(phase);
+}
+
+/** Phases that should receive camera frames for collection / timeout. */
+export function wetSpikeAcceptsFrames(phase: WebEyeTrackSpikePhase | string): boolean {
+  return phase === "calibration" || isValidationPhaseName(phase);
 }
 
 /** Phases where the spike owns the fullscreen fixation overlay. */

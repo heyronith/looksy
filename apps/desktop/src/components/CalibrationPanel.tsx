@@ -51,6 +51,7 @@ import {
   isWetSpikeOverlayActive,
   isWetSpikeSpaceCaptureActive,
   shouldUseFullscreenCalibrationPlane,
+  wetSpikeAcceptsFrames,
   WET_SPIKE_INSTRUCTION_TEXT,
 } from "../gaze/webEyeTrackSpikeUi";
 import {
@@ -749,11 +750,7 @@ export function CalibrationPanel({
     }
     if (runMode === "wetspike") {
       const phase = wetSpikeRef.current.getSnapshot().phase;
-      if (
-        phase !== "calibration" &&
-        phase !== "validation_pass1" &&
-        phase !== "validation_pass2"
-      ) {
+      if (!wetSpikeAcceptsFrames(phase)) {
         return;
       }
       const capture = trackingApi?.getLatestCapture();
