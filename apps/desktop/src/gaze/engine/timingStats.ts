@@ -35,7 +35,10 @@ export class StageTimingAccumulator {
   private readonly emitAts: number[] = [];
   droppedFrames = 0;
   droppedBusy = 0;
+  droppedDuplicate = 0;
+  uniqueCameraFrames = 0;
   longTasksOver50ms = 0;
+  private readonly uniqueFrameAts: number[] = [];
 
   push(sample: StageTimingMs, emittedAtMs: number): void {
     this.pushOne(this.frameGrab, sample.frameGrab);
@@ -62,6 +65,18 @@ export class StageTimingAccumulator {
     this.droppedFrames += 1;
   }
 
+  /** Same camera frame identity seen again — not processed, not busy. */
+  noteDuplicateDrop(): void {
+    this.droppedDuplicate += 1;
+  }
+
+  /** First time this camera frame identity was observed. */
+  noteUniqueCameraFrame(atMs: number): void {
+    this.uniqueCameraFrames += 1;
+    this.uniqueFrameAts.push(atMs);
+    if (this.uniqueFrameAts.length > MAX_SAMPLES) this.uniqueFrameAts.shift();
+  }
+
   reset(): void {
     this.frameGrab.length = 0;
     this.mediapipe.length = 0;
@@ -69,8 +84,11 @@ export class StageTimingAccumulator {
     this.refit.length = 0;
     this.endToEnd.length = 0;
     this.emitAts.length = 0;
+    this.uniqueFrameAts.length = 0;
     this.droppedFrames = 0;
     this.droppedBusy = 0;
+    this.droppedDuplicate = 0;
+    this.uniqueCameraFrames = 0;
     this.longTasksOver50ms = 0;
   }
 
@@ -83,10 +101,14 @@ export class StageTimingAccumulator {
     effectiveOutputFps: number;
     droppedFrames: number;
     droppedBusy: number;
+    droppedDuplicate: number;
+    uniqueCameraFrames: number;
+    cameraFps: number;
     longTasksOver50ms: number;
   } {
     const cutoff = nowMs - 1000;
     const recent = this.emitAts.filter((t) => t >= cutoff);
+    const recentUnique = this.uniqueFrameAts.filter((t) => t >= cutoff);
     return {
       frameGrab: toRollingStats(this.frameGrab),
       mediapipe: toRollingStats(this.mediapipe),
@@ -96,6 +118,9 @@ export class StageTimingAccumulator {
       effectiveOutputFps: recent.length,
       droppedFrames: this.droppedFrames,
       droppedBusy: this.droppedBusy,
+      droppedDuplicate: this.droppedDuplicate,
+      uniqueCameraFrames: this.uniqueCameraFrames,
+      cameraFps: recentUnique.length,
       longTasksOver50ms: this.longTasksOver50ms,
     };
   }

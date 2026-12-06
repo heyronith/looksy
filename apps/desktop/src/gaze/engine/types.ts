@@ -84,8 +84,16 @@ export type GazeEngineTimingSnapshot = {
   effectiveOutputFps: number;
   droppedFrames: number;
   droppedBusy: number;
+  /** Same presentedFrames / currentTime seen again (not processed). */
+  droppedDuplicate: number;
+  /** Distinct camera frame identities observed. */
+  uniqueCameraFrames: number;
+  /** Unique camera frames delivered in the last ~1 s. */
+  cameraFps: number;
   longTasksOver50ms: number;
 };
+
+export type VideoPumpKind = "rvfc" | "raf";
 
 export type GazeEngineStatus = {
   ready: boolean;
@@ -117,6 +125,12 @@ export type EngineBenchmarkRow = {
   droppedFrames: number;
   /** C7: frames dropped because the WET worker already had one in flight. */
   droppedBusy: number;
+  droppedDuplicate: number;
+  /** Video pump used for this run. */
+  pump: VideoPumpKind;
+  uniqueCameraFrames: number;
+  /** Measured unique-camera fps over the last ~1 s of the run. */
+  cameraFps: number;
   longTasksOver50ms: number;
   faceDetectedFraction: number;
   error: string | null;
@@ -125,8 +139,8 @@ export type EngineBenchmarkRow = {
 };
 
 export type EngineBenchmarkBundle = {
-  schemaVersion: 2;
-  task: "04.3a";
+  schemaVersion: 3;
+  task: "04.3c";
   appGitSha: string;
   runStartedAtMs: number;
   runFinishedAtMs: number;

@@ -24,7 +24,25 @@ import {
   type GazeEngineWetDiagnostics,
   type MediaPipeDelegateUsed,
   type StageTimingMs,
+  type VideoPumpKind,
 } from "./types";
+
+/** Frame identity for duplicate suppression (Task 04.3c). */
+type FrameIdentity =
+  | { kind: "presented"; n: number }
+  | { kind: "time"; t: number };
+
+function sameFrameIdentity(a: FrameIdentity | null, b: FrameIdentity): boolean {
+  if (!a || a.kind !== b.kind) return false;
+  if (a.kind === "presented" && b.kind === "presented") return a.n === b.n;
+  if (a.kind === "time" && b.kind === "time") return a.t === b.t;
+  return false;
+}
+
+export type VideoPumpHandle = {
+  stop: () => void;
+  pump: VideoPumpKind;
+};
 import {
   isWetWorkerSupported,
   type HostToWorker,
@@ -104,6 +122,8 @@ export class GazeEngine {
   private detectCtx: CanvasRenderingContext2D | null = null;
 
   private lastInferAt = Number.NEGATIVE_INFINITY;
+  /** Last camera frame identity accepted as unique (presentedFrames or currentTime). */
+  private lastFrameIdentity: FrameIdentity | null = null;
   /** Main-thread MP+pipeline gate (non-worker). */
   private busy = false;
   /** At most one WET worker step in flight. */
@@ -162,6 +182,7 @@ export class GazeEngine {
 
   resetTiming(): void {
     this.timings.reset();
+    this.lastFrameIdentity = null;
   }
 
   forceCpuFallbackForTests(): void {
@@ -322,18 +343,32 @@ export class GazeEngine {
   /**
    * Process one camera frame.
    *
+   * - Skips repeated camera frame identities (`presentedFrames` when provided,
+   *   else `video.currentTime`) as `droppedDuplicate`.
    * - `fromRvfc: true` (requestVideoFrameCallback): no time throttle — every
-   *   newly delivered frame is eligible; only the in-flight / busy guard drops.
+   *   newly delivered unique frame is eligible; only the in-flight / busy guard drops.
    * - otherwise: soft throttle at `inferenceIntervalMs - 8` so 30–33 ms gaps
    *   at a 33 ms setting are accepted (keeps 15 Hz / 66 ms usable too).
    */
   async processVideoFrame(
     video: HTMLVideoElement,
     frameTimestampMs: number,
-    opts?: { fromRvfc?: boolean },
+    opts?: { fromRvfc?: boolean; presentedFrames?: number | null },
   ): Promise<GazeEnginePoint | null> {
     if (!this.ready || this.disposed) return null;
     const now = this.nowMs();
+
+    const identity: FrameIdentity =
+      typeof opts?.presentedFrames === "number"
+        ? { kind: "presented", n: opts.presentedFrames }
+        : { kind: "time", t: video.currentTime };
+    if (sameFrameIdentity(this.lastFrameIdentity, identity)) {
+      this.timings.noteDuplicateDrop();
+      return null;
+    }
+    this.lastFrameIdentity = identity;
+    this.timings.noteUniqueCameraFrame(now);
+
     if (!opts?.fromRvfc) {
       const throttleMs = Math.max(1, this.config.inferenceIntervalMs - 8);
       if (now - this.lastInferAt < throttleMs) {
@@ -374,15 +409,22 @@ export class GazeEngine {
 
   /**
    * Prefer requestVideoFrameCallback: process every newly presented frame with
-   * only the one-in-flight guard. Falls back to rAF + soft throttle.
+   * only the one-in-flight + duplicate guards. Falls back to rAF + soft throttle
+   * (repeat check via `video.currentTime`).
+   *
+   * RVFC timestamps use the callback's `now` (performance.now clock), not mediaTime,
+   * so MediaPipe stays on one clock.
    */
   startVideoPump(
     video: HTMLVideoElement,
     onPoint?: (point: GazeEnginePoint | null) => void,
-  ): () => void {
+  ): VideoPumpHandle {
     type VideoWithRvfc = HTMLVideoElement & {
       requestVideoFrameCallback?: (
-        cb: (now: number, meta: { mediaTime?: number }) => void,
+        cb: (
+          now: number,
+          meta: { mediaTime?: number; presentedFrames?: number },
+        ) => void,
       ) => number;
       cancelVideoFrameCallback?: (handle: number) => void;
     };
@@ -392,23 +434,33 @@ export class GazeEngine {
     let rafHandle = 0;
 
     if (typeof v.requestVideoFrameCallback === "function") {
-      const pump = (_now: number, meta: { mediaTime?: number }) => {
+      const pump = (
+        now: number,
+        meta: { mediaTime?: number; presentedFrames?: number },
+      ) => {
         if (stopped) return;
-        const ts =
-          typeof meta.mediaTime === "number"
-            ? meta.mediaTime * 1000
-            : this.nowMs();
-        void this.processVideoFrame(video, ts, { fromRvfc: true }).then((p) => {
+        const presented =
+          typeof meta.presentedFrames === "number" ? meta.presentedFrames : null;
+        void this.processVideoFrame(video, now, {
+          fromRvfc: true,
+          presentedFrames: presented,
+        }).then((p) => {
           onPoint?.(p);
         });
         rvfcHandle = v.requestVideoFrameCallback!(pump);
       };
       rvfcHandle = v.requestVideoFrameCallback(pump);
-      return () => {
-        stopped = true;
-        if (rvfcHandle != null && typeof v.cancelVideoFrameCallback === "function") {
-          v.cancelVideoFrameCallback(rvfcHandle);
-        }
+      return {
+        pump: "rvfc",
+        stop: () => {
+          stopped = true;
+          if (
+            rvfcHandle != null &&
+            typeof v.cancelVideoFrameCallback === "function"
+          ) {
+            v.cancelVideoFrameCallback(rvfcHandle);
+          }
+        },
       };
     }
 
@@ -418,9 +470,12 @@ export class GazeEngine {
       rafHandle = requestAnimationFrame(rafPump);
     };
     rafHandle = requestAnimationFrame(rafPump);
-    return () => {
-      stopped = true;
-      cancelAnimationFrame(rafHandle);
+    return {
+      pump: "raf",
+      stop: () => {
+        stopped = true;
+        cancelAnimationFrame(rafHandle);
+      },
     };
   }
 

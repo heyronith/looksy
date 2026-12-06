@@ -10,6 +10,7 @@ import type {
   EngineBenchmarkBundle,
   EngineBenchmarkRow,
   GazeEnginePoint,
+  VideoPumpKind,
 } from "./types";
 
 export type BenchmarkProgress = {
@@ -61,6 +62,7 @@ async function runOneConfig(options: {
   const engine = createEngine(named.config);
   let faceOpen = 0;
   let faceTotal = 0;
+  let pumpKind: VideoPumpKind = "raf";
   try {
     const status = await engine.init();
     engine.resetTiming();
@@ -75,15 +77,15 @@ async function runOneConfig(options: {
       message: `Running ${named.id} (${Math.round(durationMs / 1000)}s)…`,
     });
 
+    // Prefer RVFC via startVideoPump; rAF fallback still runs the duplicate-frame check.
+    const handle = engine.startVideoPump(video, (point: GazeEnginePoint | null) => {
+      if (!point) return;
+      faceTotal += 1;
+      if (point.gazeState === "open") faceOpen += 1;
+    });
+    pumpKind = handle.pump;
+
     while (nowMs() < endAt) {
-      const point: GazeEnginePoint | null = await engine.processVideoFrame(
-        video,
-        nowMs(),
-      );
-      if (point) {
-        faceTotal += 1;
-        if (point.gazeState === "open") faceOpen += 1;
-      }
       onProgress?.({
         configId: named.id,
         label: named.label,
@@ -91,8 +93,9 @@ async function runOneConfig(options: {
         elapsedMs: nowMs() - started,
         message: `Running ${named.id}…`,
       });
-      await waitMs(8);
+      await waitMs(50);
     }
+    handle.stop();
 
     const snap = engine.getStatus();
     const timing = snap.timing;
@@ -128,6 +131,10 @@ async function runOneConfig(options: {
       effectiveOutputFps: timing.effectiveOutputFps,
       droppedFrames: timing.droppedFrames,
       droppedBusy: timing.droppedBusy,
+      droppedDuplicate: timing.droppedDuplicate,
+      pump: pumpKind,
+      uniqueCameraFrames: timing.uniqueCameraFrames,
+      cameraFps: timing.cameraFps,
       longTasksOver50ms: timing.longTasksOver50ms,
       faceDetectedFraction: faceTotal ? faceOpen / faceTotal : 0,
       error: null,
@@ -160,6 +167,10 @@ async function runOneConfig(options: {
       effectiveOutputFps: 0,
       droppedFrames: 0,
       droppedBusy: 0,
+      droppedDuplicate: 0,
+      pump: pumpKind,
+      uniqueCameraFrames: 0,
+      cameraFps: 0,
       longTasksOver50ms: 0,
       faceDetectedFraction: 0,
       error: message,
@@ -195,8 +206,8 @@ export async function runEngineBenchmarkSuite(
   }
 
   return {
-    schemaVersion: 2,
-    task: "04.3a",
+    schemaVersion: 3,
+    task: "04.3c",
     appGitSha: options.appGitSha ?? "unknown",
     runStartedAtMs,
     runFinishedAtMs: Date.now(),

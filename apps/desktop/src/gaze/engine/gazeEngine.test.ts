@@ -51,6 +51,25 @@ function fakeTimings(partial?: Partial<StageTimingMs>): StageTimingMs {
   };
 }
 
+function fakeVideo(
+  opts: { width?: number; height?: number; currentTime?: number } = {},
+): HTMLVideoElement {
+  return {
+    videoWidth: opts.width ?? 640,
+    videoHeight: opts.height ?? 360,
+    readyState: 4,
+    currentTime: opts.currentTime ?? 0,
+  } as HTMLVideoElement;
+}
+
+function setVideoTime(video: HTMLVideoElement, t: number): void {
+  Object.defineProperty(video, "currentTime", {
+    value: t,
+    writable: true,
+    configurable: true,
+  });
+}
+
 function solidFrame(w: number, h: number, rgb: [number, number, number]): ImageData {
   const img = new ImageData(w, h);
   for (let i = 0; i < w * h; i += 1) {
@@ -153,15 +172,13 @@ describe("GazeEngine fake clock / models", () => {
     });
     engine.onGazePoint((p) => emitted.push(p.frameTimestampMs));
     await engine.init();
-    const video = {
-      videoWidth: 1280,
-      videoHeight: 720,
-      readyState: 4,
-    } as HTMLVideoElement;
+    const video = fakeVideo({ width: 1280, height: 720, currentTime: 0.01 });
     expect(await engine.processVideoFrame(video, 1)).not.toBeNull();
     now += 10;
+    setVideoTime(video, 0.02);
     expect(await engine.processVideoFrame(video, 2)).toBeNull();
     now += 30;
+    setVideoTime(video, 0.03);
     expect(await engine.processVideoFrame(video, 3)).not.toBeNull();
     expect(emitted).toEqual([1, 3]);
     await engine.dispose();
@@ -181,27 +198,111 @@ describe("GazeEngine fake clock / models", () => {
       },
     });
     await engine.init();
-    const video = {
-      videoWidth: 640,
-      videoHeight: 360,
-      readyState: 4,
-    } as HTMLVideoElement;
+    const video = fakeVideo({ currentTime: 0.01 });
     expect(await engine.processVideoFrame(video, 1)).not.toBeNull();
     now += 30; // early vs 33 ms hard interval — must still accept
+    setVideoTime(video, 0.02);
     expect(await engine.processVideoFrame(video, 2)).not.toBeNull();
     now += 33;
+    setVideoTime(video, 0.03);
     expect(await engine.processVideoFrame(video, 3)).not.toBeNull();
     // 15 Hz setting still throttles aggressive bursts
     engine.setConfig({ inferenceIntervalMs: 66 });
     now += 20;
+    setVideoTime(video, 0.04);
     expect(await engine.processVideoFrame(video, 4)).toBeNull();
     now += 40; // 60 ms from last ≥ 66-8
+    setVideoTime(video, 0.05);
     expect(await engine.processVideoFrame(video, 5)).not.toBeNull();
     // RVFC path ignores soft throttle
     now += 1;
+    setVideoTime(video, 0.06);
     expect(
       await engine.processVideoFrame(video, 6, { fromRvfc: true }),
     ).not.toBeNull();
+    await engine.dispose();
+  });
+
+  it("processes the same frame identity only once", async () => {
+    let processed = 0;
+    const engine = new GazeEngine({
+      config: { inferenceIntervalMs: 1, useWetWorker: false },
+      nowMs: (() => {
+        let t = 0;
+        return () => {
+          t += 40;
+          return t;
+        };
+      })(),
+      fakePipeline: {
+        process: async () => {
+          processed += 1;
+          return {
+            planeNorm: { x: 0.5, y: 0.5 },
+            gazeState: "open",
+            timings: fakeTimings(),
+          };
+        },
+      },
+    });
+    await engine.init();
+    const video = fakeVideo({ currentTime: 1.25 });
+    expect(
+      await engine.processVideoFrame(video, 1, { presentedFrames: 7 }),
+    ).not.toBeNull();
+    expect(
+      await engine.processVideoFrame(video, 2, { presentedFrames: 7 }),
+    ).toBeNull();
+    expect(
+      await engine.processVideoFrame(video, 3, { presentedFrames: 7 }),
+    ).toBeNull();
+    expect(processed).toBe(1);
+    expect(engine.getStatus().timing.droppedDuplicate).toBe(2);
+    expect(engine.getStatus().timing.uniqueCameraFrames).toBe(1);
+    // currentTime identity when presentedFrames omitted
+    setVideoTime(video, 2.5);
+    expect(await engine.processVideoFrame(video, 4)).not.toBeNull();
+    expect(await engine.processVideoFrame(video, 5)).toBeNull();
+    expect(processed).toBe(2);
+    expect(engine.getStatus().timing.droppedDuplicate).toBe(3);
+    await engine.dispose();
+  });
+
+  it("keeps effectiveOutputFps ≤ camera fps over a simulated 30 fps feed", async () => {
+    let now = 0;
+    let presented = 0;
+    const engine = new GazeEngine({
+      config: { inferenceIntervalMs: 33, useWetWorker: false },
+      nowMs: () => now,
+      fakePipeline: {
+        process: async () => ({
+          planeNorm: { x: 0.5, y: 0.5 },
+          gazeState: "open",
+          timings: fakeTimings(),
+        }),
+      },
+    });
+    await engine.init();
+    const video = fakeVideo();
+    // 1 s of 30 fps camera + rAF-style double-taps of the same presentedFrames.
+    for (let i = 0; i < 30; i += 1) {
+      presented += 1;
+      now = i * (1000 / 30);
+      await engine.processVideoFrame(video, now, {
+        fromRvfc: true,
+        presentedFrames: presented,
+      });
+      // duplicate delivery of same camera frame
+      await engine.processVideoFrame(video, now + 1, {
+        fromRvfc: true,
+        presentedFrames: presented,
+      });
+    }
+    const snap = engine.getStatus().timing;
+    expect(snap.uniqueCameraFrames).toBe(30);
+    expect(snap.droppedDuplicate).toBe(30);
+    expect(snap.cameraFps).toBe(30);
+    expect(snap.effectiveOutputFps).toBeLessThanOrEqual(snap.cameraFps);
     await engine.dispose();
   });
 
@@ -248,12 +349,8 @@ describe("GazeEngine fake clock / models", () => {
       },
     });
     await engine.init();
-    const video = {
-      videoWidth: 640,
-      videoHeight: 360,
-      readyState: 4,
-    } as HTMLVideoElement;
-    await engine.processVideoFrame(video, 1);
+    const video = fakeVideo();
+    await engine.processVideoFrame(video, 1, { presentedFrames: 1 });
     expect(seen[0]).toEqual({ delegate: "GPU", crop: true, worker: true });
     await engine.dispose();
   });
@@ -294,15 +391,12 @@ describe("WET worker one-in-flight drop", () => {
     // by marking wetWorkerInFlight manually through concurrent calls on a stub.
     await engine.init();
     // Force worker-busy semantics: first call holds busy via overlapping awaits on real path.
-    // For fakePipeline, busy is main-thread `busy` flag.
-    const video = {
-      videoWidth: 640,
-      videoHeight: 360,
-      readyState: 4,
-    } as HTMLVideoElement;
-    const p1 = engine.processVideoFrame(video, 1);
-    const p2 = engine.processVideoFrame(video, 2);
-    const p3 = engine.processVideoFrame(video, 3);
+    // For fakePipeline, busy is main-thread `busy` flag. Distinct frame identities so
+    // duplicates are not counted as busy drops.
+    const video = fakeVideo();
+    const p1 = engine.processVideoFrame(video, 1, { presentedFrames: 1 });
+    const p2 = engine.processVideoFrame(video, 2, { presentedFrames: 2 });
+    const p3 = engine.processVideoFrame(video, 3, { presentedFrames: 3 });
     release();
     const results = await Promise.all([p1, p2, p3]);
     expect(results.filter((r) => r != null).length).toBe(1);
@@ -311,6 +405,72 @@ describe("WET worker one-in-flight drop", () => {
     const status = engine.getStatus();
     expect(status.timing.droppedFrames).toBeGreaterThanOrEqual(2);
     await engine.dispose();
+  });
+});
+
+describe("Task 04.3c benchmark pump reporting", () => {
+  it("benchmark reports pump rvfc when requestVideoFrameCallback is available", async () => {
+    const { runEngineBenchmarkSuite } = await import("./benchmarkRunner");
+    let clock = 0;
+    const callbacks: Array<
+      (now: number, meta: { presentedFrames: number }) => void
+    > = [];
+    let presented = 0;
+    const video = {
+      videoWidth: 640,
+      videoHeight: 360,
+      readyState: 4,
+      currentTime: 0,
+      requestVideoFrameCallback(
+        cb: (now: number, meta: { presentedFrames: number }) => void,
+      ) {
+        callbacks.push(cb);
+        return callbacks.length;
+      },
+      cancelVideoFrameCallback() {
+        callbacks.length = 0;
+      },
+    } as unknown as HTMLVideoElement;
+
+    const bundle = await runEngineBenchmarkSuite({
+      video,
+      durationMs: 40,
+      nowMs: () => clock,
+      waitMs: async (ms) => {
+        // Advance simulated RVFC frames during the wait.
+        for (let i = 0; i < 2; i += 1) {
+          presented += 1;
+          clock += 16;
+          const cbs = [...callbacks];
+          for (const cb of cbs) {
+            cb(clock, { presentedFrames: presented });
+          }
+        }
+        clock += ms;
+      },
+      createEngine: (config) =>
+        new GazeEngine({
+          config: { ...config, useWetWorker: false },
+          nowMs: () => clock,
+          fakePipeline: {
+            process: async () => ({
+              planeNorm: { x: 0.5, y: 0.5 },
+              gazeState: "open",
+              timings: fakeTimings(),
+            }),
+          },
+        }),
+    });
+
+    expect(bundle.schemaVersion).toBe(3);
+    expect(bundle.task).toBe("04.3c");
+    expect(bundle.rows.length).toBeGreaterThan(0);
+    for (const row of bundle.rows) {
+      expect(row.pump).toBe("rvfc");
+      expect(row.uniqueCameraFrames).toBeGreaterThan(0);
+      expect(typeof row.cameraFps).toBe("number");
+      expect(typeof row.droppedDuplicate).toBe("number");
+    }
   });
 });
 
@@ -341,8 +501,8 @@ describe("worker protocol buffer transfer", () => {
 describe("engine benchmark aggregate export guard", () => {
   it("passes aggregate-only guard for a minimal bundle", () => {
     const bundle: EngineBenchmarkBundle = {
-      schemaVersion: 2,
-      task: "04.3a",
+      schemaVersion: 3,
+      task: "04.3c",
       appGitSha: "test",
       runStartedAtMs: 1,
       runFinishedAtMs: 2,
@@ -372,6 +532,10 @@ describe("engine benchmark aggregate export guard", () => {
           effectiveOutputFps: 20,
           droppedFrames: 0,
           droppedBusy: 0,
+          droppedDuplicate: 0,
+          pump: "rvfc",
+          uniqueCameraFrames: 300,
+          cameraFps: 30,
           longTasksOver50ms: 1,
           faceDetectedFraction: 1,
           error: null,

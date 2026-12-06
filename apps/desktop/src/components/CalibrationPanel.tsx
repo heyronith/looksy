@@ -762,7 +762,7 @@ export function CalibrationPanel({
     if (!video || !engine) return;
     let cancelled = false;
     const dummyFrame = new ImageData(1, 1);
-    const stop = engine.startVideoPump(video, (point) => {
+    const { stop } = engine.startVideoPump(video, (point) => {
       if (cancelled || !point) return;
       const phase = wetSpikeRef.current.getSnapshot().phase;
       if (!wetSpikeAcceptsFrames(phase)) return;

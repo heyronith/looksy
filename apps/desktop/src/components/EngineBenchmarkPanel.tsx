@@ -31,9 +31,9 @@ function rowLine(r: EngineBenchmarkRow): string {
   const target = r.meetsTarget ? "PASS target" : "below target";
   return [
     `${r.configId} delegate=${r.delegateUsed ?? "?"} worker=${r.worker ? "yes" : "no"} · ${target}`,
-    `  e2e med/p95 ${fmt(r.endToEnd.medianMs)}/${fmt(r.endToEnd.p95Ms)} ms · fps ${fmt(r.effectiveOutputFps, 1)}`,
+    `  e2e med/p95 ${fmt(r.endToEnd.medianMs)}/${fmt(r.endToEnd.p95Ms)} ms · fps ${fmt(r.effectiveOutputFps, 1)} · cam ${fmt(r.cameraFps, 1)} · pump ${r.pump}`,
     `  mp ${fmt(r.stages.mediapipe.medianMs)} · wet ${fmt(r.stages.wet.medianMs)} · grab ${fmt(r.stages.frameGrab.medianMs)}`,
-    `  drops ${r.droppedFrames} · busy ${r.droppedBusy} · longTasks>50ms ${r.longTasksOver50ms} · faceOpen ${fmt(r.faceDetectedFraction * 100, 0)}%`,
+    `  drops ${r.droppedFrames} · busy ${r.droppedBusy} · dup ${r.droppedDuplicate} · unique ${r.uniqueCameraFrames} · longTasks>50ms ${r.longTasksOver50ms} · faceOpen ${fmt(r.faceDetectedFraction * 100, 0)}%`,
     r.workerFailureReason ? `  workerFail: ${r.workerFailureReason}` : null,
   ]
     .filter(Boolean)

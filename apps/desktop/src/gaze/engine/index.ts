@@ -11,8 +11,13 @@ export {
   type MediaPipeInputSize,
   type RollingStageStats,
   type StageTimingMs,
+  type VideoPumpKind,
 } from "./types";
-export { GazeEngine, type GazeEngineOptions } from "./gazeEngine";
+export {
+  GazeEngine,
+  type GazeEngineOptions,
+  type VideoPumpHandle,
+} from "./gazeEngine";
 export {
   landmarksToFullResBoundingBox,
   mediapipeDetectSize,
