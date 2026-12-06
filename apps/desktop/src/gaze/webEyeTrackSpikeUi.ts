@@ -3,26 +3,31 @@ import type { WebEyeTrackSpikePhase } from "./webEyeTrackSpikeSession";
 export const WET_SPIKE_INSTRUCTION_TEXT =
   "Look at each dot. When you are looking right at it, press Space. Keep your head still.";
 
+export function isValidationPhaseName(phase: string): boolean {
+  return /^validation_pass\d+$/.test(phase);
+}
+
+/** Phases that should receive camera frames for collection / timeout. */
+export function wetSpikeAcceptsFrames(phase: WebEyeTrackSpikePhase | string): boolean {
+  return phase === "calibration" || isValidationPhaseName(phase);
+}
+
 /** Phases where the spike owns the fullscreen fixation overlay. */
 export function isWetSpikeOverlayActive(phase: WebEyeTrackSpikePhase | string): boolean {
   return (
     phase === "preparing" ||
     phase === "instructions" ||
     phase === "calibration" ||
-    phase === "validation_pass1" ||
+    isValidationPhaseName(phase) ||
     phase === "break" ||
-    phase === "validation_pass2" ||
+    phase === "break_ready" ||
     phase === "analyzing"
   );
 }
 
 /** Dot-only phases: no cue/progress/diagnostics text (Cancel stays). */
 export function isWetSpikeDotOnlyPhase(phase: WebEyeTrackSpikePhase | string): boolean {
-  return (
-    phase === "calibration" ||
-    phase === "validation_pass1" ||
-    phase === "validation_pass2"
-  );
+  return phase === "calibration" || isValidationPhaseName(phase);
 }
 
 /** Break / instructions / preparing / analyzing — progress + diagnostics allowed. */
@@ -31,6 +36,7 @@ export function isWetSpikeInfoPhase(phase: WebEyeTrackSpikePhase | string): bool
     phase === "preparing" ||
     phase === "instructions" ||
     phase === "break" ||
+    phase === "break_ready" ||
     phase === "analyzing"
   );
 }
@@ -55,13 +61,13 @@ export function shouldConfirmWetSpikeSpace(
   phase: WebEyeTrackSpikePhase | string,
   awaitingConfirm: boolean,
 ): boolean {
-  return phase === "instructions" || awaitingConfirm;
+  return phase === "instructions" || phase === "break_ready" || awaitingConfirm;
 }
 
 /**
  * Handle a Space keydown during an active wetspike run.
  * Always preventDefault when capturing; confirm only on a non-repeat press
- * during instructions or awaitingConfirm.
+ * during instructions, break_ready, or awaitingConfirm.
  */
 export function handleWetSpikeSpaceKey(options: {
   phase: WebEyeTrackSpikePhase | string;

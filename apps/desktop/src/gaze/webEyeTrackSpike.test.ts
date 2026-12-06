@@ -7,10 +7,11 @@ import {
   buildWebEyeTrackSpikeTargets,
   isWetSpikeAdaptTarget,
   SPIKE_ADAPT_DOT_COUNT,
-  SPIKE_BREAK_MS,
+  SPIKE_BREAKS_MS,
   SPIKE_CALIB_SETTLE_MS,
   SPIKE_CALIB_TIMEOUT_MS,
   SPIKE_MAX_POINTS,
+  SPIKE_VALIDATION_PASS_COUNT,
   SPIKE_VALIDATION_RECORD_MS,
   SPIKE_VALIDATION_SETTLE_MS,
   SPIKE_VALIDATION_TIMEOUT_MS,
@@ -31,6 +32,7 @@ import { MESH } from "./types";
 import type { FaceFeaturesV1 } from "../tracking/types";
 import type { GazeResult } from "../vendor/webeyetrack/types";
 import {
+  fusePlanePoints,
   mad,
   median,
   p90,
@@ -46,13 +48,17 @@ import {
   isWetSpikeInfoPhase,
   isWetSpikeOverlayActive,
   isWetSpikeSpaceCaptureActive,
+  shouldConfirmWetSpikeSpace,
   shouldUseFullscreenCalibrationPlane,
+  wetSpikeAcceptsFrames,
   WET_SPIKE_INSTRUCTION_TEXT,
 } from "./webEyeTrackSpikeUi";
 import {
   applyAffine2x3Flat,
   fitTrimmedAffine2d,
 } from "./webEyeTrackSpikeRefit";
+
+const EXPORT_SIZE_LIMIT_BYTES = 200 * 1024;
 
 function nullMethod() {
   return { errDeg: 6.1, errHDeg: 3.1, errVDeg: 2.7, jitterDeg: 0.8 };
@@ -70,6 +76,7 @@ function fixtureBundle(): WebEyeTrackSpikeBundle {
       wet_kalman: { errDeg: 5.8, errHDeg: 2.9, errVDeg: 2.5, jitterDeg: 0.6 },
       uv_affine_baseline: { errDeg: 7.2, errHDeg: 3.8, errVDeg: 3.2, jitterDeg: 1.1 },
       wet_refit: { errDeg: 4.1, errHDeg: 2.0, errVDeg: 1.8, jitterDeg: 0.5 },
+      fused: { errDeg: 5.0, errHDeg: 2.5, errVDeg: 2.2, jitterDeg: 0.7 },
     },
     medianPred: {
       wetModel: { x: 0.21, y: 0.21 },
@@ -77,12 +84,14 @@ function fixtureBundle(): WebEyeTrackSpikeBundle {
       wetKalman: { x: 0.215, y: 0.215 },
       baseline: { x: 0.23, y: 0.23 },
       wetRefit: { x: 0.205, y: 0.205 },
+      fused: { x: 0.2175, y: 0.2175 },
     },
     signedErrDeg: {
       wetRaw: { dxDeg: 0.4, dyDeg: 0.3 },
       wetKalman: { dxDeg: 0.3, dyDeg: 0.2 },
       baseline: { dxDeg: 0.5, dyDeg: 0.4 },
       wetRefit: { dxDeg: 0.15, dyDeg: 0.1 },
+      fused: { dxDeg: 0.25, dyDeg: 0.2 },
     },
   }));
   const summary = {
@@ -96,9 +105,10 @@ function fixtureBundle(): WebEyeTrackSpikeBundle {
       medianJitter: 1.1,
     },
     wet_refit: { median: 4.1, p90: 5.0, medianH: 2.0, medianV: 1.8, medianJitter: 0.5 },
+    fused: { median: 5.0, p90: 6.0, medianH: 2.5, medianV: 2.2, medianJitter: 0.7 },
   };
   return {
-    schemaVersion: 2,
+    schemaVersion: 3,
     createdAtMs: 1,
     appGitSha: "abc123",
     upstreamCommit: "75fbd2f5f784f2eb3a39675a8dcbf1b01c697f1c",
@@ -108,6 +118,7 @@ function fixtureBundle(): WebEyeTrackSpikeBundle {
     },
     tfjsBackend: "webgl",
     protocol: {
+      kind: "drift",
       calibration: { settleMs: 300, acceptedFrames: 5, timeoutMs: 4000, dotCount: 25 },
       validation: {
         settleMs: 300,
@@ -115,8 +126,9 @@ function fixtureBundle(): WebEyeTrackSpikeBundle {
         timeoutMs: 3000,
         minAcceptedFrames: 5,
         dotCount: 16,
+        passCount: 4,
       },
-      breakMs: 30_000,
+      breaksMs: [180_000, 180_000, 240_000],
       maxPoints: 9,
     },
     display: {
@@ -149,8 +161,12 @@ function fixtureBundle(): WebEyeTrackSpikeBundle {
     wetRefitDroppedIds: ["calib-3", "calib-7", "calib-12", "calib-19", "calib-22"],
     memory: {
       afterCalib: { liveObjects: 120, liveBytes: 4_000_000 },
-      afterPass1: { liveObjects: 122, liveBytes: 4_100_000 },
-      afterPass2: { liveObjects: 124, liveBytes: 4_200_000 },
+      afterPasses: [
+        { liveObjects: 122, liveBytes: 4_100_000 },
+        { liveObjects: 124, liveBytes: 4_200_000 },
+        { liveObjects: 126, liveBytes: 4_300_000 },
+        { liveObjects: 128, liveBytes: 4_400_000 },
+      ],
     },
     timing: { medianStepMs: 11, p90StepMs: 18, effectiveFps: 28 },
     calibration: Array.from({ length: 25 }, (_, i) => {
@@ -164,17 +180,12 @@ function fixtureBundle(): WebEyeTrackSpikeBundle {
         usedForAdapt: isWetSpikeAdaptTarget({ x, y }),
       };
     }),
-    passes: [
-      { pass: 1, dots, summaryByMethod: summary },
-      {
-        pass: 2,
-        dots,
-        summaryByMethod: {
-          ...summary,
-          wet_raw: { median: 6.2, p90: 7.3, medianH: 3.2, medianV: 2.8, medianJitter: 0.9 },
-        },
-      },
-    ],
+    passes: [1, 2, 3, 4].map((pass) => ({
+      pass,
+      minutesSinceCalibration: pass === 1 ? 0 : pass === 2 ? 3 : pass === 3 ? 6 : 10,
+      dots,
+      summaryByMethod: summary,
+    })),
   };
 }
 
@@ -386,8 +397,10 @@ describe("webeyetrack spike helpers", () => {
     }
     const plan = buildWebEyeTrackSpikeTargets(123);
     expect(plan.calibration).toHaveLength(25);
+    expect(plan.validationPasses).toHaveLength(SPIKE_VALIDATION_PASS_COUNT);
     expect(plan.pass1).toHaveLength(16);
     expect(plan.pass2).toHaveLength(16);
+    expect(SPIKE_BREAKS_MS).toEqual([180_000, 180_000, 240_000]);
     const adapt = plan.calibration.filter((t) => t.usedForAdapt);
     const record = plan.calibration.filter((t) => !t.usedForAdapt);
     expect(adapt).toHaveLength(SPIKE_ADAPT_DOT_COUNT);
@@ -427,7 +440,21 @@ describe("webeyetrack spike helpers", () => {
       if (v && typeof v === "object") for (const x of Object.values(v)) visit(x);
     };
     visit(obj);
-    expect(Buffer.byteLength(json, "utf8")).toBeLessThan(80 * 1024);
+    expect(Buffer.byteLength(json, "utf8")).toBeLessThan(EXPORT_SIZE_LIMIT_BYTES);
+  });
+
+  it("fused is the plane-normalized mean of wet_refit and baseline", () => {
+    const wetRefit = { x: 0.2, y: 0.4 };
+    const baseline = { x: 0.6, y: 0.8 };
+    const fused = fusePlanePoints(wetRefit, baseline)!;
+    expect(fused.x).toBeCloseTo(0.4, 10);
+    expect(fused.y).toBeCloseTo(0.6, 10);
+    expect(fusePlanePoints(null, baseline)).toBeNull();
+    expect(fusePlanePoints(wetRefit, null)).toBeNull();
+    const fixture = fixtureBundle().passes[0]!.dots[0]!;
+    expect(fixture.medianPred.fused).toEqual(
+      fusePlanePoints(fixture.medianPred.wetRefit, fixture.medianPred.baseline),
+    );
   });
 
   it("no-network strings in vendored and spike code", () => {
@@ -584,6 +611,24 @@ describe("webeyetrack spike session timing and concurrency", () => {
     ).toBe(1);
   });
 
+  it("wetSpikeAcceptsFrames covers calibration and all validation passes", () => {
+    expect(wetSpikeAcceptsFrames("calibration")).toBe(true);
+    expect(wetSpikeAcceptsFrames("validation_pass1")).toBe(true);
+    expect(wetSpikeAcceptsFrames("validation_pass2")).toBe(true);
+    expect(wetSpikeAcceptsFrames("validation_pass3")).toBe(true);
+    expect(wetSpikeAcceptsFrames("validation_pass4")).toBe(true);
+    expect(wetSpikeAcceptsFrames("break")).toBe(false);
+    expect(wetSpikeAcceptsFrames("break_ready")).toBe(false);
+    expect(wetSpikeAcceptsFrames("instructions")).toBe(false);
+    expect(wetSpikeAcceptsFrames("analyzing")).toBe(false);
+    expect(wetSpikeAcceptsFrames("complete")).toBe(false);
+  });
+
+  it("CalibrationPanel does not hard-code validation_pass2 in the ingest gate", () => {
+    const src = readFileSync("src/components/CalibrationPanel.tsx", "utf8");
+    expect(src).not.toContain("validation_pass2");
+  });
+
   it("applies the fullscreen plane class while wetspike overlay phases are active", () => {
     for (const phase of [
       "preparing",
@@ -591,7 +636,10 @@ describe("webeyetrack spike session timing and concurrency", () => {
       "calibration",
       "validation_pass1",
       "break",
+      "break_ready",
       "validation_pass2",
+      "validation_pass3",
+      "validation_pass4",
       "analyzing",
     ] as const) {
       expect(isWetSpikeOverlayActive(phase)).toBe(true);
@@ -605,7 +653,9 @@ describe("webeyetrack spike session timing and concurrency", () => {
     expect(isWetSpikeDotOnlyPhase("validation_pass1")).toBe(true);
     expect(isWetSpikeDotOnlyPhase("break")).toBe(false);
     expect(isWetSpikeInfoPhase("break")).toBe(true);
+    expect(isWetSpikeInfoPhase("break_ready")).toBe(true);
     expect(isWetSpikeInfoPhase("instructions")).toBe(true);
+    expect(shouldConfirmWetSpikeSpace("break_ready", false)).toBe(true);
     expect(WET_SPIKE_INSTRUCTION_TEXT).toMatch(/press Space/i);
   });
 
@@ -682,7 +732,7 @@ describe("webeyetrack spike session timing and concurrency", () => {
     const json = webEyeTrackSpikeExportJson(payload);
     expect(json).toMatch(/"dxDeg"/);
     expect(json).toMatch(/"medianPred"/);
-    expect(Buffer.byteLength(json, "utf8")).toBeLessThan(80 * 1024);
+    expect(Buffer.byteLength(json, "utf8")).toBeLessThan(EXPORT_SIZE_LIMIT_BYTES);
   });
 
   it("export with lastErrorMessage containing banned word still saves", () => {
@@ -777,9 +827,36 @@ describe("webeyetrack spike session timing and concurrency", () => {
 
     expect(isWetSpikeSpaceCaptureActive("calibration")).toBe(true);
     expect(isWetSpikeSpaceCaptureActive("break")).toBe(true);
+    expect(isWetSpikeSpaceCaptureActive("break_ready")).toBe(true);
     expect(isWetSpikeSpaceCaptureActive("idle")).toBe(false);
     expect(isWetSpikeSpaceCaptureActive("complete")).toBe(false);
     expect(isWetSpikeSpaceCaptureActive("cancelled")).toBe(false);
+
+    let breakReadyConfirmed = false;
+    const breakReady = handleWetSpikeSpaceKey({
+      phase: "break_ready",
+      awaitingConfirm: false,
+      repeat: false,
+      preventDefault: () => {},
+      confirm: () => {
+        breakReadyConfirmed = true;
+      },
+    });
+    expect(breakReady).toEqual({ prevented: true, confirmed: true });
+    expect(breakReadyConfirmed).toBe(true);
+
+    let breakDuringCountdown = false;
+    const duringBreak = handleWetSpikeSpaceKey({
+      phase: "break",
+      awaitingConfirm: false,
+      repeat: false,
+      preventDefault: () => {},
+      confirm: () => {
+        breakDuringCountdown = true;
+      },
+    });
+    expect(duringBreak).toEqual({ prevented: true, confirmed: false });
+    expect(breakDuringCountdown).toBe(false);
   });
 
   it("Space gating: no samples before confirm; timeout counted from Space; msToConfirm exported", async () => {
@@ -831,7 +908,58 @@ describe("webeyetrack spike session timing and concurrency", () => {
     }
   });
 
-  it("runs a full simulated protocol and passes the export whitelist", async () => {
+  async function runCalibDot(
+    session: WebEyeTrackSpikeSession,
+    clock: { now: number },
+  ) {
+    showAndConfirm(session, clock);
+    clock.now += SPIKE_CALIB_SETTLE_MS + 1;
+    for (let s = 0; s < 5; s += 1) {
+      await ingestAccepted(session, clock.now + s);
+    }
+    clock.now += 5;
+  }
+
+  async function runValDot(
+    session: WebEyeTrackSpikeSession,
+    clock: { now: number },
+  ) {
+    showAndConfirm(session, clock);
+    const confirmed = clock.now;
+    clock.now = confirmed + SPIKE_VALIDATION_SETTLE_MS + 1;
+    for (let s = 0; s < 5; s += 1) {
+      await ingestAccepted(session, clock.now + s);
+    }
+    clock.now = confirmed + SPIKE_VALIDATION_SETTLE_MS + SPIKE_VALIDATION_RECORD_MS;
+    await ingestAccepted(session, clock.now);
+    clock.now += 5;
+  }
+
+  /** Break must finish countdown AND receive Space before the next pass starts. */
+  function advanceBreakToNextPass(
+    session: WebEyeTrackSpikeSession,
+    clock: { now: number },
+    _breakMs: number,
+    nextPass: number,
+  ) {
+    expect(session.getSnapshot().phase).toBe("break");
+    session.confirmAttention(clock.now);
+    expect(session.getSnapshot().phase).toBe("break");
+    const remaining = session.getSnapshot().breakRemainingMs;
+    expect(remaining).toBeGreaterThan(0);
+    clock.now += remaining - 1;
+    session.tick();
+    expect(session.getSnapshot().phase).toBe("break");
+    clock.now += 2;
+    session.tick();
+    expect(session.getSnapshot().phase).toBe("break_ready");
+    session.tick();
+    expect(session.getSnapshot().phase).toBe("break_ready");
+    session.confirmAttention(clock.now);
+    expect(session.getSnapshot().phase).toBe(`validation_pass${nextPass}`);
+  }
+
+  it("runs a full 4-pass drift protocol and stays under the export size limit", async () => {
     const clock = { now: 100_000 };
     let adaptCalls = 0;
     const session = await beginSession(
@@ -844,52 +972,42 @@ describe("webeyetrack spike session timing and concurrency", () => {
       }),
     );
 
-    const runCalibDot = async () => {
-      showAndConfirm(session, clock);
-      clock.now += SPIKE_CALIB_SETTLE_MS + 1;
-      for (let s = 0; s < 5; s += 1) {
-        await ingestAccepted(session, clock.now + s);
-      }
-      clock.now += 5;
-    };
-    for (let i = 0; i < 25; i += 1) await runCalibDot();
+    for (let i = 0; i < 25; i += 1) await runCalibDot(session, clock);
     expect(session.getSnapshot().phase).toBe("validation_pass1");
     expect(adaptCalls).toBe(SPIKE_ADAPT_DOT_COUNT);
     expect(session.getSnapshot().counts.calibDotsAdapted).toBe(SPIKE_ADAPT_DOT_COUNT);
     expect(session.getFitRowTargets()).toHaveLength(25 * 5);
 
-    const runValDot = async () => {
-      showAndConfirm(session, clock);
-      const confirmed = clock.now;
-      clock.now = confirmed + SPIKE_VALIDATION_SETTLE_MS + 1;
-      for (let s = 0; s < 5; s += 1) {
-        await ingestAccepted(session, clock.now + s);
-      }
-      clock.now = confirmed + SPIKE_VALIDATION_SETTLE_MS + SPIKE_VALIDATION_RECORD_MS;
-      await ingestAccepted(session, clock.now);
-      clock.now += 5;
-    };
-    for (let i = 0; i < 16; i += 1) await runValDot();
-    expect(session.getSnapshot().phase).toBe("break");
-
-    clock.now += SPIKE_BREAK_MS + 1;
-    session.tick();
-    expect(session.getSnapshot().phase).toBe("validation_pass2");
-    for (let i = 0; i < 16; i += 1) await runValDot();
+    for (let i = 0; i < 16; i += 1) await runValDot(session, clock);
+    advanceBreakToNextPass(session, clock, SPIKE_BREAKS_MS[0]!, 2);
+    for (let i = 0; i < 16; i += 1) await runValDot(session, clock);
+    advanceBreakToNextPass(session, clock, SPIKE_BREAKS_MS[1]!, 3);
+    for (let i = 0; i < 16; i += 1) await runValDot(session, clock);
+    advanceBreakToNextPass(session, clock, SPIKE_BREAKS_MS[2]!, 4);
+    for (let i = 0; i < 16; i += 1) await runValDot(session, clock);
 
     const snap = session.getSnapshot();
     expect(snap.phase).toBe("complete");
     expect(snap.bundle).not.toBeNull();
+    expect(snap.bundle!.schemaVersion).toBe(3);
+    expect(snap.bundle!.protocol.kind).toBe("drift");
     expect(snap.bundle!.protocol.maxPoints).toBe(SPIKE_MAX_POINTS);
     expect(snap.bundle!.protocol.calibration.settleMs).toBe(300);
+    expect(snap.bundle!.protocol.validation.passCount).toBe(4);
+    expect(snap.bundle!.protocol.breaksMs).toEqual([180_000, 180_000, 240_000]);
     expect(snap.bundle!.counts.calibDotsAdapted).toBe(SPIKE_ADAPT_DOT_COUNT);
     expect(snap.bundle!.calibration).toHaveLength(25);
     expect(snap.bundle!.calibration.every((d) => d.msToConfirm != null)).toBe(true);
     expect(snap.bundle!.wetRefitMatrix).not.toBeNull();
     expect(snap.bundle!.wetRefitMatrix).toHaveLength(6);
     expect(Array.isArray(snap.bundle!.wetRefitDroppedIds)).toBe(true);
+    expect(snap.bundle!.passes).toHaveLength(4);
+    expect(snap.bundle!.passes.every((p) => p.dots.length === 16)).toBe(true);
+    expect(snap.bundle!.passes[0]!.minutesSinceCalibration).toBe(0);
     expect(snap.bundle!.passes[0]!.summaryByMethod.wet_refit).toBeDefined();
+    expect(snap.bundle!.passes[0]!.summaryByMethod.fused).toBeDefined();
     expect(snap.bundle!.passes[0]!.dots[0]!.medianPred.wetRefit).not.toBeNull();
+    expect(snap.bundle!.passes[0]!.dots[0]!.medianPred.fused).not.toBeNull();
     expect(adaptCalls).toBe(SPIKE_ADAPT_DOT_COUNT);
 
     const payload = buildWebEyeTrackSpikeExport({
@@ -900,44 +1018,32 @@ describe("webeyetrack spike session timing and concurrency", () => {
     expect(json).not.toMatch(new RegExp(WEB_EYE_TRACK_SPIKE_BANNED_TERM_SOURCE, "i"));
     expect(json).toMatch(/"msToConfirm"/);
     expect(json).toMatch(/"wet_refit"/);
+    expect(json).toMatch(/"fused"/);
+    expect(json).toMatch(/"minutesSinceCalibration"/);
+    expect(json).toMatch(/"breaksMs"/);
     expect(json).toMatch(/"wetRefitMatrix"/);
     expect(json).toMatch(/"wetRefitDroppedIds"/);
-    expect(Buffer.byteLength(json, "utf8")).toBeLessThan(80 * 1024);
+    expect(Buffer.byteLength(json, "utf8")).toBeLessThan(EXPORT_SIZE_LIMIT_BYTES);
   });
 
-  it("native export of a complete simulated run returns saved (guard accepts every real field)", async () => {
+  it("native export of a complete 4-pass simulated run returns saved", async () => {
     const clock = { now: 200_000 };
     const session = await beginSession(clock, makeFakeEngine({ stepMs: 1 }));
 
-    const runCalibDot = async () => {
-      showAndConfirm(session, clock);
-      clock.now += SPIKE_CALIB_SETTLE_MS + 1;
-      for (let s = 0; s < 5; s += 1) {
-        await ingestAccepted(session, clock.now + s);
-      }
-      clock.now += 5;
-    };
-    for (let i = 0; i < 25; i += 1) await runCalibDot();
+    for (let i = 0; i < 25; i += 1) await runCalibDot(session, clock);
 
-    const runValDot = async () => {
-      showAndConfirm(session, clock);
-      const confirmed = clock.now;
-      clock.now = confirmed + SPIKE_VALIDATION_SETTLE_MS + 1;
-      for (let s = 0; s < 5; s += 1) {
-        await ingestAccepted(session, clock.now + s);
+    for (let pass = 1; pass <= SPIKE_VALIDATION_PASS_COUNT; pass += 1) {
+      expect(session.getSnapshot().phase).toBe(`validation_pass${pass}`);
+      for (let i = 0; i < 16; i += 1) await runValDot(session, clock);
+      if (pass < SPIKE_VALIDATION_PASS_COUNT) {
+        advanceBreakToNextPass(session, clock, SPIKE_BREAKS_MS[pass - 1]!, pass + 1);
       }
-      clock.now = confirmed + SPIKE_VALIDATION_SETTLE_MS + SPIKE_VALIDATION_RECORD_MS;
-      await ingestAccepted(session, clock.now);
-      clock.now += 5;
-    };
-    for (let i = 0; i < 16; i += 1) await runValDot();
-    clock.now += SPIKE_BREAK_MS + 1;
-    session.tick();
-    for (let i = 0; i < 16; i += 1) await runValDot();
+    }
 
     const snap = session.getSnapshot();
     expect(snap.phase).toBe("complete");
     const bundle = snap.bundle!;
+    expect(bundle.schemaVersion).toBe(3);
     expect(bundle.lastErrorMessage).toBeNull();
     expect(bundle.wetAffineMatrix).toEqual([1, 0, 0.02, 0, 1, -0.01]);
     expect(bundle.wetRefitMatrix).toHaveLength(6);
@@ -950,7 +1056,10 @@ describe("webeyetrack spike session timing and concurrency", () => {
         liveBytes: expect.any(Number),
       }),
     );
-    expect(bundle.passes).toHaveLength(2);
+    expect(bundle.memory.afterPasses).toHaveLength(4);
+    expect(bundle.passes).toHaveLength(4);
+    expect(bundle.passes.map((p) => p.pass)).toEqual([1, 2, 3, 4]);
+    expect(bundle.protocol.breaksMs).toEqual([...SPIKE_BREAKS_MS]);
 
     let savedContents = "";
     const result = await exportWebEyeTrackSpikeToNativeFile({
@@ -962,6 +1071,7 @@ describe("webeyetrack spike session timing and concurrency", () => {
         expect(contents).not.toMatch(
           new RegExp(WEB_EYE_TRACK_SPIKE_BANNED_TERM_SOURCE, "i"),
         );
+        expect(Buffer.byteLength(contents, "utf8")).toBeLessThan(EXPORT_SIZE_LIMIT_BYTES);
         return "/tmp/looksy-webeyetrack-spike-guard.json";
       },
     });
@@ -971,6 +1081,8 @@ describe("webeyetrack spike session timing and concurrency", () => {
     }
     expect(savedContents).toMatch(/"msToConfirm"/);
     expect(savedContents).toMatch(/"wet_refit"/);
+    expect(savedContents).toMatch(/"fused"/);
+    expect(savedContents).toMatch(/"minutesSinceCalibration"/);
     expect(savedContents).toMatch(/"wetRefitMatrix"/);
     expect(savedContents).toMatch(/"wetRefitDroppedIds"/);
     expect(savedContents).toMatch(/"liveObjects"/);
