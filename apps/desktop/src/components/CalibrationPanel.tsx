@@ -2032,6 +2032,7 @@ export function CalibrationPanel({
               window: {
                 outerX: 0,
                 outerY: 0,
+                // CSS px extents — scaleFactor must stay 1 (avoid DPR double-divide).
                 outerWidth:
                   typeof window !== "undefined" ? window.innerWidth : 1280,
                 outerHeight:
@@ -2040,7 +2041,7 @@ export function CalibrationPanel({
                   typeof window !== "undefined" ? window.innerWidth : 1280,
                 innerHeight:
                   typeof window !== "undefined" ? window.innerHeight : 800,
-                scaleFactor: typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1,
+                scaleFactor: 1,
                 fullscreen: true,
                 decorations: false,
               },
@@ -2063,6 +2064,11 @@ export function CalibrationPanel({
           sessionRef={eyeswipeSessionRef}
           showGazeDot={showGazeDot}
           onToggleGazeDot={() => setShowGazeDot((v) => !v)}
+          wetRefitApplied={Boolean(wetSpikeSession.bundle?.wetRefitMatrix)}
+          wetRefitValidationMedianDeg={
+            wetSpikeSession.bundle?.passes?.[0]?.summaryByMethod?.wet_refit
+              ?.median ?? null
+          }
           onExit={() => {
             setEyeswipeMode(null);
             eyeswipeSessionRef.current = null;

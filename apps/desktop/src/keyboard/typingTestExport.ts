@@ -57,6 +57,19 @@ export type TypingTestBundle = {
      * (accidental splits).
      */
     accidentalSplits: number;
+    // --- Task 05.3g in-keyboard accuracy check (aggregate only) ---
+    /** Quick-check wet_refit validation median (degrees), if available. */
+    wetRefitValidationMedianDeg: number | null;
+    /** Per-target offsets from the in-keyboard G/Q/M check. */
+    keyboardAccuracyTargets: Array<{
+      keyId: string;
+      dxDeg: number;
+      dyDeg: number;
+      errDeg: number;
+    }>;
+    /** Median of the three target errors (degrees). */
+    keyboardAccuracyMedianDeg: number | null;
+    geometryMismatch: boolean;
   };
 };
 

@@ -20,6 +20,7 @@ import {
 } from "./candidateReplace";
 import {
   computeKeyboardGeometryPx,
+  hitTestKey,
   type KeyRectPx,
   type KeyboardGeometryPx,
 } from "./keyboardLayout";
@@ -52,6 +53,16 @@ import type {
   TypingTestPhraseRow,
   TypingTestWordRow,
 } from "./typingTestExport";
+import {
+  alignKeyboardGeometry,
+  type GeometryAlignReport,
+} from "./geometryAlign";
+import {
+  ACCURACY_TARGET_KEYS,
+  KeyboardAccuracyCheck,
+  type AccuracyCheckSnapshot,
+  type AccuracyTargetKeyId,
+} from "./accuracyCheck";
 
 export type EyeSwipeMode = "free" | "typing_test";
 
@@ -61,6 +72,20 @@ export type GazePointIn = {
   facePresent: boolean;
 };
 
+export type EyeSwipeDiagnostics = {
+  decoderReady: boolean;
+  decodeInFlight: boolean;
+  samplesPerSecond: number;
+  facePresent: boolean;
+  planeNorm: { x: number; y: number } | null;
+  keyUnderGaze: string | null;
+  gesturePhase: string;
+  wetRefitApplied: boolean;
+  lastError: string | null;
+  geometry: GeometryAlignReport;
+  wetRefitValidationMedianDeg: number | null;
+};
+
 export type EyeSwipeUiState = {
   text: string;
   candidates: string[];
@@ -68,9 +93,12 @@ export type EyeSwipeUiState = {
   pad: KeyRectPx | null;
   dwellTargetId: string | null;
   dwellProgress: number;
+  /** 5-sample median-smoothed gaze in keyboard-local CSS px. */
   gazePx: { x: number; y: number } | null;
   statusLine: string | null;
-  phase: "keyboard" | "complete";
+  phase: "accuracy_check" | "keyboard" | "complete";
+  accuracy: AccuracyCheckSnapshot | null;
+  diagnostics: EyeSwipeDiagnostics;
 };
 
 export class EyeSwipeSession {
@@ -80,7 +108,6 @@ export class EyeSwipeSession {
   private candidateMachine = new CandidateReplaceMachine();
   private decoder = new DecoderClient();
   private geo: KeyboardGeometryPx;
-  private plane: PlaneBounds;
   private angularCtx: AngularGeometryContext;
   private keysDeg: Record<
     string,
@@ -109,8 +136,18 @@ export class EyeSwipeSession {
   private accidentalSplits = 0;
   private statusLine: string | null = null;
   private gazePx: { x: number; y: number } | null = null;
-  private phase: "keyboard" | "complete" = "keyboard";
+  private lastPlaneNorm: { x: number; y: number } | null = null;
+  private lastFacePresent = false;
+  private phase: "accuracy_check" | "keyboard" | "complete" = "accuracy_check";
   private appGitSha: string;
+  private localPlane: PlaneBounds = { left: 0, top: 0, width: 1, height: 1 };
+  private geometryReport!: GeometryAlignReport;
+  private wetRefitApplied = false;
+  private wetRefitValidationMedianDeg: number | null = null;
+  private lastError: string | null = null;
+  private decoderReady = false;
+  private accuracy = new KeyboardAccuracyCheck();
+  private sampleTimesMs: number[] = [];
 
   /** Points handed to the session from the GazeEngine pump. */
   private gazeEnginePointsEmitted = 0;
@@ -137,29 +174,76 @@ export class EyeSwipeSession {
     physical: PhysicalDisplayConfig;
     mode: EyeSwipeMode;
     appGitSha?: string;
+    wetRefitApplied?: boolean;
+    wetRefitValidationMedianDeg?: number | null;
+    skipAccuracyCheck?: boolean;
   }) {
+    this.geometryReport = alignKeyboardGeometry({
+      plane: options.plane,
+      viewportWidth: options.viewportWidth,
+      viewportHeight: options.viewportHeight,
+      devicePixelRatio:
+        typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1,
+    });
+    this.localPlane = this.geometryReport.localPlane;
+    console.info("[eyeswipe] geometry", {
+      plane: this.geometryReport.plane,
+      viewport: this.geometryReport.viewport,
+      devicePixelRatio: this.geometryReport.devicePixelRatio,
+      mismatch: this.geometryReport.mismatch,
+      delta: this.geometryReport.delta,
+    });
     this.geo = computeKeyboardGeometryPx(
-      options.viewportWidth,
-      options.viewportHeight,
+      this.localPlane.width,
+      this.localPlane.height,
     );
-    this.plane = options.plane;
     this.angularCtx = resolveAngularCtx(
       options.physical,
-      options.plane,
+      this.localPlane,
       options.ctx,
     );
+    this.reverse.setDisplayMetrics({
+      widthMm: options.physical.widthMm,
+      heightMm: options.physical.heightMm,
+      viewingDistanceMm: options.physical.viewingDistanceMm,
+    });
     this.mode = options.mode;
     this.appGitSha = options.appGitSha ?? "unknown";
+    this.wetRefitApplied = options.wetRefitApplied ?? false;
+    this.wetRefitValidationMedianDeg =
+      options.wetRefitValidationMedianDeg ?? null;
     this.keysDeg = letterKeyCentresFromGeometry({
       letters: this.geo.letters,
-      plane: options.plane,
+      plane: this.localPlane,
       ctx: options.ctx,
       physical: options.physical,
     });
+    if (options.skipAccuracyCheck) {
+      this.phase = "keyboard";
+    } else {
+      this.phase = "accuracy_check";
+      this.armAccuracyCheck();
+    }
     if (options.mode === "typing_test") {
       this.phrases = [...practicePhrases(), ...scoredPhrases()];
       this.armPhrase();
     }
+  }
+
+  private armAccuracyCheck(): void {
+    const targets = ACCURACY_TARGET_KEYS.map((id) => {
+      const key = this.geo.letters.find((k) => k.id === id)!;
+      const deg = this.keysDeg[id]!;
+      return {
+        keyId: id as AccuracyTargetKeyId,
+        xPx: key.cx,
+        yPx: key.cy,
+        xDeg: deg.x_deg,
+        yDeg: deg.y_deg,
+      };
+    });
+    this.accuracy.start(targets);
+    this.statusLine = this.accuracy.getSnapshot().instruction;
   }
 
   /** Override decoder for tests (e.g. slow mock). */
@@ -185,7 +269,28 @@ export class EyeSwipeSession {
   }
 
   async initDecoder(): Promise<void> {
-    await this.decoder.init({ keys: this.keysDeg });
+    try {
+      await this.decoder.init({ keys: this.keysDeg });
+      this.decoderReady = true;
+      this.lastError = null;
+    } catch (err) {
+      this.decoderReady = false;
+      this.lastError =
+        err instanceof Error ? err.message.slice(0, 160) : "decoder init failed";
+      throw err;
+    }
+  }
+
+  /** Space during the in-keyboard accuracy check. */
+  confirmAccuracySpace(tMs = performance.now()): void {
+    if (this.phase !== "accuracy_check") return;
+    this.accuracy.confirmSpace(tMs);
+    this.statusLine = this.accuracy.getSnapshot().instruction;
+    this.markUiDirty();
+  }
+
+  getGeometryAlign(): GeometryAlignReport {
+    return this.geometryReport;
   }
 
   dispose(): void {
@@ -195,19 +300,51 @@ export class EyeSwipeSession {
 
   getUiState(): EyeSwipeUiState {
     const snap = this.reverse.getSnapshot();
+    const sm = this.reverse.getSmoothedGazePx();
+    const gazeForUi =
+      this.gazePx != null && this.samplesProcessed > 0 ? { ...sm } : this.gazePx;
+    const keyUnder =
+      gazeForUi != null
+        ? hitTestKey(this.geo, gazeForUi.x, gazeForUi.y)?.id ?? null
+        : null;
+    const now = this.sampleTimesMs[this.sampleTimesMs.length - 1] ?? 0;
+    const cutoff = now - 1000;
+    while (
+      this.sampleTimesMs.length > 0 &&
+      this.sampleTimesMs[0]! < cutoff
+    ) {
+      this.sampleTimesMs.shift();
+    }
     return {
       text: this.text,
       candidates: this.candidates,
       prompt:
-        this.mode === "typing_test" && this.phraseIndex < this.phrases.length
+        this.mode === "typing_test" &&
+        this.phase === "keyboard" &&
+        this.phraseIndex < this.phrases.length
           ? `${this.practiceDone ? "Phrase" : "Practice"} ${this.practiceDone ? this.phraseIndex - PRACTICE_PHRASE_COUNT + 1 : this.phraseIndex + 1}: ${this.phrases[this.phraseIndex]}`
           : null,
-      pad: snap.pad,
-      dwellTargetId: snap.dwellTargetId,
-      dwellProgress: snap.dwellProgress,
-      gazePx: this.gazePx,
+      pad: this.phase === "keyboard" ? snap.pad : null,
+      dwellTargetId: this.phase === "keyboard" ? snap.dwellTargetId : null,
+      dwellProgress: this.phase === "keyboard" ? snap.dwellProgress : 0,
+      gazePx: gazeForUi,
       statusLine: this.statusLine,
       phase: this.phase,
+      accuracy:
+        this.phase === "accuracy_check" ? this.accuracy.getSnapshot() : null,
+      diagnostics: {
+        decoderReady: this.decoderReady,
+        decodeInFlight: this.decodeInFlight,
+        samplesPerSecond: this.sampleTimesMs.length,
+        facePresent: this.lastFacePresent,
+        planeNorm: this.lastPlaneNorm,
+        keyUnderGaze: keyUnder,
+        gesturePhase: snap.phase,
+        wetRefitApplied: this.wetRefitApplied,
+        lastError: this.lastError,
+        geometry: this.geometryReport,
+        wetRefitValidationMedianDeg: this.wetRefitValidationMedianDeg,
+      },
     };
   }
 
@@ -253,17 +390,18 @@ export class EyeSwipeSession {
   }
 
   private processSample(options: GazePointIn): void {
-    if (this.phase !== "keyboard") {
-      this.samplesProcessed += 1;
-      return;
-    }
-    const px = planeNormToPx(options.planeNorm, this.plane);
+    // Map plane-norm into keyboard-local CSS (origin 0,0 = plane top-left).
+    const px = planeNormToPx(options.planeNorm, this.localPlane);
     this.gazePx = px;
+    this.lastPlaneNorm = { ...options.planeNorm };
+    this.lastFacePresent = options.facePresent;
+    this.sampleTimesMs.push(options.tMs);
     const deg = planeNormToDegrees(
       options.planeNorm,
-      this.plane,
+      this.localPlane,
       this.angularCtx,
     );
+
     const sample: GazeSampleIn = {
       tMs: options.tMs,
       xPx: px.x,
@@ -273,12 +411,40 @@ export class EyeSwipeSession {
       facePresent: options.facePresent,
     };
 
-    // Reverse-crossing updates the moving median; candidates use smoothed px.
+    // Always feed the median smoother (gaze dot = hit-test point).
     const events = this.reverse.step(this.geo, sample);
+
+    if (this.phase === "accuracy_check") {
+      this.accuracy.pushSample({
+        tMs: options.tMs,
+        xDeg: deg.x_deg,
+        yDeg: deg.y_deg,
+      });
+      const snap = this.accuracy.getSnapshot();
+      this.statusLine = snap.instruction;
+      if (snap.phase === "done") {
+        this.reverse.reset();
+        this.phase = "keyboard";
+        const med =
+          snap.medianErrDeg != null
+            ? ` · median ${snap.medianErrDeg.toFixed(2)}°`
+            : "";
+        this.statusLine = `Keyboard accuracy check done${med}`;
+      }
+      this.samplesProcessed += 1;
+      this.sampleProcessedHook?.(options.tMs);
+      this.markUiDirty();
+      return;
+    }
+
+    if (this.phase !== "keyboard") {
+      this.samplesProcessed += 1;
+      return;
+    }
+
     for (const e of events) {
       this.handleEvent(e, options.tMs);
     }
-    // Task 05.3e: suspend candidate-bar replacement during a reverse-crossing gesture.
     if (this.reverse.isGestureActive()) {
       this.candidateMachine.reset();
     } else {
@@ -512,6 +678,15 @@ export class EyeSwipeSession {
         completedEnds: this.completedEnds,
         failedGestures: this.failedGestures,
         accidentalSplits: this.accidentalSplits,
+        wetRefitValidationMedianDeg: this.wetRefitValidationMedianDeg,
+        keyboardAccuracyTargets: this.accuracy.getSnapshot().results.map((r) => ({
+          keyId: r.keyId,
+          dxDeg: r.dxDeg,
+          dyDeg: r.dyDeg,
+          errDeg: r.errDeg,
+        })),
+        keyboardAccuracyMedianDeg: this.accuracy.getSnapshot().medianErrDeg,
+        geometryMismatch: this.geometryReport.mismatch,
       },
     };
   }

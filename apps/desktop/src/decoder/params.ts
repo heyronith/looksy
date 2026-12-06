@@ -57,4 +57,5 @@ export const V2_30_PARAMS: DecoderV2Params = {
  */
 export const CANDIDATE_POOL_SIZE = 20_000;
 
-export const DEFAULT_LEXICON_URL = "/decoder/lexicon_en_v2.tsv";
+/** Relative to Vite BASE_URL so tauri `dev` and the bundled app both resolve. */
+export const DEFAULT_LEXICON_URL = `${import.meta.env.BASE_URL}decoder/lexicon_en_v2.tsv`;

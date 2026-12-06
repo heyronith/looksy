@@ -1,5 +1,6 @@
 /**
- * Fullscreen eye-swipe QWERTY UI (Task 05.3).
+ * Fullscreen eye-swipe QWERTY UI (Task 05.3 / 05.3g).
+ * Layout uses calibration-plane CSS size; root is positioned at the plane origin.
  */
 
 import { useMemo } from "react";
@@ -8,10 +9,14 @@ import {
   type KeyRectPx,
   type KeyboardGeometryPx,
 } from "./keyboardLayout";
+import type { AccuracyCheckPhase, AccuracyTargetResult } from "./accuracyCheck";
 
 type Props = {
-  viewportWidth: number;
-  viewportHeight: number;
+  /** Plane width/height — same space as gaze mapping. */
+  layoutWidth: number;
+  layoutHeight: number;
+  originLeft: number;
+  originTop: number;
   text: string;
   candidates: string[];
   prompt?: string | null;
@@ -21,11 +26,18 @@ type Props = {
   dwellTargetId: string | null;
   dwellProgress: number;
   statusLine?: string | null;
+  accuracyTargetPx?: { x: number; y: number } | null;
+  accuracyTargetKeyId?: string | null;
+  accuracyResults?: AccuracyTargetResult[];
+  accuracyMedianDeg?: number | null;
+  accuracyPhase?: AccuracyCheckPhase | null;
 };
 
 export function EyeSwipeKeyboard({
-  viewportWidth,
-  viewportHeight,
+  layoutWidth,
+  layoutHeight,
+  originLeft,
+  originTop,
   text,
   candidates,
   prompt,
@@ -35,10 +47,15 @@ export function EyeSwipeKeyboard({
   dwellTargetId,
   dwellProgress,
   statusLine,
+  accuracyTargetPx,
+  accuracyTargetKeyId,
+  accuracyResults = [],
+  accuracyMedianDeg,
+  accuracyPhase,
 }: Props) {
   const geo: KeyboardGeometryPx = useMemo(
-    () => computeKeyboardGeometryPx(viewportWidth, viewportHeight),
-    [viewportWidth, viewportHeight],
+    () => computeKeyboardGeometryPx(layoutWidth, layoutHeight),
+    [layoutWidth, layoutHeight],
   );
 
   // 05.3f: strip then candidate bar then letters; text/prompt shrink above.
@@ -46,13 +63,21 @@ export function EyeSwipeKeyboard({
   const candidateH = geo.candidateBar.height;
   const textTop = prompt ? 28 : 8;
   const textH = Math.max(28, geo.actionStrip.y - textTop - 6);
+  const inAccuracy =
+    accuracyPhase != null &&
+    accuracyPhase !== "idle" &&
+    accuracyPhase !== "done";
 
   return (
     <div
       className="eye-swipe-root"
+      data-plane-origin={`${originLeft},${originTop}`}
       style={{
         position: "fixed",
-        inset: 0,
+        left: originLeft,
+        top: originTop,
+        width: layoutWidth,
+        height: layoutHeight,
         zIndex: 10000,
         background:
           "linear-gradient(180deg, #1a1f2a 0%, #12151c 40%, #0d1016 100%)",
@@ -147,6 +172,8 @@ export function EyeSwipeKeyboard({
 
       {geo.keys.map((k) => {
         const active = dwellTargetId === k.id;
+        const accuracyHit =
+          inAccuracy && accuracyTargetKeyId === k.id;
         return (
           <div
             key={k.id}
@@ -157,10 +184,14 @@ export function EyeSwipeKeyboard({
               width: k.width,
               height: k.height,
               borderRadius: 10,
-              background: active
-                ? "rgba(160,190,240,0.28)"
-                : "rgba(255,255,255,0.08)",
-              border: "1px solid rgba(255,255,255,0.16)",
+              background: accuracyHit
+                ? "rgba(220,160,100,0.35)"
+                : active
+                  ? "rgba(160,190,240,0.28)"
+                  : "rgba(255,255,255,0.08)",
+              border: accuracyHit
+                ? "2px solid rgba(240,200,120,0.9)"
+                : "1px solid rgba(255,255,255,0.16)",
               display: "flex",
               alignItems: "center",
               justifyContent: "center",
@@ -199,8 +230,53 @@ export function EyeSwipeKeyboard({
         </div>
       ) : null}
 
+      {accuracyTargetPx && inAccuracy ? (
+        <div
+          data-accuracy-target
+          style={{
+            position: "absolute",
+            left: accuracyTargetPx.x - 14,
+            top: accuracyTargetPx.y - 14,
+            width: 28,
+            height: 28,
+            borderRadius: "50%",
+            border: "2px solid rgba(240,200,120,0.95)",
+            boxShadow: "0 0 0 6px rgba(240,200,120,0.2)",
+            pointerEvents: "none",
+          }}
+        />
+      ) : null}
+
+      {accuracyResults.length > 0 ? (
+        <div
+          data-accuracy-results
+          style={{
+            position: "absolute",
+            right: 16,
+            top: 56,
+            fontSize: 12,
+            opacity: 0.85,
+            textAlign: "right",
+            lineHeight: 1.45,
+          }}
+        >
+          {accuracyResults.map((r) => (
+            <div key={r.keyId}>
+              {r.keyId.toUpperCase()}: dx {r.dxDeg.toFixed(2)}° dy{" "}
+              {r.dyDeg.toFixed(2)}° ({r.errDeg.toFixed(2)}°)
+            </div>
+          ))}
+          {accuracyMedianDeg != null ? (
+            <div style={{ marginTop: 4, fontWeight: 600 }}>
+              median {accuracyMedianDeg.toFixed(2)}°
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
       {showGazeDot && gazePx ? (
         <div
+          data-gaze-dot
           style={{
             position: "absolute",
             left: gazePx.x - 6,
@@ -220,7 +296,7 @@ export function EyeSwipeKeyboard({
           style={{
             position: "absolute",
             left: 16,
-            bottom: 8,
+            bottom: 48,
             fontSize: 12,
             opacity: 0.55,
           }}

@@ -1,13 +1,26 @@
 /**
- * Gaze delivery path (Task 05.3a): ordered queue, non-blocking decode.
+ * Gaze delivery path (Task 05.3a) + diagnostics/accuracy (05.3g).
  */
 import { describe, expect, it } from "vitest";
 import { EyeSwipeSession } from "./eyeSwipeSession";
 import { computeKeyboardGeometryPx } from "./keyboardLayout";
 import type { PhysicalDisplayConfig } from "../gaze/physicalDisplayGeometry";
+import {
+  SPIKE_VALIDATION_RECORD_MS,
+  SPIKE_VALIDATION_SETTLE_MS,
+} from "../gaze/webEyeTrackSpikeTargets";
 
-function makeSession(mode: "free" | "typing_test" = "free") {
-  const plane = { left: 0, top: 0, width: 1000, height: 800 };
+function makeSession(
+  mode: "free" | "typing_test" = "free",
+  overrides: {
+    viewportWidth?: number;
+    viewportHeight?: number;
+    plane?: { left: number; top: number; width: number; height: number };
+    skipAccuracyCheck?: boolean;
+    wetRefitValidationMedianDeg?: number | null;
+  } = {},
+) {
+  const plane = overrides.plane ?? { left: 0, top: 0, width: 1000, height: 800 };
   const physical: PhysicalDisplayConfig = {
     widthMm: 345,
     heightMm: 215,
@@ -15,12 +28,14 @@ function makeSession(mode: "free" | "typing_test" = "free") {
     confirmed: true,
   };
   return new EyeSwipeSession({
-    viewportWidth: 1000,
-    viewportHeight: 800,
+    viewportWidth: overrides.viewportWidth ?? plane.width,
+    viewportHeight: overrides.viewportHeight ?? plane.height,
     plane,
     physical,
     mode,
     appGitSha: "test",
+    skipAccuracyCheck: overrides.skipAccuracyCheck ?? true,
+    wetRefitValidationMedianDeg: overrides.wetRefitValidationMedianDeg ?? null,
     ctx: {
       quality: "unsupported",
       mmPerPxX: null,
@@ -134,6 +149,97 @@ describe("EyeSwipeSession gaze queue (05.3a)", () => {
     releaseDecode();
     await new Promise((r) => setTimeout(r, 20));
     expect(session.isDecodeInFlight()).toBe(false);
+    session.dispose();
+  });
+});
+
+describe("EyeSwipeSession diagnostics (05.3g)", () => {
+  it("maps fake engine plane-norm points so gaze dot and hit-test match key centres", () => {
+    const session = makeSession();
+    const geo = computeKeyboardGeometryPx(1000, 800);
+    const g = geo.letters.find((k) => k.id === "g")!;
+    const planeNorm = { x: g.cx / 1000, y: g.cy / 800 };
+    // Warm the 5-sample median.
+    for (let i = 0; i < 8; i += 1) {
+      session.pushGazePoint({
+        tMs: i * 30,
+        planeNorm,
+        facePresent: true,
+      });
+    }
+    const ui = session.getUiState();
+    expect(ui.gazePx).not.toBeNull();
+    expect(ui.gazePx!.x).toBeCloseTo(g.cx, 0);
+    expect(ui.gazePx!.y).toBeCloseTo(g.cy, 0);
+    expect(ui.diagnostics.keyUnderGaze).toBe("g");
+    expect(ui.diagnostics.planeNorm).toEqual(planeNorm);
+    session.dispose();
+  });
+
+  it("flags geometry mismatch when viewport differs from the calibration plane", () => {
+    const session = makeSession("free", {
+      plane: { left: 12, top: 8, width: 1100, height: 700 },
+      viewportWidth: 1280,
+      viewportHeight: 800,
+    });
+    const report = session.getGeometryAlign();
+    expect(report.mismatch).toBe(true);
+    expect(session.getUiState().diagnostics.geometry.mismatch).toBe(true);
+    // Mapping still uses plane size (local origin).
+    expect(report.localPlane).toEqual({
+      left: 0,
+      top: 0,
+      width: 1100,
+      height: 700,
+    });
+    session.dispose();
+  });
+
+  it("computes in-keyboard accuracy offsets for G/Q/M", () => {
+    const session = makeSession("typing_test", {
+      skipAccuracyCheck: false,
+      wetRefitValidationMedianDeg: 1.25,
+    });
+    expect(session.getUiState().phase).toBe("accuracy_check");
+    const geo = computeKeyboardGeometryPx(1000, 800);
+    const targets = ["g", "q", "m"] as const;
+    let t = 0;
+    for (const id of targets) {
+      const key = geo.letters.find((k) => k.id === id)!;
+      const biased = {
+        x: (key.cx + 10) / 1000,
+        y: (key.cy - 5) / 800,
+      };
+      session.confirmAccuracySpace(t);
+      // Advance past settle, then stream record-window samples.
+      t += SPIKE_VALIDATION_SETTLE_MS + 1;
+      const end = t + SPIKE_VALIDATION_RECORD_MS;
+      while (t <= end) {
+        session.pushGazePoint({
+          tMs: t,
+          planeNorm: biased,
+          facePresent: true,
+        });
+        t += 30;
+      }
+      // Ensure the finish threshold sample is delivered even if the loop stepped past.
+      session.pushGazePoint({
+        tMs: t,
+        planeNorm: biased,
+        facePresent: true,
+      });
+      t += 30;
+    }
+    const ui = session.getUiState();
+    expect(ui.phase).toBe("keyboard");
+    const bundle = session.buildTypingTestBundle()!;
+    expect(bundle.session.keyboardAccuracyTargets).toHaveLength(3);
+    expect(bundle.session.keyboardAccuracyMedianDeg).not.toBeNull();
+    expect(bundle.session.wetRefitValidationMedianDeg).toBe(1.25);
+    expect(bundle.session.geometryMismatch).toBe(false);
+    for (const row of bundle.session.keyboardAccuracyTargets) {
+      expect(Math.abs(row.dxDeg)).toBeGreaterThan(0);
+    }
     session.dispose();
   });
 });

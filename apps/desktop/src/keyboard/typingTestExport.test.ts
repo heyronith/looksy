@@ -46,6 +46,14 @@ function sampleBundle(): TypingTestBundle {
       completedEnds: 7,
       failedGestures: 2,
       accidentalSplits: 1,
+      wetRefitValidationMedianDeg: 1.2,
+      keyboardAccuracyTargets: [
+        { keyId: "g", dxDeg: 0.1, dyDeg: -0.2, errDeg: 0.22 },
+        { keyId: "q", dxDeg: 0.0, dyDeg: 0.1, errDeg: 0.1 },
+        { keyId: "m", dxDeg: -0.1, dyDeg: 0.0, errDeg: 0.1 },
+      ],
+      keyboardAccuracyMedianDeg: 0.1,
+      geometryMismatch: false,
     },
   };
 }

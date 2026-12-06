@@ -43,3 +43,9 @@ export {
 export { EyeSwipeSession } from "./eyeSwipeSession";
 export { EyeSwipeHost } from "./EyeSwipeHost";
 export { EyeSwipeKeyboard } from "./EyeSwipeKeyboard";
+export { alignKeyboardGeometry, GEOMETRY_MISMATCH_PX } from "./geometryAlign";
+export {
+  ACCURACY_TARGET_KEYS,
+  KeyboardAccuracyCheck,
+  computeAccuracyOffset,
+} from "./accuracyCheck";
