@@ -6,6 +6,13 @@ export {
   rectsOverlap,
 } from "./keyboardLayout";
 export { INTERACTION } from "./interactionConstants";
+export { MovingMedian2D } from "./gazeMedian";
+export {
+  generateRealisticGaze,
+  keyWaypoint,
+  padWaypoint,
+  SYNTH_SAMPLE_HZ,
+} from "./syntheticGaze";
 export {
   letterKeyCentresFromGeometry,
   planeNormToDegrees,

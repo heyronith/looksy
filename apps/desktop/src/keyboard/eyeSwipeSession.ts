@@ -268,10 +268,16 @@ export class EyeSwipeSession {
       facePresent: options.facePresent,
     };
 
+    // Reverse-crossing updates the moving median; candidates use smoothed px.
+    const events = this.reverse.step(this.geo, sample);
+    for (const e of events) {
+      this.handleEvent(e, options.tMs);
+    }
+    const sm = this.reverse.getSmoothedGazePx();
     for (const e of this.candidateMachine.step({
       tMs: options.tMs,
-      xPx: px.x,
-      yPx: px.y,
+      xPx: sm.x,
+      yPx: sm.y,
       slots: this.candidateSlots().filter((s) => s.word),
     })) {
       if (e.type === "replace") {
@@ -282,11 +288,6 @@ export class EyeSwipeSession {
           ...this.candidates.filter((w) => w !== e.word),
         ].slice(0, 3);
       }
-    }
-
-    const events = this.reverse.step(this.geo, sample);
-    for (const e of events) {
-      this.handleEvent(e, options.tMs);
     }
     this.samplesProcessed += 1;
     this.sampleProcessedHook?.(options.tMs);

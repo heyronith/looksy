@@ -1,6 +1,6 @@
 /**
  * Candidate-bar replacement: gaze a non-top1 candidate ≥ 400 ms to swap the
- * last inserted word (Task 05.3).
+ * last inserted word (Task 05.3 / 05.3c dwell grace).
  */
 
 import { INTERACTION } from "./interactionConstants";
@@ -8,7 +8,6 @@ import { INTERACTION } from "./interactionConstants";
 export type CandidateSlot = {
   index: 0 | 1 | 2;
   word: string;
-  /** CSS px bounds of the candidate chip. */
   x: number;
   y: number;
   width: number;
@@ -28,10 +27,6 @@ function hit(slot: CandidateSlot, x: number, y: number): boolean {
   );
 }
 
-/**
- * Replace the trailing word in `text` (including optional trailing space)
- * with `word` + space.
- */
 export function replaceLastInsertedWord(text: string, word: string): string {
   const trimmedEnd = text.replace(/\s+$/, "");
   const idx = trimmedEnd.lastIndexOf(" ");
@@ -42,10 +37,12 @@ export function replaceLastInsertedWord(text: string, word: string): string {
 export class CandidateReplaceMachine {
   private dwellIndex: number | null = null;
   private dwellStartedAtMs: number | null = null;
+  private offSinceMs: number | null = null;
 
   reset(): void {
     this.dwellIndex = null;
     this.dwellStartedAtMs = null;
+    this.offSinceMs = null;
   }
 
   step(options: {
@@ -57,16 +54,29 @@ export class CandidateReplaceMachine {
     const { tMs, xPx, yPx, slots } = options;
     const events: CandidateReplaceEvent[] = [];
     const hitSlot = slots.find((s) => hit(s, xPx, yPx)) ?? null;
-    // Only non-top1 candidates replace.
-    if (!hitSlot || hitSlot.index === 0) {
+    const eligible = hitSlot && hitSlot.index !== 0 ? hitSlot : null;
+
+    if (!eligible) {
+      if (this.dwellIndex != null) {
+        if (this.offSinceMs == null) this.offSinceMs = tMs;
+        if (
+          tMs - this.offSinceMs <=
+          INTERACTION.dwellOffTargetGraceMs
+        ) {
+          return events;
+        }
+      }
       this.dwellIndex = null;
       this.dwellStartedAtMs = null;
+      this.offSinceMs = null;
       return events;
     }
-    if (this.dwellIndex !== hitSlot.index) {
-      this.dwellIndex = hitSlot.index;
+
+    this.offSinceMs = null;
+    if (this.dwellIndex !== eligible.index) {
+      this.dwellIndex = eligible.index;
       this.dwellStartedAtMs = tMs;
-      events.push({ type: "progress", index: hitSlot.index, progress: 0 });
+      events.push({ type: "progress", index: eligible.index, progress: 0 });
       return events;
     }
     if (this.dwellStartedAtMs == null) return events;
@@ -74,12 +84,12 @@ export class CandidateReplaceMachine {
       1,
       (tMs - this.dwellStartedAtMs) / INTERACTION.candidateReplaceDwellMs,
     );
-    events.push({ type: "progress", index: hitSlot.index, progress });
+    events.push({ type: "progress", index: eligible.index, progress });
     if (progress >= 1) {
       events.push({
         type: "replace",
-        index: hitSlot.index,
-        word: hitSlot.word,
+        index: eligible.index,
+        word: eligible.word,
       });
       this.dwellIndex = null;
       this.dwellStartedAtMs = null;

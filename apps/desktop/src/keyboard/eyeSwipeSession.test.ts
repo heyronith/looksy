@@ -42,28 +42,23 @@ function reverseCross(
     x: x / plane.width,
     y: y / plane.height,
   });
-  for (let i = 0; i < 12; i += 1) {
-    t += 30;
-    session.pushGazePoint({
-      tMs: t,
-      planeNorm: toNorm(key.cx, key.cy),
-      facePresent: true,
-    });
-  }
+  const hold = (x: number, y: number, ms: number) => {
+    const end = t + ms;
+    while (t < end) {
+      t += 30;
+      session.pushGazePoint({
+        tMs: t,
+        planeNorm: toNorm(x, y),
+        facePresent: true,
+      });
+    }
+  };
+  // Settle median + dwell (≥250 ms) + off-target grace when changing keys.
+  hold(key.cx, key.cy, 700);
   const pad = session.getUiState().pad;
   expect(pad).not.toBeNull();
-  t += 20;
-  session.pushGazePoint({
-    tMs: t,
-    planeNorm: toNorm(pad!.cx, pad!.cy),
-    facePresent: true,
-  });
-  t += 40;
-  session.pushGazePoint({
-    tMs: t,
-    planeNorm: toNorm(key.cx, key.cy),
-    facePresent: true,
-  });
+  hold(pad!.cx, pad!.cy, 220);
+  hold(key.cx, key.cy, 200);
   return t;
 }
 
