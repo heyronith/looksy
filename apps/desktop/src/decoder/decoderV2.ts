@@ -48,9 +48,10 @@ export class DecoderV2 {
   }
 
   /**
-   * Decode a gaze trace. Optional overrides (Task 05.6):
+   * Decode a gaze trace. Optional overrides (Task 05.6 / 05.6a):
    * - `alignSigmaDeg` replaces DP σ while keeping the rest of v2_30 / shape term
-   * - `fixationBiasDeg` subtracts a fixed (dx, dy) before alignment (no refine)
+   * - `fixationBiasDeg` subtracts a fixed (dx, dy) first; per-word refineBias
+   *   then runs on the bias-subtracted fixations (same as the default path)
    */
   decodeTrace(
     trace: GazeTrace,
@@ -63,16 +64,25 @@ export class DecoderV2 {
     // Widened v1 prune: best `v1_pool` by geometric score.
     const v1 = this.shark.decodeTrace(trace, p.v1_pool);
     if (!v1.length) return [];
-    const fixations = detectFixationsFromTrace(trace, {
+    const rawFixations = detectFixationsFromTrace(trace, {
       minDurationMs: p.min_duration_ms,
       dispersionDeg: p.dispersion_deg,
       smoothSamples: p.smooth_samples,
     });
+    const fixedBias = options?.fixationBiasDeg;
+    // Task 05.6a: subtract measured bias, then refine per word as usual.
+    const fixations =
+      fixedBias == null
+        ? rawFixations
+        : rawFixations.map((f) => ({
+            ...f,
+            x_deg: f.x_deg - fixedBias[0],
+            y_deg: f.y_deg - fixedBias[1],
+          }));
     const alignParams =
       options?.alignSigmaDeg != null
         ? { ...p.align, sigma_deg: options.alignSigmaDeg }
         : p.align;
-    const fixedBias = options?.fixationBiasDeg;
     const scored: DecoderV2Candidate[] = [];
     for (const c of v1) {
       const nlp = -this.lexicon.logProb(c.word);
@@ -86,8 +96,7 @@ export class DecoderV2 {
       } else {
         const ar = alignWord(fixations, c.word, this.keys, {
           params: alignParams,
-          refineBias: fixedBias == null,
-          bias: fixedBias,
+          refineBias: true,
           keyXY: this.keyXY(c.word),
         });
         // Length-normalize so under-detection does not prefer short words.
