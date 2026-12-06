@@ -28,11 +28,12 @@ function fmt(n: number | null | undefined, digits = 1): string {
 
 function rowLine(r: EngineBenchmarkRow): string {
   if (r.error) return `${r.configId} ERROR ${r.error}`;
+  const target = r.meetsTarget ? "PASS target" : "below target";
   return [
-    `${r.configId} delegate=${r.delegateUsed ?? "?"} worker=${r.worker ? "yes" : "no"}`,
+    `${r.configId} delegate=${r.delegateUsed ?? "?"} worker=${r.worker ? "yes" : "no"} · ${target}`,
     `  e2e med/p95 ${fmt(r.endToEnd.medianMs)}/${fmt(r.endToEnd.p95Ms)} ms · fps ${fmt(r.effectiveOutputFps, 1)}`,
     `  mp ${fmt(r.stages.mediapipe.medianMs)} · wet ${fmt(r.stages.wet.medianMs)} · grab ${fmt(r.stages.frameGrab.medianMs)}`,
-    `  drops ${r.droppedFrames} · longTasks>50ms ${r.longTasksOver50ms} · faceOpen ${fmt(r.faceDetectedFraction * 100, 0)}%`,
+    `  drops ${r.droppedFrames} · busy ${r.droppedBusy} · longTasks>50ms ${r.longTasksOver50ms} · faceOpen ${fmt(r.faceDetectedFraction * 100, 0)}%`,
     r.workerFailureReason ? `  workerFail: ${r.workerFailureReason}` : null,
   ]
     .filter(Boolean)
@@ -71,11 +72,11 @@ export function EngineBenchmarkPanel({
   return (
     <section className="diagnostics-panel" aria-labelledby="engine-bench-heading">
       <h3 id="engine-bench-heading" className="subheading">
-        Engine benchmark (Task 04.3)
+        Engine benchmark (Task 04.3a)
       </h3>
       <p className="panel-copy">
-        Runs C0–C5 for 15 s each (~2 min) with your face in view. No calibration.
-        Keep looking toward the camera.
+        Runs C4 → C6 → C7 for 15 s each (~45 s) with your face in view. Target:
+        effective fps ≥ 28 and end-to-end p95 ≤ 66 ms.
       </p>
       {workerNote ? <p className="panel-copy warn">{workerNote}</p> : null}
       <div className="button-row">
@@ -100,7 +101,7 @@ export function EngineBenchmarkPanel({
       {bundle ? (
         <pre className="accuracy-report" aria-label="Engine benchmark results">
           {[
-            `bestMain=${bundle.bestMainConfigId ?? "—"} · sha ${bundle.appGitSha}`,
+            `target fps≥${bundle.target.minEffectiveFps} e2e_p95≤${bundle.target.maxEndToEndP95Ms}ms · sha ${bundle.appGitSha}`,
             ...bundle.rows.map(rowLine),
           ].join("\n\n")}
         </pre>

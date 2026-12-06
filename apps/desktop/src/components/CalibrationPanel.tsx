@@ -9,11 +9,17 @@ import { WebEyeTrackSpikePanel } from "./WebEyeTrackSpikePanel";
 import { EngineBenchmarkPanel } from "./EngineBenchmarkPanel";
 import {
   ENGINE_BENCHMARK_SUITE,
+  GazeEngine,
+  QUICK_CHECK_ENGINE_CONFIGS,
   isWorkerSupported,
   runEngineBenchmarkSuite,
   type EngineBenchmarkBundle,
   type EngineBenchmarkConfigId,
 } from "../gaze/engine";
+import {
+  gazeEnginePointToGazeResult,
+  makeGazeEngineWetBridge,
+} from "../gaze/engine/gazeEngineBridge";
 import {
   CalibrationSession,
   type SessionSnapshot,
@@ -337,6 +343,8 @@ export function CalibrationPanel({
       appGitSha: import.meta.env.VITE_GIT_SHA ?? "unknown",
     }),
   );
+  const gazeEngineRef = useRef<GazeEngine | null>(null);
+  const quickCheckActiveRef = useRef(false);
   const fullscreenTransitionRef = useRef<FullscreenTransitionController | null>(
     null,
   );
@@ -355,7 +363,7 @@ export function CalibrationPanel({
     useState(false);
   const [runMode, setRunMode] = useState<RunMode>("calibration");
   const [selectedEngineConfigId, setSelectedEngineConfigId] =
-    useState<EngineBenchmarkConfigId>("C1");
+    useState<EngineBenchmarkConfigId>("C4");
   const [engineBenchBundle, setEngineBenchBundle] =
     useState<EngineBenchmarkBundle | null>(null);
   const [engineBenchRunning, setEngineBenchRunning] = useState(false);
@@ -363,8 +371,8 @@ export function CalibrationPanel({
   const [engineWorkerNote] = useState<string | null>(() => {
     const w = isWorkerSupported();
     return w.ok
-      ? null
-      : `Worker path unavailable in this WebView: ${w.reason}. C5 will fall back to main thread.`;
+      ? "C7 uses a WebEyeTrack-only module worker (MediaPipe stays on main). If init fails, the exact reason is recorded and C7 falls back to main-thread WET."
+      : `WET worker unavailable in this WebView: ${w.reason}. C7 will fall back to main thread.`;
   });
   const [physicalDisplay, setPhysicalDisplay] = useState<PhysicalDisplayConfig>(
     {
@@ -539,10 +547,15 @@ export function CalibrationPanel({
       if (isWetSpikeOverlayActive(phase)) {
         fullscreenTransitionRef.current?.requestCancel();
         setWetSpikeSession(wetSpikeRef.current.cancel());
+        quickCheckActiveRef.current = false;
+        trackingApi?.setLandmarkerPaused(false);
+        const eng = gazeEngineRef.current;
+        gazeEngineRef.current = null;
+        if (eng) void eng.dispose();
         void terminalFullscreenRestore();
       }
     }
-  }, [trackingState, runMode]);
+  }, [trackingState, runMode, trackingApi]);
 
   useEffect(() => {
     const audit = auditRef.current;
@@ -730,13 +743,57 @@ export function CalibrationPanel({
   }, [runMode]);
 
   useEffect(() => {
+    // Drift/legacy use TrackingController capture; quick-check uses GazeEngine (no capture).
     const wetActive =
-      runMode === "wetspike" && isWetSpikeOverlayActive(wetSpikeSession.phase);
+      runMode === "wetspike" &&
+      isWetSpikeOverlayActive(wetSpikeSession.phase) &&
+      !quickCheckActiveRef.current;
     trackingApi?.setCaptureMode(wetActive);
     return () => {
       trackingApi?.setCaptureMode(false);
     };
   }, [runMode, wetSpikeSession.phase, trackingApi]);
+
+  // Quick-check: drive GazeEngine from the live video (MediaPipe paused on TrackingController).
+  useEffect(() => {
+    if (runMode !== "wetspike" || !quickCheckActiveRef.current) return;
+    const video = trackingVideoEl;
+    const engine = gazeEngineRef.current;
+    if (!video || !engine) return;
+    let cancelled = false;
+    const dummyFrame = new ImageData(1, 1);
+    const loop = () => {
+      if (cancelled) return;
+      void (async () => {
+        const phase = wetSpikeRef.current.getSnapshot().phase;
+        if (!wetSpikeAcceptsFrames(phase)) {
+          if (!cancelled) requestAnimationFrame(loop);
+          return;
+        }
+        const point = await engine.processVideoFrame(video, performance.now());
+        if (cancelled) return;
+        if (point?.wet && point.gazeState !== "no_face") {
+          const precomputed = gazeEnginePointToGazeResult(point);
+          if (precomputed) {
+            const snap = await wetSpikeRef.current.ingest({
+              frame: dummyFrame,
+              features: point.features ?? null,
+              result: null,
+              timestampMs: point.frameTimestampMs,
+              precomputedWet: precomputed,
+            });
+            if (snap && !cancelled) setWetSpikeSession(snap);
+          }
+        }
+        if (!cancelled) requestAnimationFrame(loop);
+      })();
+    };
+    const id = requestAnimationFrame(loop);
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(id);
+    };
+  }, [runMode, trackingVideoEl, wetSpikeSession.phase]);
 
   const ingestFrame = useEffectEvent((frame: FaceFeaturesV1 | null) => {
     if (runMode === "audit") {
@@ -769,6 +826,8 @@ export function CalibrationPanel({
       return;
     }
     if (runMode === "wetspike") {
+      // Quick-check uses GazeEngine RAF loop (landmarker paused) — skip capture path.
+      if (quickCheckActiveRef.current) return;
       const phase = wetSpikeRef.current.getSnapshot().phase;
       if (!wetSpikeAcceptsFrames(phase)) {
         return;
@@ -1042,12 +1101,20 @@ export function CalibrationPanel({
 
   function applySelectedEngineConfigToTracking(): void {
     const named =
-      ENGINE_BENCHMARK_SUITE.find((c) => c.id === selectedEngineConfigId) ??
+      QUICK_CHECK_ENGINE_CONFIGS.find((c) => c.id === selectedEngineConfigId) ??
       ENGINE_BENCHMARK_SUITE[0]!;
     trackingApi?.setInferenceIntervalMs(named.config.inferenceIntervalMs);
     trackingApi?.setMediapipeDownscale(
       named.config.mediapipeInput === "downscale_640x360",
     );
+  }
+
+  async function disposeGazeEngine(): Promise<void> {
+    quickCheckActiveRef.current = false;
+    trackingApi?.setLandmarkerPaused(false);
+    const eng = gazeEngineRef.current;
+    gazeEngineRef.current = null;
+    if (eng) await eng.dispose();
   }
 
   function onStartWetSpike(protocolKind: "drift" | "legacy" | "quick" = "drift") {
@@ -1123,7 +1190,40 @@ export function CalibrationPanel({
           frozen,
         });
         applySelectedEngineConfigToTracking();
-        trackingApi?.setCaptureMode(true);
+
+        if (protocolKind === "quick") {
+          const named =
+            QUICK_CHECK_ENGINE_CONFIGS.find(
+              (c) => c.id === selectedEngineConfigId,
+            ) ?? ENGINE_BENCHMARK_SUITE[0]!;
+          await disposeGazeEngine();
+          const engine = new GazeEngine({ config: named.config });
+          const status = await engine.init();
+          gazeEngineRef.current = engine;
+          quickCheckActiveRef.current = true;
+          trackingApi?.setLandmarkerPaused(true);
+          trackingApi?.setCaptureMode(false);
+          wetSpikeRef.current = new WebEyeTrackSpikeSession({
+            nowMs: monotonicNow,
+            appGitSha: import.meta.env.VITE_GIT_SHA ?? "unknown",
+            protocolKind: "quick",
+            createEngine: async () => makeGazeEngineWetBridge(engine),
+          });
+          setSaveNote(
+            `Quick check on ${named.id} (delegate=${status.delegateUsed}` +
+              `${status.workerActive ? ", wet-worker" : ""}` +
+              `${named.config.cropReadback ? ", crop" : ""})`,
+          );
+        } else {
+          await disposeGazeEngine();
+          trackingApi?.setCaptureMode(true);
+          wetSpikeRef.current = new WebEyeTrackSpikeSession({
+            nowMs: monotonicNow,
+            appGitSha: import.meta.env.VITE_GIT_SHA ?? "unknown",
+            protocolKind,
+          });
+        }
+
         const snap = await wetSpikeRef.current.loadAndStart({
           seed: Date.now() >>> 0,
           maxPoints: SPIKE_MAX_POINTS,
@@ -1138,12 +1238,14 @@ export function CalibrationPanel({
         setWetSpikeSession(snap);
         if (snap.phase === "cancelled") {
           trackingApi?.setCaptureMode(false);
+          await disposeGazeEngine();
           setSaveNote(snap.lastErrorMessage ?? snap.message);
           await restoreFeasibilityWindow();
         }
         refreshSession();
       } catch (err) {
         trackingApi?.setCaptureMode(false);
+        await disposeGazeEngine();
         const msg = (err instanceof Error ? err.message : String(err)).slice(0, 200);
         setWetSpikeSession(wetSpikeRef.current.getSnapshot());
         setSaveNote(msg);
@@ -1170,6 +1272,7 @@ export function CalibrationPanel({
       fullscreenTransitionRef.current?.requestCancel();
       wetSpikeRef.current.cancel();
       trackingApi?.setCaptureMode(false);
+      void disposeGazeEngine();
       void restoreFeasibilityWindow();
     } else {
       sessionRef.current.cancel();
@@ -1720,7 +1823,7 @@ export function CalibrationPanel({
               setSelectedEngineConfigId(e.target.value as EngineBenchmarkConfigId)
             }
           >
-            {ENGINE_BENCHMARK_SUITE.map((c) => (
+            {QUICK_CHECK_ENGINE_CONFIGS.map((c) => (
               <option key={c.id} value={c.id}>
                 {c.id}
               </option>
@@ -1904,10 +2007,10 @@ export function CalibrationPanel({
                 },
               });
               setEngineBenchBundle(bundle);
-              const c5 = bundle.rows.find((r) => r.configId === "C5");
-              if (c5?.workerFailureReason) {
+              const c7 = bundle.rows.find((r) => r.configId === "C7");
+              if (c7?.workerFailureReason) {
                 setEngineBenchProgress(
-                  `Done. Worker path did not stay active: ${c5.workerFailureReason}`,
+                  `Done. WET worker did not stay active: ${c7.workerFailureReason}`,
                 );
               } else {
                 setEngineBenchProgress("Done.");

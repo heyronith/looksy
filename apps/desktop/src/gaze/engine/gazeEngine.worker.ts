@@ -1,192 +1,97 @@
 /**
- * Module worker for GazeEngine (Task 04.3).
- *
- * Runs MediaPipe + TF.js against OffscreenCanvas when the host WebView allows it.
- * On any init/runtime failure the host falls back to the main thread and records
- * the exact reason — this file must not assume GPU or DOM Canvas exist.
+ * WebEyeTrack-only MODULE worker (Task 04.3a).
+ * No MediaPipe / tasks-vision — avoids importScripts in module workers.
  */
 
 /// <reference lib="webworker" />
 
-import type { HostToWorker, WorkerToHost } from "./workerProtocol";
+import type { FaceLandmarkerResult } from "@mediapipe/tasks-vision";
+import type {
+  HostToWorker,
+  WorkerToHost,
+  WetWorkerStepRequest,
+} from "./workerProtocol";
+import { applyAffine2x3Flat } from "../webEyeTrackSpikeRefit";
 
 declare const self: DedicatedWorkerGlobalScope;
 
-let landmarker: {
-  detectForVideo: (
-    source: OffscreenCanvas,
-    timestamp: number,
-  ) => { faceLandmarks?: Array<Array<{ x: number; y: number }>> };
-  close: () => void;
-} | null = null;
-let delegateUsed: "CPU" | "GPU" | null = null;
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 let wet: any = null;
 
-function post(msg: WorkerToHost): void {
-  self.postMessage(msg);
+function post(msg: WorkerToHost, transfer?: Transferable[]): void {
+  self.postMessage(msg, transfer ?? []);
 }
 
-async function handleInit(msg: Extract<HostToWorker, { type: "init" }>): Promise<void> {
+function toFaceResult(face: WetWorkerStepRequest["face"]): FaceLandmarkerResult {
+  return {
+    faceLandmarks: face.faceLandmarks,
+    facialTransformationMatrixes: face.facialTransformationMatrixes,
+    faceBlendshapes: face.faceBlendshapes ?? [],
+  } as FaceLandmarkerResult;
+}
+
+async function handleInit(
+  msg: Extract<HostToWorker, { type: "init" }>,
+): Promise<void> {
   try {
     if (typeof OffscreenCanvas === "undefined") {
-      throw new Error("OffscreenCanvas missing inside worker");
+      throw new Error("OffscreenCanvas missing inside WET worker");
     }
-    const visionMod = await import("@mediapipe/tasks-vision");
-    const vision = await visionMod.FilesetResolver.forVisionTasks(msg.mediapipeWasmBase);
-    const preferred = msg.config.delegate;
-    const tryCreate = async (delegate: "CPU" | "GPU") => {
-      landmarker = await visionMod.FaceLandmarker.createFromOptions(vision, {
-        baseOptions: {
-          modelAssetPath: msg.faceLandmarkerModel,
-          delegate,
-        },
-        runningMode: "VIDEO",
-        numFaces: 1,
-        outputFaceBlendshapes: true,
-        outputFacialTransformationMatrixes: true,
-      });
-      delegateUsed = delegate;
-    };
-    try {
-      await tryCreate(preferred);
-    } catch {
-      if (preferred === "GPU") await tryCreate("CPU");
-      else throw new Error("MediaPipe CPU init failed in worker");
-    }
-
-    // Probe OffscreenCanvas detect once (1×1) — some WebViews accept create but fail detect.
-    const probe = new OffscreenCanvas(64, 64);
-    const pctx = probe.getContext("2d");
-    if (!pctx) throw new Error("OffscreenCanvas 2d context unavailable in worker");
-    pctx.fillStyle = "#000";
-    pctx.fillRect(0, 0, 64, 64);
-    try {
-      landmarker!.detectForVideo(probe, 1);
-    } catch (err) {
-      throw new Error(
-        `MediaPipe detectForVideo(OffscreenCanvas) failed in worker: ${
-          err instanceof Error ? err.message : String(err)
-        }`,
-      );
-    }
-
     const wetMod = await import("../../vendor/webeyetrack/WebEyeTrack");
-    const wetInstance = new wetMod.default(9);
-    wet = wetInstance;
-    // TF.js WebGL often needs a canvas; OffscreenCanvas may or may not work in Tauri WKWebView.
-    try {
-      await wetInstance.initialize(msg.blazeGazeModelPath);
-    } catch (err) {
-      throw new Error(
-        `WebEyeTrack/TF.js init failed in worker (often missing WebGL on OffscreenCanvas in Tauri WebView): ${
-          err instanceof Error ? err.message : String(err)
-        }`,
-      );
-    }
-
+    wet = new wetMod.default(9);
+    await wet.initialize(msg.blazeGazeModelPath);
     post({
       type: "init_result",
       requestId: msg.requestId,
       ok: true,
-      delegateUsed,
+      backend: wet.backend,
       error: null,
     });
   } catch (err) {
-    landmarker?.close();
-    landmarker = null;
-    wet?.dispose();
+    wet?.dispose?.();
     wet = null;
     post({
       type: "init_result",
       requestId: msg.requestId,
       ok: false,
-      delegateUsed: null,
+      backend: null,
       error: err instanceof Error ? err.message : String(err),
     });
   }
 }
 
-async function handleFrame(
-  msg: Extract<HostToWorker, { type: "frame" }>,
-): Promise<void> {
+async function handleStep(msg: WetWorkerStepRequest): Promise<void> {
   const t0 = performance.now();
   try {
-    if (!landmarker || !wet) {
-      throw new Error("worker pipeline not initialized");
-    }
-    const bitmap = msg.bitmap;
-    const fullW = bitmap.width;
-    const fullH = bitmap.height;
-    const full = new OffscreenCanvas(fullW, fullH);
-    const fctx = full.getContext("2d", { willReadFrequently: true });
-    if (!fctx) throw new Error("full OffscreenCanvas 2d failed");
-    const tGrab0 = performance.now();
-    fctx.drawImage(bitmap, 0, 0);
-    bitmap.close();
-    const imageData = fctx.getImageData(0, 0, fullW, fullH);
-    const frameGrab = performance.now() - tGrab0;
-
-    let detectCanvas: OffscreenCanvas = full;
-    if (msg.mediapipeInput === "downscale_640x360") {
-      const scale = Math.min(640 / fullW, 360 / fullH, 1);
-      const dw = Math.max(1, Math.round(fullW * scale));
-      const dh = Math.max(1, Math.round(fullH * scale));
-      detectCanvas = new OffscreenCanvas(dw, dh);
-      const dctx = detectCanvas.getContext("2d");
-      if (!dctx) throw new Error("detect OffscreenCanvas 2d failed");
-      dctx.drawImage(full, 0, 0, dw, dh);
-    }
-
-    const tMp0 = performance.now();
-    const result = landmarker.detectForVideo(detectCanvas, msg.frameTimestampMs);
-    const mediapipe = performance.now() - tMp0;
-
-    if (!result.faceLandmarks?.[0]?.length) {
-      post({
-        type: "frame_result",
-        requestId: msg.requestId,
-        ok: true,
-        point: {
-          frameTimestampMs: msg.frameTimestampMs,
-          emittedAtMs: performance.now(),
-          planeNorm: { x: 0.5, y: 0.5 },
-          planeNormRefit: { x: 0.5, y: 0.5 },
-          degrees: { xDeg: null, yDeg: null },
-          gazeState: "no_face",
-          timings: {
-            frameGrab,
-            mediapipe,
-            wet: 0,
-            refit: 0,
-            endToEnd: performance.now() - t0,
-          },
-        },
-        timings: null,
-        error: null,
-      });
-      return;
-    }
-
+    if (!wet) throw new Error("WET worker not initialized");
     const tWet0 = performance.now();
+    const imageData = new ImageData(
+      new Uint8ClampedArray(msg.pixels),
+      msg.cropWidth,
+      msg.cropHeight,
+    );
+    const result = toFaceResult(msg.face);
     const wetResult = await wet.stepWithLandmarks(
       imageData,
       result,
       msg.frameTimestampMs,
+      {
+        fullWidth: msg.fullWidth,
+        fullHeight: msg.fullHeight,
+        offsetX: msg.offsetX,
+        offsetY: msg.offsetY,
+      },
     );
     const wetMs = performance.now() - tWet0;
+
     const model = wetResult.normPogModel ?? wetResult.normPogRaw;
     const planeNorm = { x: model[0]! + 0.5, y: model[1]! + 0.5 };
-    let planeNormRefit = planeNorm;
     const tRefit0 = performance.now();
-    if (msg.wetRefitMatrix && msg.wetRefitMatrix.length >= 6) {
-      const m = msg.wetRefitMatrix;
-      planeNormRefit = {
-        x: m[0]! * planeNorm.x + m[1]! * planeNorm.y + m[2]!,
-        y: m[3]! * planeNorm.x + m[4]! * planeNorm.y + m[5]!,
-      };
-    }
+    const planeNormRefit = msg.wetRefitMatrix
+      ? applyAffine2x3Flat(msg.wetRefitMatrix, planeNorm)
+      : planeNorm;
     const refit = performance.now() - tRefit0;
+
     const gazeState =
       wetResult.gazeState === "open"
         ? "open"
@@ -194,40 +99,84 @@ async function handleFrame(
           ? "closed"
           : "closed";
 
-    post({
-      type: "frame_result",
-      requestId: msg.requestId,
-      ok: true,
-      point: {
-        frameTimestampMs: msg.frameTimestampMs,
-        emittedAtMs: performance.now(),
-        planeNorm,
-        planeNormRefit,
-        degrees: { xDeg: null, yDeg: null },
-        gazeState,
-        timings: {
-          frameGrab,
-          mediapipe,
-          wet: wetMs,
-          refit,
-          endToEnd: performance.now() - t0,
-        },
-      },
-      timings: null,
-      error: null,
-    });
-  } catch (err) {
-    try {
-      msg.bitmap.close();
-    } catch {
-      /* ignore */
+    const patch = wetResult.eyePatch as ImageData | undefined;
+    let eyePatchPixels: ArrayBuffer | undefined;
+    let eyePatchWidth: number | undefined;
+    let eyePatchHeight: number | undefined;
+    const transfer: Transferable[] = [];
+    if (patch?.data) {
+      eyePatchPixels = patch.data.buffer.slice(
+        patch.data.byteOffset,
+        patch.data.byteOffset + patch.data.byteLength,
+      );
+      eyePatchWidth = patch.width;
+      eyePatchHeight = patch.height;
+      transfer.push(eyePatchPixels);
     }
+
+    post(
+      {
+        type: "step_result",
+        requestId: msg.requestId,
+        ok: true,
+        point: {
+          frameTimestampMs: msg.frameTimestampMs,
+          emittedAtMs: performance.now(),
+          planeNorm,
+          planeNormRefit,
+          degrees: { xDeg: null, yDeg: null },
+          gazeState,
+          timings: {
+            frameGrab: 0,
+            mediapipe: 0,
+            wet: wetMs,
+            refit,
+            endToEnd: performance.now() - t0,
+          },
+        },
+        wetCompact: {
+          normPogModel: wetResult.normPogModel ?? wetResult.normPogRaw,
+          normPogRaw: wetResult.normPogRaw,
+          normPogKalman: wetResult.normPog,
+          headVector: wetResult.headVector,
+          faceOrigin3D: wetResult.faceOrigin3D,
+          eyePatchWidth,
+          eyePatchHeight,
+        },
+        eyePatchPixels,
+        timings: null,
+        error: null,
+      },
+      transfer,
+    );
+  } catch (err) {
     post({
-      type: "frame_result",
+      type: "step_result",
       requestId: msg.requestId,
       ok: false,
       point: null,
+      wetCompact: null,
       timings: null,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
+
+async function handleAdapt(
+  msg: Extract<HostToWorker, { type: "adapt" }>,
+): Promise<void> {
+  try {
+    if (!wet) throw new Error("WET worker not initialized");
+    const patches = msg.patches.map(
+      (p) => new ImageData(new Uint8ClampedArray(p.pixels), p.width, p.height),
+    );
+    await wet.adapt(patches, msg.headVectors, msg.faceOrigins3D, msg.targets);
+    post({ type: "adapt_result", requestId: msg.requestId, ok: true, error: null });
+  } catch (err) {
+    post({
+      type: "adapt_result",
+      requestId: msg.requestId,
+      ok: false,
       error: err instanceof Error ? err.message : String(err),
     });
   }
@@ -235,14 +184,11 @@ async function handleFrame(
 
 self.onmessage = (ev: MessageEvent<HostToWorker>) => {
   const msg = ev.data;
-  if (msg.type === "init") {
-    void handleInit(msg);
-  } else if (msg.type === "frame") {
-    void handleFrame(msg);
-  } else if (msg.type === "dispose") {
-    landmarker?.close();
-    landmarker = null;
-    wet?.dispose();
+  if (msg.type === "init") void handleInit(msg);
+  else if (msg.type === "step") void handleStep(msg);
+  else if (msg.type === "adapt") void handleAdapt(msg);
+  else if (msg.type === "dispose") {
+    wet?.dispose?.();
     wet = null;
     post({ type: "dispose_result", requestId: msg.requestId, ok: true });
   }

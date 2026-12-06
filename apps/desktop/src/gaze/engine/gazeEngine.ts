@@ -1,21 +1,19 @@
 /**
- * GazeEngine — MediaPipe + WebEyeTrack + wet_refit, with per-stage timing.
- *
- * Frames/bitmaps stay in memory only; nothing is persisted except aggregate timings.
+ * GazeEngine — MediaPipe (main) + WebEyeTrack (+ optional module worker) + wet_refit.
+ * Task 04.3a: crop-only readback; WET-only worker (no MediaPipe in worker).
  */
 
 import type { FaceLandmarkerResult } from "@mediapipe/tasks-vision";
 import { FaceLandmarkerService } from "../../tracking/faceLandmarkerService";
 import type { FaceFeaturesV1 } from "../../tracking/types";
-import {
-  applyAffine2x3Flat,
-} from "../webEyeTrackSpikeRefit";
+import { applyAffine2x3Flat } from "../webEyeTrackSpikeRefit";
 import { wetNormPogToPlaneNorm, type WetEngine } from "../webEyeTrackSpikeSession";
 import {
   axisVisualAngleDegrees,
   type AngularGeometryContext,
 } from "../physicalDisplayGeometry";
 import type { PlaneBounds } from "../types";
+import { computeEyeRegionCropBox } from "./eyeCrop";
 import { mediapipeDetectSize } from "./landmarkScale";
 import { StageTimingAccumulator } from "./timingStats";
 import {
@@ -23,34 +21,66 @@ import {
   type GazeEngineConfig,
   type GazeEnginePoint,
   type GazeEngineStatus,
+  type GazeEngineWetDiagnostics,
   type MediaPipeDelegateUsed,
   type StageTimingMs,
 } from "./types";
-import { isWorkerSupported, type HostToWorker, type WorkerToHost } from "./workerProtocol";
+import {
+  isWetWorkerSupported,
+  type HostToWorker,
+  type SerializedFaceResult,
+  type WorkerToHost,
+} from "./workerProtocol";
 
 export type GazeEngineOptions = {
   config?: Partial<GazeEngineConfig>;
   nowMs?: () => number;
   createWetEngine?: (maxPoints: number) => WetEngine | Promise<WetEngine>;
-  /** Skip loading real models (vitest). */
   fakePipeline?: {
     process: (opts: {
       frameTimestampMs: number;
       fullWidth: number;
       fullHeight: number;
+      config: GazeEngineConfig;
     }) => Promise<{
       planeNorm: { x: number; y: number };
       gazeState: "open" | "closed" | "no_face";
       timings: StageTimingMs;
-      features: FaceFeaturesV1 | null;
-      result: FaceLandmarkerResult | null;
+      features?: FaceFeaturesV1 | null;
+      wet?: GazeEngineWetDiagnostics;
     }>;
+    adapt?: (args: {
+      eyePatches: ImageData[];
+      headVectors: number[][];
+      faceOrigins3D: number[][];
+      targets: number[][];
+    }) => Promise<void>;
   };
 };
 
 async function defaultCreateWet(maxPoints: number): Promise<WetEngine> {
   const mod = await import("../../vendor/webeyetrack/WebEyeTrack");
   return new mod.default(maxPoints);
+}
+
+function serializeFace(result: FaceLandmarkerResult): SerializedFaceResult {
+  const faceLandmarks = (result.faceLandmarks ?? []).map((ring) =>
+    ring.map((p) => ({ x: p.x, y: p.y, z: p.z })),
+  );
+  const facialTransformationMatrixes = (
+    result.facialTransformationMatrixes ?? []
+  ).map((m) => ({
+    rows: m.rows,
+    columns: m.columns,
+    data: Array.from(m.data),
+  }));
+  const faceBlendshapes = (result.faceBlendshapes ?? []).map((b) => ({
+    categories: (b.categories ?? []).map((c) => ({
+      categoryName: c.categoryName,
+      score: c.score,
+    })),
+  }));
+  return { faceLandmarks, facialTransformationMatrixes, faceBlendshapes };
 }
 
 export class GazeEngine {
@@ -74,13 +104,17 @@ export class GazeEngine {
   private detectCtx: CanvasRenderingContext2D | null = null;
 
   private lastInferAt = 0;
+  /** Main-thread MP+pipeline gate (non-worker). */
   private busy = false;
+  /** At most one WET worker step in flight. */
+  private wetWorkerInFlight = false;
   private readonly timings = new StageTimingAccumulator();
   private worker: Worker | null = null;
   private workerActive = false;
   private workerFailureReason: string | null = null;
   private disposed = false;
   private ready = false;
+  private forceCpuFallback = false;
 
   private onPoint: ((point: GazeEnginePoint) => void) | null = null;
 
@@ -130,25 +164,38 @@ export class GazeEngine {
     this.timings.reset();
   }
 
+  forceCpuFallbackForTests(): void {
+    this.forceCpuFallback = true;
+  }
+
   /**
-   * Initialize MediaPipe (+ optional WET). Tries worker when configured; on failure
-   * records the reason and continues on the main thread.
+   * Init MediaPipe on main thread. Optionally init WET module worker; on failure
+   * keep WET on main and record the reason.
    */
   async init(): Promise<GazeEngineStatus> {
     if (this.disposed) throw new Error("GazeEngine disposed");
     this.workerFailureReason = null;
     this.workerActive = false;
 
-    if (this.config.useWorker && !this.fakePipeline) {
-      const support = isWorkerSupported();
+    if (this.fakePipeline) {
+      this.delegateUsed =
+        this.config.delegate === "GPU" && !this.forceCpuFallback ? "GPU" : "CPU";
+      this.ready = true;
+      return this.getStatus();
+    }
+
+    this.landmarker = new FaceLandmarkerService();
+    await this.landmarker.init({ delegate: this.config.delegate });
+    this.delegateUsed = this.landmarker.getDelegateUsed();
+
+    if (this.config.useWetWorker) {
+      const support = isWetWorkerSupported();
       if (!support.ok) {
         this.workerFailureReason = support.reason;
       } else {
         try {
-          await this.initWorker();
+          await this.initWetWorker();
           this.workerActive = true;
-          this.ready = true;
-          return this.getStatus();
         } catch (err) {
           this.workerFailureReason =
             err instanceof Error ? err.message : String(err);
@@ -157,62 +204,32 @@ export class GazeEngine {
       }
     }
 
-    if (this.fakePipeline) {
-      this.delegateUsed = this.config.delegate === "GPU" ? "GPU" : "CPU";
-      // Exercise GPU→CPU fallback for tests when preferred GPU but fake says fall back.
-      if (this.config.delegate === "GPU" && (this as { forceCpuFallback?: boolean }).forceCpuFallback) {
-        this.delegateUsed = "CPU";
-      }
-      this.ready = true;
-      return this.getStatus();
+    if (!this.workerActive) {
+      this.wet = await Promise.resolve(this.createWetEngine(9));
+      await this.wet.initialize("/models/blazegaze/model.json");
     }
 
-    this.landmarker = new FaceLandmarkerService();
-    await this.landmarker.init({ delegate: this.config.delegate });
-    this.delegateUsed = this.landmarker.getDelegateUsed();
-    this.wet = await Promise.resolve(this.createWetEngine(9));
-    await this.wet.initialize("/models/blazegaze/model.json");
     this.ready = true;
     return this.getStatus();
   }
 
-  /** Test helper: simulate GPU preference falling back to CPU. */
-  forceCpuFallbackForTests(): void {
-    (this as { forceCpuFallback?: boolean }).forceCpuFallback = true;
-  }
-
-  private async initWorker(): Promise<void> {
-    // Module worker — Vite resolves `?worker` at build time into a separate chunk.
-    let WorkerCtor: new () => Worker;
-    try {
-      const mod = await import("./gazeEngine.worker?worker");
-      WorkerCtor = mod.default;
-    } catch (err) {
-      throw new Error(
-        `Failed to load gazeEngine module worker: ${
-          err instanceof Error ? err.message : String(err)
-        }`,
-      );
-    }
-    const worker = new WorkerCtor();
+  private async initWetWorker(): Promise<void> {
+    const mod = await import("./gazeEngine.worker?worker");
+    const worker = new mod.default();
     this.worker = worker;
     const requestId = `init-${Math.random().toString(36).slice(2)}`;
     const result = await this.workerRequest<WorkerToHost>(worker, {
       type: "init",
       requestId,
-      config: this.config,
-      mediapipeWasmBase: "/mediapipe/wasm",
-      faceLandmarkerModel: "/mediapipe/face_landmarker.task",
       blazeGazeModelPath: "/models/blazegaze/model.json",
-    } satisfies HostToWorker);
+    });
     if (result.type !== "init_result" || !result.ok) {
       throw new Error(
         result.type === "init_result"
-          ? (result.error ?? "worker init failed")
+          ? (result.error ?? "WET worker init failed")
           : "unexpected worker response",
       );
     }
-    this.delegateUsed = result.delegateUsed;
   }
 
   private workerRequest<T extends WorkerToHost>(
@@ -221,8 +238,7 @@ export class GazeEngine {
     transfer?: Transferable[],
   ): Promise<T> {
     return new Promise((resolve, reject) => {
-      const requestId =
-        "requestId" in msg ? (msg as { requestId: string }).requestId : "";
+      const requestId = "requestId" in msg ? msg.requestId : "";
       const onMessage = (ev: MessageEvent<WorkerToHost>) => {
         const data = ev.data;
         if (data.type === "fatal") {
@@ -251,12 +267,58 @@ export class GazeEngine {
     this.worker.terminate();
     this.worker = null;
     this.workerActive = false;
+    this.wetWorkerInFlight = false;
   }
 
-  /**
-   * Process one camera frame. Honors inferenceIntervalMs; returns null when
-   * throttled or busy (counts as a drop when a face was expected / busy).
-   */
+  /** Forward adapt to main WET or worker (for quick-check calibration). */
+  async adapt(
+    eyePatches: ImageData[],
+    headVectors: number[][],
+    faceOrigins3D: number[][],
+    targets: number[][],
+  ): Promise<void> {
+    if (this.fakePipeline?.adapt) {
+      await this.fakePipeline.adapt({
+        eyePatches,
+        headVectors,
+        faceOrigins3D,
+        targets,
+      });
+      return;
+    }
+    if (this.workerActive && this.worker) {
+      const patches = eyePatches.map((p) => {
+        const buf = p.data.buffer.slice(
+          p.data.byteOffset,
+          p.data.byteOffset + p.data.byteLength,
+        );
+        return { pixels: buf, width: p.width, height: p.height };
+      });
+      const transfer = patches.map((p) => p.pixels);
+      const requestId = `adapt-${Math.random().toString(36).slice(2)}`;
+      const res = await this.workerRequest<WorkerToHost>(
+        this.worker,
+        {
+          type: "adapt",
+          requestId,
+          patches,
+          headVectors,
+          faceOrigins3D,
+          targets,
+        },
+        transfer,
+      );
+      if (res.type !== "adapt_result" || !res.ok) {
+        throw new Error(
+          res.type === "adapt_result" ? (res.error ?? "adapt failed") : "adapt failed",
+        );
+      }
+      return;
+    }
+    if (!this.wet) throw new Error("WET engine missing");
+    await this.wet.adapt(eyePatches, headVectors, faceOrigins3D, targets);
+  }
+
   async processVideoFrame(
     video: HTMLVideoElement,
     frameTimestampMs: number,
@@ -266,12 +328,25 @@ export class GazeEngine {
     if (now - this.lastInferAt < this.config.inferenceIntervalMs) {
       return null;
     }
-    if (this.busy) {
+
+    // Worker path: MP can run, but drop if WET worker already has a frame.
+    if (this.workerActive && this.wetWorkerInFlight) {
+      this.timings.noteBusyDrop();
+      return null;
+    }
+
+    if (!this.workerActive && this.busy) {
       this.timings.noteDrop();
       return null;
     }
+
     this.lastInferAt = now;
-    this.busy = true;
+    if (this.workerActive) {
+      this.wetWorkerInFlight = true;
+    } else {
+      this.busy = true;
+    }
+
     try {
       const point = await this.processVideoFrameBody(video, frameTimestampMs);
       if (point) {
@@ -281,6 +356,7 @@ export class GazeEngine {
       return point;
     } finally {
       this.busy = false;
+      this.wetWorkerInFlight = false;
     }
   }
 
@@ -291,15 +367,14 @@ export class GazeEngine {
     const t0 = this.nowMs();
     const fullW = video.videoWidth;
     const fullH = video.videoHeight;
-    if (!(fullW > 0 && fullH > 0) || video.readyState < 2) {
-      return null;
-    }
+    if (!(fullW > 0 && fullH > 0) || video.readyState < 2) return null;
 
     if (this.fakePipeline) {
       const fake = await this.fakePipeline.process({
         frameTimestampMs,
         fullWidth: fullW,
         fullHeight: fullH,
+        config: this.config,
       });
       return this.finishPoint({
         frameTimestampMs,
@@ -307,79 +382,301 @@ export class GazeEngine {
         gazeState: fake.gazeState,
         timings: fake.timings,
         t0,
+        wet: fake.wet,
+        features: fake.features ?? null,
       });
     }
 
-    if (this.workerActive && this.worker) {
-      return this.processViaWorker(video, frameTimestampMs, t0);
-    }
-
-    const tGrab0 = this.nowMs();
-    const full = this.ensureFullCanvas(fullW, fullH);
-    full.ctx.drawImage(video, 0, 0, fullW, fullH);
-    const imageData = full.ctx.getImageData(0, 0, fullW, fullH);
-    const frameGrab = this.nowMs() - tGrab0;
-
+    // --- MediaPipe on main (always) ---
     const detectSize = mediapipeDetectSize(
       fullW,
       fullH,
       this.config.mediapipeInput,
     );
     const tMp0 = this.nowMs();
-    let detectSource: HTMLCanvasElement | OffscreenCanvas = full.canvas;
-    if (
-      detectSize.width !== fullW ||
-      detectSize.height !== fullH
-    ) {
+    let detectSource: HTMLCanvasElement;
+    if (detectSize.width !== fullW || detectSize.height !== fullH) {
       const det = this.ensureDetectCanvas(detectSize.width, detectSize.height);
       det.ctx.drawImage(video, 0, 0, detectSize.width, detectSize.height);
       detectSource = det.canvas;
+    } else {
+      const full = this.ensureFullCanvas(fullW, fullH);
+      full.ctx.drawImage(video, 0, 0, fullW, fullH);
+      detectSource = full.canvas;
     }
     if (!this.landmarker) throw new Error("landmarker missing");
-    const detected = this.landmarker.detect(detectSource as HTMLCanvasElement, frameTimestampMs);
+    const detected = this.landmarker.detect(detectSource, frameTimestampMs);
     const mediapipe = this.nowMs() - tMp0;
 
     if (!detected.result?.faceLandmarks?.[0]?.length) {
-      const timings: StageTimingMs = {
-        frameGrab,
-        mediapipe,
-        wet: 0,
-        refit: 0,
-        endToEnd: this.nowMs() - t0,
-      };
       return this.finishPoint({
         frameTimestampMs,
         planeNorm: { x: 0.5, y: 0.5 },
         gazeState: "no_face",
-        timings,
+        timings: {
+          frameGrab: 0,
+          mediapipe,
+          wet: 0,
+          refit: 0,
+          endToEnd: this.nowMs() - t0,
+        },
+        t0,
+        features: detected.features,
+      });
+    }
+
+    // --- Frame grab: crop-only or full ---
+    const tGrab0 = this.nowMs();
+    const full = this.ensureFullCanvas(fullW, fullH);
+    // Ensure pixels present (may already be drawn when detect used full canvas).
+    if (detectSource !== full.canvas) {
+      full.ctx.drawImage(video, 0, 0, fullW, fullH);
+    }
+
+    let wetFrame: ImageData;
+    let geometry: {
+      fullWidth: number;
+      fullHeight: number;
+      offsetX: number;
+      offsetY: number;
+    };
+
+    if (this.config.cropReadback) {
+      const box = computeEyeRegionCropBox(
+        detected.result.faceLandmarks[0],
+        fullW,
+        fullH,
+      );
+      if (box.width < 8 || box.height < 8) {
+        wetFrame = full.ctx.getImageData(0, 0, fullW, fullH);
+        geometry = {
+          fullWidth: fullW,
+          fullHeight: fullH,
+          offsetX: 0,
+          offsetY: 0,
+        };
+      } else {
+        wetFrame = full.ctx.getImageData(box.x0, box.y0, box.width, box.height);
+        geometry = {
+          fullWidth: fullW,
+          fullHeight: fullH,
+          offsetX: box.x0,
+          offsetY: box.y0,
+        };
+      }
+    } else {
+      wetFrame = full.ctx.getImageData(0, 0, fullW, fullH);
+      geometry = {
+        fullWidth: fullW,
+        fullHeight: fullH,
+        offsetX: 0,
+        offsetY: 0,
+      };
+    }
+    const frameGrab = this.nowMs() - tGrab0;
+
+    if (this.workerActive && this.worker) {
+      return this.stepViaWetWorker({
+        wetFrame,
+        geometry,
+        result: detected.result,
+        features: detected.features,
+        frameTimestampMs,
+        frameGrab,
+        mediapipe,
         t0,
       });
     }
 
     const tWet0 = this.nowMs();
     if (!this.wet) throw new Error("wet engine missing");
-    // Eye patches always from full-res ImageData; landmarks are normalized 0–1.
     const wetResult = await this.wet.stepWithLandmarks(
-      imageData,
+      wetFrame,
       detected.result,
       frameTimestampMs,
+      geometry,
     );
     const wet = this.nowMs() - tWet0;
 
-    if (wetResult.gazeState !== "open") {
+    return this.pointFromWetResult({
+      wetResult,
+      frameTimestampMs,
+      frameGrab,
+      mediapipe,
+      wet,
+      t0,
+      features: detected.features,
+    });
+  }
+
+  private async stepViaWetWorker(opts: {
+    wetFrame: ImageData;
+    geometry: {
+      fullWidth: number;
+      fullHeight: number;
+      offsetX: number;
+      offsetY: number;
+    };
+    result: FaceLandmarkerResult;
+    features: FaceFeaturesV1 | null;
+    frameTimestampMs: number;
+    frameGrab: number;
+    mediapipe: number;
+    t0: number;
+  }): Promise<GazeEnginePoint | null> {
+    const pixels = opts.wetFrame.data.buffer.slice(
+      opts.wetFrame.data.byteOffset,
+      opts.wetFrame.data.byteOffset + opts.wetFrame.data.byteLength,
+    );
+    // After slice the view still works; transferring `pixels` detaches that copy.
+    const requestId = `step-${Math.random().toString(36).slice(2)}`;
+    try {
+      const res = await this.workerRequest<WorkerToHost>(
+        this.worker!,
+        {
+          type: "step",
+          requestId,
+          pixels,
+          cropWidth: opts.wetFrame.width,
+          cropHeight: opts.wetFrame.height,
+          offsetX: opts.geometry.offsetX,
+          offsetY: opts.geometry.offsetY,
+          fullWidth: opts.geometry.fullWidth,
+          fullHeight: opts.geometry.fullHeight,
+          frameTimestampMs: opts.frameTimestampMs,
+          face: serializeFace(opts.result),
+          wetRefitMatrix: this.wetRefitMatrix,
+        },
+        [pixels],
+      );
+      if (res.type !== "step_result" || !res.ok || !res.point) {
+        throw new Error(
+          res.type === "step_result" ? (res.error ?? "WET step failed") : "WET step failed",
+        );
+      }
+
+      let wet: GazeEngineWetDiagnostics | undefined;
+      if (res.wetCompact) {
+        let eyePatch = new ImageData(1, 1);
+        if (
+          res.eyePatchPixels &&
+          res.wetCompact.eyePatchWidth &&
+          res.wetCompact.eyePatchHeight
+        ) {
+          eyePatch = new ImageData(
+            new Uint8ClampedArray(res.eyePatchPixels),
+            res.wetCompact.eyePatchWidth,
+            res.wetCompact.eyePatchHeight,
+          );
+        }
+        wet = {
+          normPogModel: res.wetCompact.normPogModel,
+          normPogRaw: res.wetCompact.normPogRaw,
+          normPogKalman: res.wetCompact.normPogKalman,
+          eyePatch,
+          headVector: res.wetCompact.headVector,
+          faceOrigin3D: res.wetCompact.faceOrigin3D,
+        };
+      }
+
       const timings: StageTimingMs = {
-        frameGrab,
-        mediapipe,
-        wet,
-        refit: 0,
-        endToEnd: this.nowMs() - t0,
+        frameGrab: opts.frameGrab,
+        mediapipe: opts.mediapipe,
+        wet: res.point.timings.wet,
+        refit: res.point.timings.refit,
+        endToEnd: this.nowMs() - opts.t0,
       };
-      return this.finishPoint({
-        frameTimestampMs,
-        planeNorm: wetNormPogToPlaneNorm(wetResult.normPogModel ?? wetResult.normPogRaw),
-        gazeState: "closed",
+      return {
+        ...res.point,
         timings,
-        t0,
+        emittedAtMs: this.nowMs(),
+        degrees: this.degreesFromNorm(res.point.planeNormRefit),
+        wet,
+        features: opts.features,
+      };
+    } catch (err) {
+      this.workerFailureReason =
+        err instanceof Error ? err.message : String(err);
+      await this.teardownWorker();
+      if (!this.wet) {
+        this.wet = await Promise.resolve(this.createWetEngine(9));
+        await this.wet.initialize("/models/blazegaze/model.json");
+      }
+      // Retry once on main with the same crop (pixels may be detached — redraw).
+      const full = this.ensureFullCanvas(
+        opts.geometry.fullWidth,
+        opts.geometry.fullHeight,
+      );
+      // Caller already drew; re-read crop if needed.
+      const wetFrame =
+        opts.geometry.offsetX || opts.geometry.offsetY || this.config.cropReadback
+          ? full.ctx.getImageData(
+              opts.geometry.offsetX,
+              opts.geometry.offsetY,
+              opts.wetFrame.width,
+              opts.wetFrame.height,
+            )
+          : full.ctx.getImageData(
+              0,
+              0,
+              opts.geometry.fullWidth,
+              opts.geometry.fullHeight,
+            );
+      const tWet0 = this.nowMs();
+      const wetResult = await this.wet.stepWithLandmarks(
+        wetFrame,
+        opts.result,
+        opts.frameTimestampMs,
+        opts.geometry,
+      );
+      return this.pointFromWetResult({
+        wetResult,
+        frameTimestampMs: opts.frameTimestampMs,
+        frameGrab: opts.frameGrab,
+        mediapipe: opts.mediapipe,
+        wet: this.nowMs() - tWet0,
+        t0: opts.t0,
+        features: opts.features,
+      });
+    }
+  }
+
+  private pointFromWetResult(opts: {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    wetResult: any;
+    frameTimestampMs: number;
+    frameGrab: number;
+    mediapipe: number;
+    wet: number;
+    t0: number;
+    features: FaceFeaturesV1 | null;
+  }): GazeEnginePoint {
+    const { wetResult } = opts;
+    if (wetResult.gazeState !== "open") {
+      const planeNorm = wetNormPogToPlaneNorm(
+        wetResult.normPogModel ?? wetResult.normPogRaw,
+      );
+      return this.finishPoint({
+        frameTimestampMs: opts.frameTimestampMs,
+        planeNorm,
+        gazeState: "closed",
+        timings: {
+          frameGrab: opts.frameGrab,
+          mediapipe: opts.mediapipe,
+          wet: opts.wet,
+          refit: 0,
+          endToEnd: this.nowMs() - opts.t0,
+        },
+        t0: opts.t0,
+        features: opts.features,
+        wet: {
+          normPogModel: wetResult.normPogModel ?? wetResult.normPogRaw,
+          normPogRaw: wetResult.normPogRaw,
+          normPogKalman: wetResult.normPog,
+          eyePatch: wetResult.eyePatch,
+          headVector: wetResult.headVector,
+          faceOrigin3D: wetResult.faceOrigin3D,
+        },
       });
     }
 
@@ -391,79 +688,29 @@ export class GazeEngine {
       ? applyAffine2x3Flat(this.wetRefitMatrix, planeNorm)
       : planeNorm;
     const refit = this.nowMs() - tRefit0;
-
-    const timings: StageTimingMs = {
-      frameGrab,
-      mediapipe,
-      wet,
-      refit,
-      endToEnd: this.nowMs() - t0,
-    };
     return this.finishPoint({
-      frameTimestampMs,
+      frameTimestampMs: opts.frameTimestampMs,
       planeNorm,
       planeNormRefit,
       gazeState: "open",
-      timings,
-      t0,
+      timings: {
+        frameGrab: opts.frameGrab,
+        mediapipe: opts.mediapipe,
+        wet: opts.wet,
+        refit,
+        endToEnd: this.nowMs() - opts.t0,
+      },
+      t0: opts.t0,
+      features: opts.features,
+      wet: {
+        normPogModel: wetResult.normPogModel ?? wetResult.normPogRaw,
+        normPogRaw: wetResult.normPogRaw,
+        normPogKalman: wetResult.normPog,
+        eyePatch: wetResult.eyePatch,
+        headVector: wetResult.headVector,
+        faceOrigin3D: wetResult.faceOrigin3D,
+      },
     });
-  }
-
-  private async processViaWorker(
-    video: HTMLVideoElement,
-    frameTimestampMs: number,
-    t0: number,
-  ): Promise<GazeEnginePoint | null> {
-    const tGrab0 = this.nowMs();
-    const bitmap = await createImageBitmap(video);
-    const frameGrab = this.nowMs() - tGrab0;
-    const requestId = `frame-${Math.random().toString(36).slice(2)}`;
-    try {
-      const result = await this.workerRequest<WorkerToHost>(
-        this.worker!,
-        {
-          type: "frame",
-          requestId,
-          bitmap,
-          frameTimestampMs,
-          mediapipeInput: this.config.mediapipeInput,
-          wetRefitMatrix: this.wetRefitMatrix,
-        },
-        [bitmap],
-      );
-      if (result.type !== "frame_result" || !result.ok || !result.point) {
-        throw new Error(
-          result.type === "frame_result"
-            ? (result.error ?? "worker frame failed")
-            : "unexpected worker frame response",
-        );
-      }
-      // Merge host-side grab time into timings.
-      const timings = {
-        ...result.point.timings,
-        frameGrab: result.point.timings.frameGrab + frameGrab,
-        endToEnd: this.nowMs() - t0,
-      };
-      return {
-        ...result.point,
-        timings,
-        emittedAtMs: this.nowMs(),
-      };
-    } catch (err) {
-      // Worker path died mid-run — fall back to main for subsequent frames.
-      this.workerFailureReason =
-        err instanceof Error ? err.message : String(err);
-      await this.teardownWorker();
-      this.workerActive = false;
-      if (!this.landmarker) {
-        this.landmarker = new FaceLandmarkerService();
-        await this.landmarker.init({ delegate: this.config.delegate });
-        this.delegateUsed = this.landmarker.getDelegateUsed();
-        this.wet = await Promise.resolve(this.createWetEngine(9));
-        await this.wet.initialize("/models/blazegaze/model.json");
-      }
-      return this.processVideoFrameBody(video, frameTimestampMs);
-    }
   }
 
   private finishPoint(opts: {
@@ -473,20 +720,23 @@ export class GazeEngine {
     gazeState: GazeEnginePoint["gazeState"];
     timings: StageTimingMs;
     t0: number;
+    wet?: GazeEngineWetDiagnostics;
+    features?: FaceFeaturesV1 | null;
   }): GazeEnginePoint {
     const planeNormRefit = opts.planeNormRefit ?? opts.planeNorm;
-    const degrees = this.degreesFromNorm(planeNormRefit);
     return {
       frameTimestampMs: opts.frameTimestampMs,
       emittedAtMs: this.nowMs(),
       planeNorm: opts.planeNorm,
       planeNormRefit,
-      degrees,
+      degrees: this.degreesFromNorm(planeNormRefit),
       gazeState: opts.gazeState,
       timings: {
         ...opts.timings,
         endToEnd: opts.timings.endToEnd || this.nowMs() - opts.t0,
       },
+      wet: opts.wet,
+      features: opts.features,
     };
   }
 
@@ -517,11 +767,8 @@ export class GazeEngine {
   private ensureFullCanvas(
     w: number,
     h: number,
-  ): {
-    canvas: HTMLCanvasElement;
-    ctx: CanvasRenderingContext2D;
-  } {
-    if (!this.fullCanvas || !(this.fullCanvas instanceof HTMLCanvasElement)) {
+  ): { canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D } {
+    if (!this.fullCanvas) {
       this.fullCanvas = document.createElement("canvas");
       this.fullCtx = null;
     }
@@ -538,11 +785,8 @@ export class GazeEngine {
   private ensureDetectCanvas(
     w: number,
     h: number,
-  ): {
-    canvas: HTMLCanvasElement;
-    ctx: CanvasRenderingContext2D;
-  } {
-    if (!this.detectCanvas || !(this.detectCanvas instanceof HTMLCanvasElement)) {
+  ): { canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D } {
+    if (!this.detectCanvas) {
       this.detectCanvas = document.createElement("canvas");
       this.detectCtx = null;
     }
@@ -556,9 +800,13 @@ export class GazeEngine {
     return { canvas, ctx: this.detectCtx };
   }
 
-  /** Expose WetEngine for spike session adapt/calib (same instance). */
   getWetEngine(): WetEngine | null {
     return this.wet;
+  }
+
+  /** Test helper: whether a WET worker step is currently in flight. */
+  isWetWorkerInFlight(): boolean {
+    return this.wetWorkerInFlight;
   }
 
   async dispose(): Promise<void> {

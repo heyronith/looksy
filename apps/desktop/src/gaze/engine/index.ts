@@ -6,6 +6,7 @@ export {
   type GazeEngineConfig,
   type GazeEnginePoint,
   type GazeEngineStatus,
+  type GazeEngineWetDiagnostics,
   type MediaPipeDelegateUsed,
   type MediaPipeInputSize,
   type RollingStageStats,
@@ -17,11 +18,14 @@ export {
   mediapipeDetectSize,
   normLandmarkToFullResPx,
 } from "./landmarkScale";
+export { computeEyeRegionCropBox, imageDataCrop } from "./eyeCrop";
 export { StageTimingAccumulator, toRollingStats, medianOf } from "./timingStats";
 export {
   BENCHMARK_RUN_MS,
+  BENCHMARK_TARGET_MAX_E2E_P95_MS,
+  BENCHMARK_TARGET_MIN_FPS,
   ENGINE_BENCHMARK_SUITE,
-  pickBestMainConfig,
+  QUICK_CHECK_ENGINE_CONFIGS,
 } from "./benchmarkConfigs";
 export { runEngineBenchmarkSuite, type BenchmarkProgress } from "./benchmarkRunner";
 export {
@@ -32,4 +36,8 @@ export {
   engineBenchmarkPassesAggregateGuard,
   type EngineBenchmarkExportV1,
 } from "./engineBenchmarkExport";
-export { isWorkerSupported } from "./workerProtocol";
+export { isWorkerSupported, isWetWorkerSupported } from "./workerProtocol";
+export {
+  gazeEnginePointToGazeResult,
+  makeGazeEngineWetBridge,
+} from "./gazeEngineBridge";

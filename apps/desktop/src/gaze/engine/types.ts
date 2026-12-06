@@ -1,4 +1,4 @@
-/** Task 04.3 GazeEngine types — aggregate timings only; no frames/bitmaps. */
+/** Task 04.3 / 04.3a GazeEngine types — aggregate timings only; no frames/bitmaps. */
 
 export type MediaPipeDelegatePreference = "CPU" | "GPU";
 export type MediaPipeDelegateUsed = "CPU" | "GPU";
@@ -10,17 +10,26 @@ export type GazeEngineConfig = {
   inferenceIntervalMs: number;
   /** Preferred MediaPipe delegate; falls back to CPU if GPU init fails. */
   delegate: MediaPipeDelegatePreference;
-  /** MediaPipe detect canvas size. Eye patches always crop from full-res. */
+  /** MediaPipe detect canvas size. Eye patches always from full-res (or crop). */
   mediapipeInput: MediaPipeInputSize;
-  /** Run MediaPipe + TF.js in a module worker when possible. Default false. */
-  useWorker: boolean;
+  /**
+   * After MediaPipe, getImageData only the padded eye-region bbox (Task 04.3a).
+   * Default false (full-frame readback).
+   */
+  cropReadback: boolean;
+  /**
+   * Run WebEyeTrack + refit in a MODULE worker (MediaPipe stays on main).
+   * Default false.
+   */
+  useWetWorker: boolean;
 };
 
 export const DEFAULT_GAZE_ENGINE_CONFIG: GazeEngineConfig = {
   inferenceIntervalMs: 66,
   delegate: "CPU",
   mediapipeInput: "full",
-  useWorker: false,
+  cropReadback: false,
+  useWetWorker: false,
 };
 
 export type StageTimingMs = {
@@ -32,23 +41,32 @@ export type StageTimingMs = {
 };
 
 export type GazePointDegrees = {
-  /** Horizontal visual angle from screen center (deg); null if geometry unsupported. */
   xDeg: number | null;
-  /** Vertical visual angle from screen center (deg); null if geometry unsupported. */
   yDeg: number | null;
 };
 
+/** Transient wet diagnostics for spike/quick-check (never exported). */
+export type GazeEngineWetDiagnostics = {
+  normPogModel: number[];
+  normPogRaw: number[];
+  normPogKalman: number[];
+  eyePatch: ImageData;
+  headVector: number[];
+  faceOrigin3D: number[];
+};
+
 export type GazeEnginePoint = {
-  /** Camera / source frame timestamp (ms). */
   frameTimestampMs: number;
-  /** performance.now() when the point was emitted. */
   emittedAtMs: number;
   planeNorm: { x: number; y: number };
-  /** After wet_refit when a matrix is set; else same as planeNorm. */
   planeNormRefit: { x: number; y: number };
   degrees: GazePointDegrees;
   gazeState: "open" | "closed" | "no_face";
   timings: StageTimingMs;
+  /** Present when WET ran; for adapt / wet_refit in quick-check. */
+  wet?: GazeEngineWetDiagnostics;
+  /** Features from MediaPipe (quick-check gate). */
+  features?: import("../../tracking/types").FaceFeaturesV1 | null;
 };
 
 export type RollingStageStats = {
@@ -65,6 +83,7 @@ export type GazeEngineTimingSnapshot = {
   endToEnd: RollingStageStats;
   effectiveOutputFps: number;
   droppedFrames: number;
+  droppedBusy: number;
   longTasksOver50ms: number;
 };
 
@@ -77,8 +96,7 @@ export type GazeEngineStatus = {
   timing: GazeEngineTimingSnapshot;
 };
 
-/** Aggregate-only benchmark row (no frames / landmarks / patches). */
-export type EngineBenchmarkConfigId = "C0" | "C1" | "C2" | "C3" | "C4" | "C5";
+export type EngineBenchmarkConfigId = "C4" | "C6" | "C7";
 
 export type EngineBenchmarkRow = {
   configId: EngineBenchmarkConfigId;
@@ -97,18 +115,21 @@ export type EngineBenchmarkRow = {
   endToEnd: RollingStageStats;
   effectiveOutputFps: number;
   droppedFrames: number;
+  /** C7: frames dropped because the WET worker already had one in flight. */
+  droppedBusy: number;
   longTasksOver50ms: number;
   faceDetectedFraction: number;
   error: string | null;
+  /** Target: fps >= 28 and e2e p95 <= 66 ms. */
+  meetsTarget: boolean;
 };
 
 export type EngineBenchmarkBundle = {
-  schemaVersion: 1;
-  task: "04.3";
+  schemaVersion: 2;
+  task: "04.3a";
   appGitSha: string;
   runStartedAtMs: number;
   runFinishedAtMs: number;
   rows: EngineBenchmarkRow[];
-  /** Best main-thread config among C1–C4 by effective fps (face present). */
-  bestMainConfigId: EngineBenchmarkConfigId | null;
+  target: { minEffectiveFps: number; maxEndToEndP95Ms: number };
 };

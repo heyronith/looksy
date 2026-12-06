@@ -1,8 +1,9 @@
 import { GazeEngine } from "./gazeEngine";
 import {
   BENCHMARK_RUN_MS,
+  BENCHMARK_TARGET_MAX_E2E_P95_MS,
+  BENCHMARK_TARGET_MIN_FPS,
   ENGINE_BENCHMARK_SUITE,
-  pickBestMainConfig,
   type NamedEngineConfig,
 } from "./benchmarkConfigs";
 import type {
@@ -25,14 +26,17 @@ export type RunEngineBenchmarkOptions = {
   appGitSha?: string;
   nowMs?: () => number;
   onProgress?: (p: BenchmarkProgress) => void;
-  /** Injected for tests — replaces real GazeEngine. */
   createEngine?: (config: NamedEngineConfig["config"]) => GazeEngine;
-  /** Yield between RAF ticks (tests). */
   waitMs?: (ms: number) => Promise<void>;
 };
 
 function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
+}
+
+function emptyStages() {
+  const z = { medianMs: null, p95Ms: null, n: 0 };
+  return { frameGrab: z, mediapipe: z, wet: z, refit: z };
 }
 
 async function runOneConfig(options: {
@@ -94,12 +98,16 @@ async function runOneConfig(options: {
     const timing = snap.timing;
     await engine.dispose();
 
+    const meetsTarget =
+      timing.effectiveOutputFps >= BENCHMARK_TARGET_MIN_FPS &&
+      (timing.endToEnd.p95Ms ?? Infinity) <= BENCHMARK_TARGET_MAX_E2E_P95_MS;
+
     onProgress?.({
       configId: named.id,
       label: named.label,
       phase: "done",
       elapsedMs: durationMs,
-      message: `${named.id} done`,
+      message: `${named.id} done${meetsTarget ? " ✓ target" : ""}`,
     });
 
     return {
@@ -119,9 +127,11 @@ async function runOneConfig(options: {
       endToEnd: timing.endToEnd,
       effectiveOutputFps: timing.effectiveOutputFps,
       droppedFrames: timing.droppedFrames,
+      droppedBusy: timing.droppedBusy,
       longTasksOver50ms: timing.longTasksOver50ms,
       faceDetectedFraction: faceTotal ? faceOpen / faceTotal : 0,
       error: null,
+      meetsTarget,
     };
   } catch (err) {
     try {
@@ -145,18 +155,15 @@ async function runOneConfig(options: {
       worker: false,
       workerFailureReason: null,
       durationMs,
-      stages: {
-        frameGrab: { medianMs: null, p95Ms: null, n: 0 },
-        mediapipe: { medianMs: null, p95Ms: null, n: 0 },
-        wet: { medianMs: null, p95Ms: null, n: 0 },
-        refit: { medianMs: null, p95Ms: null, n: 0 },
-      },
+      stages: emptyStages(),
       endToEnd: { medianMs: null, p95Ms: null, n: 0 },
       effectiveOutputFps: 0,
       droppedFrames: 0,
+      droppedBusy: 0,
       longTasksOver50ms: 0,
       faceDetectedFraction: 0,
       error: message,
+      meetsTarget: false,
     };
   }
 }
@@ -187,29 +194,16 @@ export async function runEngineBenchmarkSuite(
     );
   }
 
-  const c5 = pickBestMainConfig(rows);
-  rows.push(
-    await runOneConfig({
-      named: c5,
-      video: options.video,
-      durationMs,
-      nowMs,
-      createEngine,
-      onProgress: options.onProgress,
-      waitMs,
-    }),
-  );
-
   return {
-    schemaVersion: 1,
-    task: "04.3",
+    schemaVersion: 2,
+    task: "04.3a",
     appGitSha: options.appGitSha ?? "unknown",
     runStartedAtMs,
     runFinishedAtMs: Date.now(),
     rows,
-    bestMainConfigId: c5.label.includes("fallback")
-      ? "C1"
-      : (rows.find((r) => c5.label.includes(r.configId) && r.configId !== "C5")
-          ?.configId ?? "C1"),
+    target: {
+      minEffectiveFps: BENCHMARK_TARGET_MIN_FPS,
+      maxEndToEndP95Ms: BENCHMARK_TARGET_MAX_E2E_P95_MS,
+    },
   };
 }

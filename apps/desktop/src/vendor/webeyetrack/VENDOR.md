@@ -37,6 +37,22 @@ Imported path: js/src
   `stepsInner=1`, `innerLR=1e-5`, `tf.train.adam(innerLR, 0.85, 0.9, 1e-8)`),
   without the upstream `console.log` of loss; optimizer is disposed after use.
 
+## Task 04.3a — crop-offset `stepWithLandmarks` (minimal)
+
+- `prepareInput` / `stepWithLandmarks` accept optional
+  `{ fullWidth, fullHeight, offsetX, offsetY }` when `frame` is an eye-region
+  crop rather than the full camera buffer.
+- Intrinsics + perspective use **full** frame dimensions; `obtainEyePatch`
+  samples the crop with landmarks converted to crop-local pixels
+  (`fullPx - offset`).
+- `computeFaceOrigin3D` takes explicit full width/height (no longer reads
+  `frame.width` / `frame.height` for reconstruction).
+- BlazeGaze outputs use `await tensor.array()` instead of `arraySync()` so the
+  WebEyeTrack module worker does not block on `dataSync`.
+- `intrinsicsMatrixSet` is set `true` after the first full-frame intrinsics
+  build (upstream left the flag false and rebuilt every frame; Looksy keeps
+  full-frame intrinsics stable across crop frames).
+
 ## Full behavioural deviation list vs upstream 75fbd2f
 
 ### WebEyeTrack.ts

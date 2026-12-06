@@ -272,6 +272,12 @@ export type WetEngine = {
     frame: ImageData,
     result: FaceLandmarkerResult,
     timestampMs: number,
+    geometry?: {
+      fullWidth: number;
+      fullHeight: number;
+      offsetX: number;
+      offsetY: number;
+    },
   ): Promise<GazeResult>;
   adapt(
     eyePatches: ImageData[],
@@ -619,6 +625,8 @@ export class WebEyeTrackSpikeSession {
     features: FaceFeaturesV1 | null;
     result: FaceLandmarkerResult | null;
     timestampMs: number;
+    /** When set (quick-check via GazeEngine), skip wet.stepWithLandmarks. */
+    precomputedWet?: GazeResult;
   }): Promise<WebEyeTrackSpikeSnapshot | null> {
     if (this.ingestInFlight) {
       this.counts.droppedBusy += 1;
@@ -637,8 +645,9 @@ export class WebEyeTrackSpikeSession {
     features: FaceFeaturesV1 | null;
     result: FaceLandmarkerResult | null;
     timestampMs: number;
+    precomputedWet?: GazeResult;
   }): Promise<WebEyeTrackSpikeSnapshot> {
-    if (!this.wet) return this.getSnapshot();
+    if (!this.wet && !options.precomputedWet) return this.getSnapshot();
     if (this.phase !== "calibration" && !this.isValidationPhase()) {
       return this.getSnapshot();
     }
@@ -669,22 +678,30 @@ export class WebEyeTrackSpikeSession {
     }
 
     const gate = auditCollectionGate(options.features);
-    if (!gate.ok || !options.features || !options.result) {
+    if (
+      !gate.ok ||
+      !options.features ||
+      (!options.result && !options.precomputedWet)
+    ) {
       if (!gate.ok && (gate.reason === "no_face" || gate.reason === "null_frame")) {
         this.counts.noFace += 1;
       }
       return this.getSnapshot();
     }
     let wetResult: GazeResult;
-    try {
-      wetResult = await this.wet.stepWithLandmarks(
-        options.frame,
-        options.result,
-        options.timestampMs,
-      );
-    } catch (err) {
-      this.recordEngineError(err);
-      return this.getSnapshot();
+    if (options.precomputedWet) {
+      wetResult = options.precomputedWet;
+    } else {
+      try {
+        wetResult = await this.wet!.stepWithLandmarks(
+          options.frame,
+          options.result!,
+          options.timestampMs,
+        );
+      } catch (err) {
+        this.recordEngineError(err);
+        return this.getSnapshot();
+      }
     }
     if (wetResult.gazeState !== "open") {
       this.counts.closedEye += 1;
@@ -1153,15 +1170,20 @@ export class WebEyeTrackSpikeSession {
     if (this.phase === "calibration") {
       const now = this.nowMs();
       this.calibrationEndedAtMs = now;
-      if (!this.baselineFit && this.fitRows.length >= 6) {
-        const fitOpts: FitOptions = {
-          basisKind: "affine",
-          featureSubset: "iris",
-          ridgeLambda: 0.08,
-        };
-        this.baselineFit = fitCalibrationModel(this.fitRows as never, fitOpts);
+      // Quick check (Task 04.3a): skip landmark UV baseline; wet_refit only.
+      if (this.protocolKind !== "quick") {
+        if (!this.baselineFit && this.fitRows.length >= 6) {
+          const fitOpts: FitOptions = {
+            basisKind: "affine",
+            featureSubset: "iris",
+            ridgeLambda: 0.08,
+          };
+          this.baselineFit = fitCalibrationModel(this.fitRows as never, fitOpts);
+        }
+        this.backfillCalibBaseline();
+      } else {
+        this.baselineFit = null;
       }
-      this.backfillCalibBaseline();
       this.fitWetRefitFromCalibration();
       this.backfillCalibWetRefit();
       this.wetAffineMatrix = this.wet?.getAffineMatrixFlat?.() ?? this.wetAffineMatrix;

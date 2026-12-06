@@ -34,6 +34,7 @@ export class StageTimingAccumulator {
   private readonly endToEnd: number[] = [];
   private readonly emitAts: number[] = [];
   droppedFrames = 0;
+  droppedBusy = 0;
   longTasksOver50ms = 0;
 
   push(sample: StageTimingMs, emittedAtMs: number): void {
@@ -56,6 +57,11 @@ export class StageTimingAccumulator {
     this.droppedFrames += 1;
   }
 
+  noteBusyDrop(): void {
+    this.droppedBusy += 1;
+    this.droppedFrames += 1;
+  }
+
   reset(): void {
     this.frameGrab.length = 0;
     this.mediapipe.length = 0;
@@ -64,6 +70,7 @@ export class StageTimingAccumulator {
     this.endToEnd.length = 0;
     this.emitAts.length = 0;
     this.droppedFrames = 0;
+    this.droppedBusy = 0;
     this.longTasksOver50ms = 0;
   }
 
@@ -75,6 +82,7 @@ export class StageTimingAccumulator {
     endToEnd: RollingStageStats;
     effectiveOutputFps: number;
     droppedFrames: number;
+    droppedBusy: number;
     longTasksOver50ms: number;
   } {
     const cutoff = nowMs - 1000;
@@ -87,6 +95,7 @@ export class StageTimingAccumulator {
       endToEnd: toRollingStats(this.endToEnd),
       effectiveOutputFps: recent.length,
       droppedFrames: this.droppedFrames,
+      droppedBusy: this.droppedBusy,
       longTasksOver50ms: this.longTasksOver50ms,
     };
   }
