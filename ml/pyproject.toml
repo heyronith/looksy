@@ -12,6 +12,7 @@ requires-python = ">=3.10"
 authors = [{ name = "Looksy Contributors" }]
 dependencies = [
   "pydantic>=2.7,<3",
+  "numpy>=1.26,<3",
 ]
 
 [project.optional-dependencies]
