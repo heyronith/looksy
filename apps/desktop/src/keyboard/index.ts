@@ -1,4 +1,10 @@
-export { KEYBOARD_LAYOUT, computeKeyboardGeometryPx, hitTestKey } from "./keyboardLayout";
+export {
+  KEYBOARD_LAYOUT,
+  actionPadInStrip,
+  computeKeyboardGeometryPx,
+  hitTestKey,
+  rectsOverlap,
+} from "./keyboardLayout";
 export { INTERACTION } from "./interactionConstants";
 export {
   letterKeyCentresFromGeometry,

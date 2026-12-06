@@ -1,16 +1,22 @@
 /**
- * Fullscreen eye-swipe QWERTY geometry (Task 05.3).
+ * Fullscreen eye-swipe QWERTY geometry (Task 05.3 / 05.3b).
  *
  * Letter keys span the full screen width (each letter key = width / 10).
- * Rows are staggered like a physical keyboard. Keyboard block (letter rows +
- * bottom row) is at most 60% of screen height.
+ * Rows are staggered like a physical keyboard. An action strip sits between
+ * the candidate bar and the top letter row. Keyboard block (strip + letter
+ * rows + bottom row) is at most 60% of screen height.
  */
 
 export const KEYBOARD_LAYOUT = {
   /** Letter columns across the full width. */
   letterColumns: 10,
-  /** Max fraction of viewport height for the keyboard block (letters + bottom). */
+  /** Max fraction of viewport height for the keyboard block (strip + letters + bottom). */
   maxKeyboardHeightFraction: 0.6,
+  /**
+   * Action-strip height as a fraction of letter-key height.
+   * Pad targets are drawn inside this strip.
+   */
+  actionStripHeightFractionOfKey: 0.6,
   /** Relative row stagger as a fraction of key width (row 0 = 0). */
   rowStaggerFractions: [0, 0.5, 1.0] as const,
   letterRows: [
@@ -19,7 +25,7 @@ export const KEYBOARD_LAYOUT = {
     ["z", "x", "c", "v", "b", "n", "m"],
   ] as const,
   bottomKeys: ["backspace", "space", "enter"] as const,
-  /** Vertical gap between rows as a fraction of key height. */
+  /** Vertical gap between strip/rows as a fraction of key height. */
   rowGapFraction: 0.08,
   /** Horizontal gap between keys as a fraction of key width. */
   keyGapFraction: 0.04,
@@ -46,6 +52,13 @@ export type KeyRectPx = {
   cy: number;
 };
 
+export type ActionStripPx = {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+};
+
 export type KeyboardGeometryPx = {
   viewportWidth: number;
   viewportHeight: number;
@@ -53,6 +66,7 @@ export type KeyboardGeometryPx = {
   keyHeight: number;
   keyboardTop: number;
   keyboardHeight: number;
+  actionStrip: ActionStripPx;
   keys: KeyRectPx[];
   letters: KeyRectPx[];
 };
@@ -77,29 +91,43 @@ export function computeKeyboardGeometryPx(
 
   const letterRowCount = cfg.letterRows.length;
   const bottomRowCount = 1;
-  const rowCount = letterRowCount + bottomRowCount;
+  const keyRowCount = letterRowCount + bottomRowCount;
+  // Bands: action strip + key rows; gaps between every consecutive band.
+  const bandCount = 1 + keyRowCount;
+  const gapCount = bandCount - 1;
   const maxKbH = viewportHeight * cfg.maxKeyboardHeightFraction;
-
-  // Solve keyHeight so (rows * h + gaps) ≤ maxKbH.
   const gapYFactor = cfg.rowGapFraction;
-  // total = rowCount * h + (rowCount - 1) * h * gapYFactor
+  const stripFrac = cfg.actionStripHeightFractionOfKey;
+
+  // total = stripFrac*h + keyRowCount*h + gapCount*h*gapYFactor
   const h =
-    maxKbH / (rowCount + (rowCount - 1) * gapYFactor);
+    maxKbH / (stripFrac + keyRowCount + gapCount * gapYFactor);
   const keyHeight = Math.max(28, h);
   const gapY = keyHeight * gapYFactor;
-  const keyboardHeight = rowCount * keyHeight + (rowCount - 1) * gapY;
+  const stripHeight = keyHeight * stripFrac;
+  const keyboardHeight =
+    stripHeight +
+    keyRowCount * keyHeight +
+    gapCount * gapY;
   const keyboardTop = viewportHeight - keyboardHeight;
 
+  const actionStrip: ActionStripPx = {
+    x: 0,
+    y: keyboardTop,
+    width: viewportWidth,
+    height: stripHeight,
+  };
+
   const keys: KeyRectPx[] = [];
+  const lettersTop = keyboardTop + stripHeight + gapY;
 
   cfg.letterRows.forEach((row, rowIndex) => {
     const stagger = cfg.rowStaggerFractions[rowIndex] ?? 0;
     const offsetX = stagger * keyPitch * 0.5;
-    // Centre shorter rows on the staggered origin within the full width.
     const rowSpan = row.length * keyPitch;
     const rowStart =
       offsetX + Math.max(0, (viewportWidth - offsetX - rowSpan) / 2);
-    const y = keyboardTop + rowIndex * (keyHeight + gapY);
+    const y = lettersTop + rowIndex * (keyHeight + gapY);
     row.forEach((letter, i) => {
       const x = rowStart + i * keyPitch + gapX / 2;
       keys.push({
@@ -116,9 +144,7 @@ export function computeKeyboardGeometryPx(
     });
   });
 
-  // Bottom row: ⌫ · space · ↵ spanning full width.
-  const bottomY =
-    keyboardTop + letterRowCount * (keyHeight + gapY);
+  const bottomY = lettersTop + letterRowCount * (keyHeight + gapY);
   const backW = keyWidth * 1.5;
   const enterW = keyWidth * 1.5;
   const spaceW = Math.max(
@@ -154,6 +180,7 @@ export function computeKeyboardGeometryPx(
     keyHeight,
     keyboardTop,
     keyboardHeight: clamp(keyboardHeight, 0, maxKbH + 1),
+    actionStrip,
     keys,
     letters: keys.filter((k) => k.kind === "letter"),
   };
@@ -176,4 +203,41 @@ export function hitTestKey(
     }
   }
   return null;
+}
+
+/** True if two axis-aligned rects overlap with positive area. */
+export function rectsOverlap(
+  a: { x: number; y: number; width: number; height: number },
+  b: { x: number; y: number; width: number; height: number },
+): boolean {
+  return (
+    a.x < b.x + b.width &&
+    a.x + a.width > b.x &&
+    a.y < b.y + b.height &&
+    a.y + a.height > b.y
+  );
+}
+
+/**
+ * Action pad inside the strip, horizontally centred on the key, width = key
+ * width clamped to the screen.
+ */
+export function actionPadInStrip(
+  key: KeyRectPx,
+  geo: KeyboardGeometryPx,
+): KeyRectPx {
+  const strip = geo.actionStrip;
+  const w = Math.min(key.width, geo.viewportWidth);
+  const x = clamp(key.cx - w / 2, 0, geo.viewportWidth - w);
+  return {
+    id: `pad:${key.id}`,
+    label: "pad",
+    kind: "special",
+    x,
+    y: strip.y,
+    width: w,
+    height: strip.height,
+    cx: x + w / 2,
+    cy: strip.y + strip.height / 2,
+  };
 }

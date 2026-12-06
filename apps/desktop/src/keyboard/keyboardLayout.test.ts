@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
   KEYBOARD_LAYOUT,
+  actionPadInStrip,
   computeKeyboardGeometryPx,
   hitTestKey,
+  rectsOverlap,
 } from "./keyboardLayout";
 import {
   letterKeyCentresFromGeometry,
@@ -35,6 +37,22 @@ describe("keyboardLayout", () => {
     const a = geo.letters.find((k) => k.id === "a")!;
     expect(hitTestKey(geo, a.cx, a.cy)?.id).toBe("a");
     expect(hitTestKey(geo, 0, 0)).toBeNull();
+  });
+
+  it("action strip does not overlap keys and pad sits in the strip", () => {
+    const geo = computeKeyboardGeometryPx(1000, 800);
+    expect(geo.actionStrip.height).toBeCloseTo(
+      geo.keyHeight * KEYBOARD_LAYOUT.actionStripHeightFractionOfKey,
+      5,
+    );
+    for (const k of geo.keys) {
+      expect(rectsOverlap(geo.actionStrip, k)).toBe(false);
+    }
+    const q = geo.letters.find((k) => k.id === "q")!;
+    const pad = actionPadInStrip(q, geo);
+    expect(pad.y).toBe(geo.actionStrip.y);
+    expect(pad.height).toBe(geo.actionStrip.height);
+    expect(Math.abs(pad.cx - q.cx)).toBeLessThan(0.5);
   });
 });
 

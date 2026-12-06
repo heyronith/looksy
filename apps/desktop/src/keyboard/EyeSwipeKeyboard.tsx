@@ -41,9 +41,15 @@ export function EyeSwipeKeyboard({
     [viewportWidth, viewportHeight],
   );
 
-  const textBottom = geo.keyboardTop;
+  // Candidate bar sits above the action strip with no overlap.
   const candidateH = Math.max(36, viewportHeight * 0.06);
-  const textH = Math.max(48, textBottom - candidateH - 16);
+  const candidateGap = 8;
+  const candidateTop = Math.max(
+    prompt ? 56 : 24,
+    geo.actionStrip.y - candidateH - candidateGap,
+  );
+  const textTop = prompt ? 48 : 16;
+  const textH = Math.max(48, candidateTop - textTop - 8);
 
   return (
     <div
@@ -80,7 +86,7 @@ export function EyeSwipeKeyboard({
           position: "absolute",
           left: 24,
           right: 24,
-          top: prompt ? 48 : 16,
+          top: textTop,
           height: textH,
           borderRadius: 8,
           background: "rgba(255,255,255,0.06)",
@@ -95,11 +101,12 @@ export function EyeSwipeKeyboard({
       </div>
 
       <div
+        data-candidate-bar
         style={{
           position: "absolute",
           left: 24,
           right: 24,
-          top: (prompt ? 48 : 16) + textH + 8,
+          top: candidateTop,
           height: candidateH,
           display: "grid",
           gridTemplateColumns: "1fr 1fr 1fr",
@@ -126,6 +133,21 @@ export function EyeSwipeKeyboard({
           </div>
         ))}
       </div>
+
+      <div
+        data-action-strip
+        style={{
+          position: "absolute",
+          left: geo.actionStrip.x,
+          top: geo.actionStrip.y,
+          width: geo.actionStrip.width,
+          height: geo.actionStrip.height,
+          background: "rgba(255,255,255,0.03)",
+          borderTop: "1px solid rgba(255,255,255,0.08)",
+          borderBottom: "1px solid rgba(255,255,255,0.08)",
+          pointerEvents: "none",
+        }}
+      />
 
       {geo.keys.map((k) => {
         const active = dwellTargetId === k.id;

@@ -308,8 +308,8 @@ export class EyeSwipeSession {
   }
 
   private candidateSlots(): CandidateSlot[] {
-    const top = this.geo.keyboardTop;
-    const y = Math.max(40, top - viewportCandidateY(this.geo));
+    const h = Math.max(36, this.geo.viewportHeight * 0.06);
+    const y = Math.max(40, this.geo.actionStrip.y - h - 8);
     const w = (this.geo.viewportWidth - 48 - 24) / 3;
     return [0, 1, 2].map((i) => ({
       index: i as 0 | 1 | 2,
@@ -317,7 +317,7 @@ export class EyeSwipeSession {
       x: 24 + i * (w + 12),
       y,
       width: w,
-      height: Math.max(36, this.geo.viewportHeight * 0.06),
+      height: h,
     }));
   }
 
@@ -489,8 +489,4 @@ export class EyeSwipeSession {
       },
     };
   }
-}
-
-function viewportCandidateY(geo: KeyboardGeometryPx): number {
-  return Math.max(36, geo.viewportHeight * 0.06) + 24;
 }

@@ -1,14 +1,23 @@
 /**
- * Reverse-crossing state machine for eye-swipe word start/end (Task 05.3).
+ * Reverse-crossing state machine for eye-swipe word start/end (Task 05.3b).
  *
- * Rest on a letter ≥ actionPadDwellMs → show pad above the key.
+ * Rest on a letter ≥ actionPadDwellMs → show pad in the action strip.
  * Enter pad, then return to the same key within reverseCrossingWindowMs → fire.
  * Leaving the pad toward a different key does not trigger.
+ *
+ * While a word is in progress every sample is recorded. On word_end the trace
+ * is cut at the last sample that hit the end key before gaze left toward the
+ * pad. Incomplete pad visits keep their samples in the swipe trace.
  */
 
 import { INTERACTION } from "./interactionConstants";
-import type { KeyId, KeyRectPx, KeyboardGeometryPx } from "./keyboardLayout";
-import { hitTestKey } from "./keyboardLayout";
+import {
+  actionPadInStrip,
+  hitTestKey,
+  type KeyId,
+  type KeyRectPx,
+  type KeyboardGeometryPx,
+} from "./keyboardLayout";
 
 export type GazeSampleIn = {
   tMs: number;
@@ -67,23 +76,10 @@ type Internal = {
   specialStartedAtMs: number | null;
   swipeStartedAtMs: number | null;
   swipeTrace: GazeSampleIn[];
+  /** Last swipeTrace index that hit the current end-key before leaving toward pad. */
+  endKeyLastHitIndex: number | null;
   faceLostSinceMs: number | null;
 };
-
-function actionPadForKey(key: KeyRectPx): KeyRectPx {
-  const h = key.height * INTERACTION.actionPadHeightFraction;
-  return {
-    id: `pad:${key.id}`,
-    label: "pad",
-    kind: "special",
-    x: key.x,
-    y: key.y - h,
-    width: key.width,
-    height: h,
-    cx: key.cx,
-    cy: key.y - h / 2,
-  };
-}
 
 function hitPad(pad: KeyRectPx, x: number, y: number): boolean {
   return (
@@ -107,6 +103,7 @@ export class ReverseCrossingMachine {
     specialStartedAtMs: null,
     swipeStartedAtMs: null,
     swipeTrace: [],
+    endKeyLastHitIndex: null,
     faceLostSinceMs: null,
   };
 
@@ -119,7 +116,6 @@ export class ReverseCrossingMachine {
       this.s.dwellKeyId
     ) {
       dwellTargetId = this.s.dwellKeyId;
-      // After pad is shown, dwell for pad appearance is complete.
       dwellProgress =
         this.s.phase === "pad_visible"
           ? 1
@@ -172,6 +168,7 @@ export class ReverseCrossingMachine {
       specialStartedAtMs: null,
       swipeStartedAtMs: null,
       swipeTrace: [],
+      endKeyLastHitIndex: null,
       faceLostSinceMs: null,
     };
     this.lastTMs = null;
@@ -182,8 +179,14 @@ export class ReverseCrossingMachine {
     this.s.wordInProgress = false;
     this.s.swipeTrace = [];
     this.s.swipeStartedAtMs = null;
+    this.s.endKeyLastHitIndex = null;
     this.hidePad();
     this.s.phase = "idle";
+  }
+
+  /** Test/harness: current swipe trace length (includes incomplete pad visits). */
+  getSwipeTraceLength(): number {
+    return this.s.swipeTrace.length;
   }
 
   private hidePad(): void {
@@ -228,18 +231,20 @@ export class ReverseCrossingMachine {
     const onPad =
       this.s.pad != null ? hitPad(this.s.pad, sample.xPx, sample.yPx) : false;
 
-    // Record swipe samples until (but not including) end-pad entry / return.
-    // Pad excursion and the reverse-crossing return are trimmed for the decoder.
-    const enteringEndPad =
-      this.s.wordInProgress &&
-      this.s.phase === "pad_visible" &&
-      onPad;
-    if (
-      this.s.wordInProgress &&
-      this.s.phase !== "pad_entered" &&
-      !enteringEndPad
-    ) {
+    // Always record while a word is in progress (pad visits included).
+    if (this.s.wordInProgress) {
       this.s.swipeTrace.push(sample);
+      // Track last on-end-key sample before leaving toward the pad — never
+      // while already in pad_entered (excludes pad excursion + return).
+      if (
+        this.s.phase !== "pad_entered" &&
+        hit &&
+        hit.kind === "letter" &&
+        ((this.s.padKeyId != null && hit.id === this.s.padKeyId) ||
+          (this.s.phase === "key_dwell" && this.s.dwellKeyId === hit.id))
+      ) {
+        this.s.endKeyLastHitIndex = this.s.swipeTrace.length - 1;
+      }
     }
 
     // Special keys: dwell only when not mid-swipe pad sequence.
@@ -286,14 +291,20 @@ export class ReverseCrossingMachine {
       return events;
     }
 
-    // Reset special dwell when leaving.
     this.s.specialKeyId = null;
     this.s.specialStartedAtMs = null;
 
     // Pad-entered: must return to same key within window.
-    if (this.s.phase === "pad_entered" && this.s.padKeyId && this.s.padEnteredAtMs != null) {
-      if (sample.tMs - this.s.padEnteredAtMs > INTERACTION.reverseCrossingWindowMs) {
-        // Timeout — hide pad, stay in current word state.
+    if (
+      this.s.phase === "pad_entered" &&
+      this.s.padKeyId &&
+      this.s.padEnteredAtMs != null
+    ) {
+      if (
+        sample.tMs - this.s.padEnteredAtMs >
+        INTERACTION.reverseCrossingWindowMs
+      ) {
+        // Incomplete pad visit — keep samples already recorded; hide pad.
         const hadPad = this.s.pad != null;
         this.hidePad();
         this.s.phase = this.s.wordInProgress ? "swiping" : "idle";
@@ -306,16 +317,22 @@ export class ReverseCrossingMachine {
           this.s.wordInProgress = true;
           this.s.swipeStartedAtMs = sample.tMs;
           this.s.swipeTrace = [sample];
+          this.s.endKeyLastHitIndex = null;
           this.hidePad();
           this.s.phase = "swiping";
           events.push({ type: "pad_hidden" });
           events.push({ type: "word_start", keyId, tMs: sample.tMs });
         } else {
-          // End-glance trim: last sample before end-pad entry only.
-          const trace = [...this.s.swipeTrace];
+          // Cut at last sample on the end key before leaving toward the pad.
+          const cut = this.s.endKeyLastHitIndex;
+          const trace =
+            cut != null
+              ? this.s.swipeTrace.slice(0, cut + 1)
+              : [...this.s.swipeTrace];
           this.s.wordInProgress = false;
           this.s.swipeTrace = [];
           this.s.swipeStartedAtMs = null;
+          this.s.endKeyLastHitIndex = null;
           this.hidePad();
           this.s.phase = "idle";
           events.push({ type: "pad_hidden" });
@@ -323,9 +340,8 @@ export class ReverseCrossingMachine {
         }
         return events;
       }
-      // Still on pad — wait.
       if (onPad) return events;
-      // Left pad toward a different key — cancel pad, no trigger.
+      // Left pad toward a different key — incomplete visit; keep samples.
       if (hit && hit.id !== this.s.padKeyId) {
         this.hidePad();
         this.s.phase = this.s.wordInProgress ? "swiping" : "idle";
@@ -341,8 +357,8 @@ export class ReverseCrossingMachine {
         this.s.padEnteredAtMs = sample.tMs;
         return events;
       }
-      // Left the key without entering pad — dismiss after leaving key.
       if (!hit || hit.id !== this.s.padKeyId) {
+        // Left key without completing — incomplete if they never entered pad.
         this.hidePad();
         this.s.phase = this.s.wordInProgress ? "swiping" : "idle";
         events.push({ type: "pad_hidden" });
@@ -350,12 +366,19 @@ export class ReverseCrossingMachine {
       return events;
     }
 
-    // Letter dwell → show pad.
+    // Letter dwell → show pad in the action strip.
     if (hit && hit.kind === "letter") {
-      if (this.s.dwellKeyId !== hit.id || this.s.phase === "idle" || this.s.phase === "swiping") {
+      if (
+        this.s.dwellKeyId !== hit.id ||
+        this.s.phase === "idle" ||
+        this.s.phase === "swiping"
+      ) {
         this.s.phase = "key_dwell";
         this.s.dwellKeyId = hit.id;
         this.s.dwellStartedAtMs = sample.tMs;
+        if (this.s.wordInProgress) {
+          this.s.endKeyLastHitIndex = this.s.swipeTrace.length - 1;
+        }
         events.push({
           type: "dwell_progress",
           targetId: hit.id,
@@ -367,10 +390,13 @@ export class ReverseCrossingMachine {
         this.s.dwellStartedAtMs != null &&
         sample.tMs - this.s.dwellStartedAtMs >= INTERACTION.actionPadDwellMs
       ) {
-        const pad = actionPadForKey(hit);
+        const pad = actionPadInStrip(hit, geo);
         this.s.pad = pad;
         this.s.padKeyId = hit.id;
         this.s.phase = "pad_visible";
+        if (this.s.wordInProgress) {
+          this.s.endKeyLastHitIndex = this.s.swipeTrace.length - 1;
+        }
         events.push({ type: "pad_shown", keyId: hit.id, pad });
         events.push({
           type: "dwell_progress",
@@ -391,7 +417,6 @@ export class ReverseCrossingMachine {
       return events;
     }
 
-    // Nothing relevant.
     if (this.s.phase === "key_dwell") {
       this.s.phase = this.s.wordInProgress ? "swiping" : "idle";
       this.s.dwellKeyId = null;
