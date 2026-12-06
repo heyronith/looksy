@@ -119,6 +119,39 @@ export function computeGlanceLabGeometryPx(
   };
 }
 
+/**
+ * Adapt glance-lab geometry to the swipe-lab region machine's shape
+ * (adds the prompt band above the keyboard). Used by swipe lab v2.
+ */
+export function glanceLabGeometryForSwipeRegions(
+  geo: GlanceLabGeometryPx,
+): {
+  viewportWidth: number;
+  viewportHeight: number;
+  keyWidth: number;
+  keyHeight: number;
+  keyboard: { x: number; y: number; width: number; height: number };
+  prompt: { x: number; y: number; width: number; height: number };
+  keys: GlanceLabKeyRectPx[];
+  letters: GlanceLabKeyRectPx[];
+} {
+  return {
+    viewportWidth: geo.viewportWidth,
+    viewportHeight: geo.viewportHeight,
+    keyWidth: geo.keyWidth,
+    keyHeight: geo.keyHeight,
+    keyboard: geo.keyboard,
+    prompt: {
+      x: 0,
+      y: 0,
+      width: geo.viewportWidth,
+      height: Math.max(0, geo.keyboard.y),
+    },
+    keys: geo.keys,
+    letters: geo.letters,
+  };
+}
+
 /** Row offset in key units for tests / diagnostics. */
 export function glanceLabRowOffsetU(rowIndex: number): number {
   return GLANCE_LAB_LAYOUT.rowOffsetU[rowIndex] ?? 0;

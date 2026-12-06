@@ -25,7 +25,14 @@ export type HostToDecoder =
       candidatePoolSize?: number;
     }
   | { type: "set_keys"; requestId: number; keys: Record<string, KeyCentreDegrees> }
-  | { type: "decode"; requestId: number; trace: DecoderTraceMessage };
+  | {
+      type: "decode";
+      requestId: number;
+      trace: DecoderTraceMessage;
+      /** Task 05.6: override DP σ / fixed fixation bias for measured noise. */
+      alignSigmaDeg?: number;
+      fixationBiasDeg?: [number, number];
+    };
 
 export type DecoderToHost =
   | { type: "ready"; requestId: number; lexiconWords: number; candidateWords: number }
@@ -85,7 +92,10 @@ export class DecoderService {
         case "decode": {
           if (!this.decoder) throw new Error("decoder not initialized");
           const t0 = performance.now();
-          const candidates = this.decoder.decodeTrace(msg.trace);
+          const candidates = this.decoder.decodeTrace(msg.trace, {
+            alignSigmaDeg: msg.alignSigmaDeg,
+            fixationBiasDeg: msg.fixationBiasDeg,
+          });
           return {
             type: "decode_result",
             requestId: msg.requestId,

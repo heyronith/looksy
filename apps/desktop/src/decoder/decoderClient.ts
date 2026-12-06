@@ -70,10 +70,21 @@ export class DecoderClient {
     if (res.type !== "ready") throw new Error(`unexpected decoder response: ${res.type}`);
   }
 
-  async decode(trace: DecoderTraceMessage): Promise<DecodeResult> {
+  async decode(
+    trace: DecoderTraceMessage,
+    options?: {
+      alignSigmaDeg?: number;
+      fixationBiasDeg?: [number, number];
+    },
+  ): Promise<DecodeResult> {
     if (!this.ready) throw new Error("decoder not ready");
     const t0 = performance.now();
-    const res = await this.request({ type: "decode", trace });
+    const res = await this.request({
+      type: "decode",
+      trace,
+      alignSigmaDeg: options?.alignSigmaDeg,
+      fixationBiasDeg: options?.fixationBiasDeg,
+    });
     if (res.type !== "decode_result") {
       throw new Error(`unexpected decoder response: ${res.type}`);
     }

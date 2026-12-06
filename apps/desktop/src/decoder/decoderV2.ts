@@ -47,7 +47,18 @@ export class DecoderV2 {
     return xy;
   }
 
-  decodeTrace(trace: GazeTrace): DecoderV2Candidate[] {
+  /**
+   * Decode a gaze trace. Optional overrides (Task 05.6):
+   * - `alignSigmaDeg` replaces DP σ while keeping the rest of v2_30 / shape term
+   * - `fixationBiasDeg` subtracts a fixed (dx, dy) before alignment (no refine)
+   */
+  decodeTrace(
+    trace: GazeTrace,
+    options?: {
+      alignSigmaDeg?: number;
+      fixationBiasDeg?: readonly [number, number];
+    },
+  ): DecoderV2Candidate[] {
     const p = this.params;
     // Widened v1 prune: best `v1_pool` by geometric score.
     const v1 = this.shark.decodeTrace(trace, p.v1_pool);
@@ -57,6 +68,11 @@ export class DecoderV2 {
       dispersionDeg: p.dispersion_deg,
       smoothSamples: p.smooth_samples,
     });
+    const alignParams =
+      options?.alignSigmaDeg != null
+        ? { ...p.align, sigma_deg: options.alignSigmaDeg }
+        : p.align;
+    const fixedBias = options?.fixationBiasDeg;
     const scored: DecoderV2Candidate[] = [];
     for (const c of v1) {
       const nlp = -this.lexicon.logProb(c.word);
@@ -69,8 +85,9 @@ export class DecoderV2 {
         score = p.b_v1 * c.score;
       } else {
         const ar = alignWord(fixations, c.word, this.keys, {
-          params: p.align,
-          refineBias: true,
+          params: alignParams,
+          refineBias: fixedBias == null,
+          bias: fixedBias,
           keyXY: this.keyXY(c.word),
         });
         // Length-normalize so under-detection does not prefer short words.

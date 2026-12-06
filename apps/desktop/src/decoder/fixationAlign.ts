@@ -146,10 +146,30 @@ export function alignWord(
   fixations: readonly Fixation[],
   word: string,
   keys: KeyCentreMap,
-  options: { params?: AlignParams; refineBias?: boolean; keyXY?: ArrayLike<number> } = {},
+  options: {
+    params?: AlignParams;
+    refineBias?: boolean;
+    /** Fixed bias subtracted from fixations (Task 05.6 measured noise). */
+    bias?: readonly [number, number];
+    keyXY?: ArrayLike<number>;
+  } = {},
 ): AlignResult {
   const params = options.params ?? DEFAULT_ALIGN_PARAMS;
   const keyXY = options.keyXY ?? wordKeyXY(word, keys);
+  if (options.bias) {
+    const withBias = alignFixationsToKeys(
+      fixations,
+      keyXY,
+      params,
+      options.bias,
+    );
+    return {
+      cost: withBias.cost,
+      n_matched: withBias.n_matched,
+      bias_x: options.bias[0],
+      bias_y: options.bias[1],
+    };
+  }
   const first = alignFixationsToKeys(fixations, keyXY, params);
   if (options.refineBias === false || first.n_matched === 0) return first;
   const second = alignFixationsToKeys(fixations, keyXY, params, [

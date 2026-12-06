@@ -87,6 +87,31 @@ export {
 export { SwipeLabHost } from "./SwipeLabHost";
 export { SwipeLabKeyboard } from "./SwipeLabKeyboard";
 export {
+  computeGlanceCheckStats,
+  SWIPE_LAB_V2_GATE_MEDIAN_DEG,
+  SWIPE_LAB_V2_SIGMA_FLOOR_DEG,
+  keyLikelihoods,
+  keyPosteriors,
+} from "./swipeLabV2Noise";
+export {
+  decodeSwipeLabV2Dual,
+  translateTrace,
+} from "./swipeLabV2Decode";
+export {
+  buildSwipeLabV2Export,
+  swipeLabV2ExportJson,
+  swipeLabV2PassesAggregateGuard,
+  swipeLabV2TraceFieldsAreAllowed,
+} from "./swipeLabV2Export";
+export {
+  heatmapTargetOpacities,
+  HeatmapSmoother,
+  heatMapScheduledOn,
+} from "./swipeLabV2Heatmap";
+export { SwipeLabV2Session } from "./swipeLabV2Session";
+export { SwipeLabV2Host } from "./SwipeLabV2Host";
+export { SwipeLabV2Keyboard } from "./SwipeLabV2Keyboard";
+export {
   GLANCE_LAB_LAYOUT,
   computeGlanceLabGeometryPx,
   glanceLabRowOffsetU,
