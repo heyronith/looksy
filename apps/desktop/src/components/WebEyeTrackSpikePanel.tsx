@@ -29,17 +29,24 @@ export function WebEyeTrackSpikePanel({ bundle }: Props) {
     }
   }
 
-  const methods = ["wet_raw", "wet_kalman", "uv_affine_baseline", "wet_refit"] as const;
+  const methods = [
+    "wet_raw",
+    "wet_kalman",
+    "uv_affine_baseline",
+    "wet_refit",
+    "fused",
+  ] as const;
 
   return (
     <section className="diagnostics-panel" aria-labelledby="wet-spike-heading">
       <h3 id="wet-spike-heading" className="subheading">
-        WebEyeTrack spike (Task 04.0)
+        WebEyeTrack spike (Task 04.2)
       </h3>
       <p className="panel-copy">
         Backend <strong>{bundle.tfjsBackend}</strong> · upstream{" "}
         <strong>{bundle.upstreamCommit.slice(0, 7)}</strong> · app SHA{" "}
-        <strong>{bundle.appGitSha}</strong>
+        <strong>{bundle.appGitSha}</strong> · protocol{" "}
+        <strong>{bundle.protocol.kind}</strong>
       </p>
       <pre className="accuracy-report" aria-label="Timing and counts">
         {`stepWithLandmarks ms median ${fmt(bundle.timing.medianStepMs)} · p90 ${fmt(bundle.timing.p90StepMs)} · effective fps ${fmt(bundle.timing.effectiveFps, 1)}
@@ -50,7 +57,7 @@ lastError: ${bundle.lastErrorMessage ?? "—"}`}
       {bundle.passes.map((pass) => (
         <pre key={pass.pass} className="accuracy-report" aria-label={`Pass ${pass.pass}`}>
           {[
-            `Pass ${pass.pass}`,
+            `Pass ${pass.pass} · ${fmt(pass.minutesSinceCalibration, 2)} min since calib`,
             "method              med_deg  p90_deg  med_h  med_v  med_jitter",
             ...methods.map((m) => {
               const s = pass.summaryByMethod[m];
@@ -70,4 +77,3 @@ lastError: ${bundle.lastErrorMessage ?? "—"}`}
     </section>
   );
 }
-

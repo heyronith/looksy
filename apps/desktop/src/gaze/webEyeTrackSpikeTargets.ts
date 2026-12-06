@@ -14,13 +14,25 @@ export const SPIKE_VALIDATION_TIMEOUT_MS = 3_000;
 export const SPIKE_VALIDATION_MIN_ACCEPTED = 5;
 export const SPIKE_VALIDATION_TIMEOUT_MIN_SAMPLES = 3;
 export const SPIKE_VALIDATION_DOT_COUNT = 16;
-/** Short seated break — keeps a full 25+16+16 run within ~5 minutes. */
+/** Drift session (Task 04.2): validation passes after one calibration. */
+export const SPIKE_VALIDATION_PASS_COUNT = 4;
+/**
+ * Breaks between validation passes (ms). Length must be PASS_COUNT - 1.
+ * Pass starts at ~0, ~3, ~6, ~10 min after calibration.
+ */
+export const SPIKE_BREAKS_MS = [180_000, 180_000, 240_000] as const;
+/** Legacy Task 04.1 single short break (kept for the optional quick spike). */
 export const SPIKE_BREAK_MS = 30_000;
 /** WET calibData cap — only the 3×3 adapt subset is pushed to adapt(). */
 export const SPIKE_MAX_POINTS = 9;
 /** Trimmed LS for wet_refit: drop worst fraction each iteration. */
 export const SPIKE_REFIT_DROP_FRACTION = 0.2;
 export const SPIKE_REFIT_MAX_ITERATIONS = 3;
+
+export const WET_SPIKE_BREAK_TEXT =
+  "Break — sit as you normally would. You can look away or at your phone. Don't leave this screen.";
+
+export const WET_SPIKE_BREAK_CONTINUE_TEXT = "Press Space to continue";
 
 function gridPoints(values: number[], prefix: string): CalibrationTarget[] {
   const out: CalibrationTarget[] = [];
@@ -61,19 +73,36 @@ export function isWetSpikeAdaptTarget(t: { x: number; y: number }): boolean {
   return ADAPT_KEYS.has(key(t));
 }
 
+const PASS_SEEDS = [0x85ebca6b, 0xc2b2ae35, 0x27d4eb2d, 0x165667b1] as const;
+
+function shuffleValidationPass(seed: number, pass: number): CalibrationTarget[] {
+  const rand = mulberry32(seed ^ PASS_SEEDS[(pass - 1) % PASS_SEEDS.length]!);
+  return shuffleInPlace(
+    WEBEYETRACK_SPIKE_VALIDATION_TARGETS.map((t) => ({
+      ...t,
+      id: `pass${pass}-${t.id}`,
+    })),
+    rand,
+  );
+}
+
 /**
  * Calibration order: shuffled 9 adapt dots first, then shuffled 16 record-only
- * dots, so the WET model is fixed before record-only + validation.
+ * dots. Validation: `passCount` freshly shuffled copies of the same 16 targets.
  */
-export function buildWebEyeTrackSpikeTargets(seed: number): {
+export function buildWebEyeTrackSpikeTargets(
+  seed: number,
+  passCount: number = SPIKE_VALIDATION_PASS_COUNT,
+): {
   calibration: CalibrationTarget[];
+  validationPasses: CalibrationTarget[][];
+  /** @deprecated use validationPasses[0] */
   pass1: CalibrationTarget[];
+  /** @deprecated use validationPasses[1] */
   pass2: CalibrationTarget[];
 } {
   const randAdapt = mulberry32(seed ^ 0x9e3779b9);
   const randRecord = mulberry32(seed ^ 0x7f4a7c15);
-  const rand1 = mulberry32(seed ^ 0x85ebca6b);
-  const rand2 = mulberry32(seed ^ 0xc2b2ae35);
 
   const adapt = WEBEYETRACK_SPIKE_CALIBRATION_TARGETS.filter(isWetSpikeAdaptTarget).map(
     (t) => ({ ...t, usedForAdapt: true as const }),
@@ -82,18 +111,17 @@ export function buildWebEyeTrackSpikeTargets(seed: number): {
     (t) => !isWetSpikeAdaptTarget(t),
   ).map((t) => ({ ...t, usedForAdapt: false as const }));
 
+  const validationPasses = Array.from({ length: passCount }, (_, i) =>
+    shuffleValidationPass(seed, i + 1),
+  );
+
   return {
     calibration: [
       ...shuffleInPlace(adapt, randAdapt),
       ...shuffleInPlace(record, randRecord),
     ],
-    pass1: shuffleInPlace(
-      WEBEYETRACK_SPIKE_VALIDATION_TARGETS.map((t) => ({ ...t, id: `pass1-${t.id}` })),
-      rand1,
-    ),
-    pass2: shuffleInPlace(
-      WEBEYETRACK_SPIKE_VALIDATION_TARGETS.map((t) => ({ ...t, id: `pass2-${t.id}` })),
-      rand2,
-    ),
+    validationPasses,
+    pass1: validationPasses[0] ?? [],
+    pass2: validationPasses[1] ?? [],
   };
 }

@@ -19,6 +19,7 @@ import { auditCollectionGate } from "./auditCollectionGate";
 import {
   buildWebEyeTrackSpikeTargets,
   SPIKE_BREAK_MS,
+  SPIKE_BREAKS_MS,
   SPIKE_CALIB_ACCEPTED_FRAMES,
   SPIKE_CALIB_DOT_COUNT,
   SPIKE_CALIB_SETTLE_MS,
@@ -28,10 +29,13 @@ import {
   SPIKE_REFIT_MAX_ITERATIONS,
   SPIKE_VALIDATION_DOT_COUNT,
   SPIKE_VALIDATION_MIN_ACCEPTED,
+  SPIKE_VALIDATION_PASS_COUNT,
   SPIKE_VALIDATION_RECORD_MS,
   SPIKE_VALIDATION_SETTLE_MS,
   SPIKE_VALIDATION_TIMEOUT_MIN_SAMPLES,
   SPIKE_VALIDATION_TIMEOUT_MS,
+  WET_SPIKE_BREAK_CONTINUE_TEXT,
+  WET_SPIKE_BREAK_TEXT,
 } from "./webEyeTrackSpikeTargets";
 import {
   applyAffine2x3Flat,
@@ -39,11 +43,15 @@ import {
 } from "./webEyeTrackSpikeRefit";
 import { truncateErrorMessage, WET_SPIKE_INSTRUCTION_TEXT } from "./webEyeTrackSpikeUi";
 
+/** Drift = 4 passes / long breaks (default). Legacy = 2 passes / 30s break. */
+export type SpikeProtocolKind = "drift" | "legacy";
+
 export type MethodId =
   | "wet_raw"
   | "wet_kalman"
   | "uv_affine_baseline"
-  | "wet_refit";
+  | "wet_refit"
+  | "fused";
 type DotStatus = "ok" | "skipped_timeout";
 
 type DotMethodStats = {
@@ -59,6 +67,7 @@ export type SpikeMedianPred = {
   wetKalman: { x: number; y: number } | null;
   baseline: { x: number; y: number } | null;
   wetRefit: { x: number; y: number } | null;
+  fused: { x: number; y: number } | null;
 };
 
 export type SpikeSignedErr = {
@@ -82,8 +91,18 @@ export type SpikeDotAggregate = {
     wetKalman: SpikeSignedErr;
     baseline: SpikeSignedErr;
     wetRefit: SpikeSignedErr;
+    fused: SpikeSignedErr;
   };
 };
+
+/** Mean of wet_refit and landmark baseline in plane-normalized coords. */
+export function fusePlanePoints(
+  wetRefit: { x: number; y: number } | null | undefined,
+  baseline: { x: number; y: number } | null | undefined,
+): { x: number; y: number } | null {
+  if (!wetRefit || !baseline) return null;
+  return { x: (wetRefit.x + baseline.x) / 2, y: (wetRefit.y + baseline.y) / 2 };
+}
 
 export type SpikeTfMemorySnap = {
   /** tf.memory().numTensors — renamed so export JSON avoids banned "tensor". */
@@ -98,6 +117,7 @@ type StepSample = {
   wetKalmanNorm: { x: number; y: number };
   wetRefitNorm: { x: number; y: number } | null;
   baselineNorm: { x: number; y: number } | null;
+  fusedNorm: { x: number; y: number } | null;
   durationMs: number;
 };
 
@@ -115,7 +135,9 @@ type CalibCacheSample = {
 };
 
 export type SpikePassAggregate = {
-  pass: 1 | 2;
+  pass: number;
+  /** Elapsed minutes from end of calibration to this pass start. */
+  minutesSinceCalibration: number;
   dots: SpikeDotAggregate[];
   summaryByMethod: Record<
     MethodId,
@@ -130,13 +152,14 @@ export type SpikePassAggregate = {
 };
 
 export type WebEyeTrackSpikeBundle = {
-  schemaVersion: 2;
+  schemaVersion: 3;
   createdAtMs: number;
   appGitSha: string;
   upstreamCommit: string;
   modelSha256: { modelJson: string; group1Shard1of1: string };
   tfjsBackend: "webgl" | "cpu";
   protocol: {
+    kind: SpikeProtocolKind;
     calibration: {
       settleMs: number;
       acceptedFrames: number;
@@ -149,8 +172,9 @@ export type WebEyeTrackSpikeBundle = {
       timeoutMs: number;
       minAcceptedFrames: number;
       dotCount: number;
+      passCount: number;
     };
-    breakMs: number;
+    breaksMs: number[];
     maxPoints: number;
   };
   display: {
@@ -181,8 +205,7 @@ export type WebEyeTrackSpikeBundle = {
   wetRefitDroppedIds: string[];
   memory: {
     afterCalib: SpikeTfMemorySnap | null;
-    afterPass1: SpikeTfMemorySnap | null;
-    afterPass2: SpikeTfMemorySnap | null;
+    afterPasses: Array<SpikeTfMemorySnap | null>;
   };
   timing: { medianStepMs: number | null; p90StepMs: number | null; effectiveFps: number | null };
   calibration: SpikeDotAggregate[];
@@ -195,8 +218,11 @@ export type WebEyeTrackSpikePhase =
   | "instructions"
   | "calibration"
   | "validation_pass1"
-  | "break"
   | "validation_pass2"
+  | "validation_pass3"
+  | "validation_pass4"
+  | "break"
+  | "break_ready"
   | "analyzing"
   | "complete"
   | "cancelled"
@@ -259,6 +285,8 @@ export type WebEyeTrackSpikeSessionOptions = {
   nowMs?: () => number;
   appGitSha?: string;
   createEngine?: WetEngineFactory;
+  /** Default drift (4 passes). Pass "legacy" for the old 2-pass quick spike. */
+  protocolKind?: SpikeProtocolKind;
 };
 
 const NULL_METHOD_STATS: DotMethodStats = {
@@ -276,7 +304,28 @@ const NULL_MEDIAN_PRED: SpikeMedianPred = {
   wetKalman: null,
   baseline: null,
   wetRefit: null,
+  fused: null,
 };
+
+const NULL_PER_METHOD: Record<MethodId, DotMethodStats> = {
+  wet_raw: { ...NULL_METHOD_STATS },
+  wet_kalman: { ...NULL_METHOD_STATS },
+  uv_affine_baseline: { ...NULL_METHOD_STATS },
+  wet_refit: { ...NULL_METHOD_STATS },
+  fused: { ...NULL_METHOD_STATS },
+};
+
+const NULL_SIGNED_ALL = {
+  wetRaw: { ...NULL_SIGNED },
+  wetKalman: { ...NULL_SIGNED },
+  baseline: { ...NULL_SIGNED },
+  wetRefit: { ...NULL_SIGNED },
+  fused: { ...NULL_SIGNED },
+};
+
+function validationPhaseName(pass: number): WebEyeTrackSpikePhase {
+  return `validation_pass${pass}` as WebEyeTrackSpikePhase;
+}
 
 async function defaultCreateEngine(maxPoints: number): Promise<WetEngine> {
   const mod = await import("../vendor/webeyetrack/WebEyeTrack");
@@ -325,7 +374,7 @@ export class WebEyeTrackSpikeSession {
   private message: string | null = null;
   private index = 0;
   private currentTargets: CalibrationTarget[] = [];
-  private currentPass: 1 | 2 | null = null;
+  private currentPass: number | null = null;
   private shownAtMs: number | null = null;
   private breakUntilMs: number | null = null;
   private pointSamples: StepSample[] = [];
@@ -337,8 +386,12 @@ export class WebEyeTrackSpikeSession {
   }> = [];
   private baselineFit: ReturnType<typeof fitCalibrationModel> | null = null;
   private calibDots: SpikeDotAggregate[] = [];
-  private pass1Dots: SpikeDotAggregate[] = [];
-  private pass2Dots: SpikeDotAggregate[] = [];
+  private passDots: SpikeDotAggregate[][] = [];
+  private passStartMs: number[] = [];
+  private validationPasses: CalibrationTarget[][] = [];
+  private breaksMs: number[] = [...SPIKE_BREAKS_MS];
+  private passCount = SPIKE_VALIDATION_PASS_COUNT;
+  private calibrationEndedAtMs: number | null = null;
   private wetAffineMatrix: number[] | null = null;
   private wetRefitMatrix: number[] | null = null;
   private wetRefitDroppedIds: string[] = [];
@@ -346,9 +399,8 @@ export class WebEyeTrackSpikeSession {
   private pendingMsToConfirm: number | null = null;
   private memorySnaps: {
     afterCalib: SpikeTfMemorySnap | null;
-    afterPass1: SpikeTfMemorySnap | null;
-    afterPass2: SpikeTfMemorySnap | null;
-  } = { afterCalib: null, afterPass1: null, afterPass2: null };
+    afterPasses: Array<SpikeTfMemorySnap | null>;
+  } = { afterCalib: null, afterPasses: [] };
   private bundle: WebEyeTrackSpikeBundle | null = null;
   private wet: WetEngine | null = null;
   private backend: "webgl" | "cpu" | null = null;
@@ -373,11 +425,13 @@ export class WebEyeTrackSpikeSession {
   private readonly nowMs: () => number;
   private readonly appGitSha: string;
   private readonly createEngine: WetEngineFactory;
+  private protocolKind: SpikeProtocolKind;
 
   constructor(options: WebEyeTrackSpikeSessionOptions = {}) {
     this.nowMs = options.nowMs ?? (() => Date.now());
     this.appGitSha = options.appGitSha ?? "unknown";
     this.createEngine = options.createEngine ?? defaultCreateEngine;
+    this.protocolKind = options.protocolKind ?? "drift";
   }
 
   clock(): () => number {
@@ -402,12 +456,14 @@ export class WebEyeTrackSpikeSession {
     this.currentPass = null;
     this.bundle = null;
     this.calibDots = [];
-    this.pass1Dots = [];
-    this.pass2Dots = [];
+    this.passDots = [];
+    this.passStartMs = [];
+    this.validationPasses = [];
+    this.calibrationEndedAtMs = null;
     this.wetAffineMatrix = null;
     this.wetRefitMatrix = null;
     this.wetRefitDroppedIds = [];
-    this.memorySnaps = { afterCalib: null, afterPass1: null, afterPass2: null };
+    this.memorySnaps = { afterCalib: null, afterPasses: [] };
     this.fitRows = [];
     this.baselineFit = null;
     this.stepDurations = [];
@@ -448,11 +504,17 @@ export class WebEyeTrackSpikeSession {
     frozenDpr: number;
     physicalDisplay: PhysicalDisplayConfig;
     angularCtx: AngularGeometryContext;
+    protocolKind?: SpikeProtocolKind;
   }): Promise<WebEyeTrackSpikeSnapshot> {
     if (this.phase !== "preparing") {
       this.message = "WebEyeTrack spike is not preparing — restart required.";
       return this.getSnapshot();
     }
+    if (options.protocolKind) this.protocolKind = options.protocolKind;
+    this.passCount =
+      this.protocolKind === "legacy" ? 2 : SPIKE_VALIDATION_PASS_COUNT;
+    this.breaksMs =
+      this.protocolKind === "legacy" ? [SPIKE_BREAK_MS] : [...SPIKE_BREAKS_MS];
     this.message = "Loading WebEyeTrack model offline…";
     this.frozenPlane = { ...options.frozenPlane };
     this.frozenWindow = { ...options.frozenWindow };
@@ -473,7 +535,11 @@ export class WebEyeTrackSpikeSession {
       this.disposeRuntimeOnly();
       return this.getSnapshot();
     }
-    const targets = buildWebEyeTrackSpikeTargets(options.seed);
+    const targets = buildWebEyeTrackSpikeTargets(options.seed, this.passCount);
+    this.validationPasses = targets.validationPasses;
+    this.passDots = Array.from({ length: this.passCount }, () => []);
+    this.passStartMs = Array.from({ length: this.passCount }, () => 0);
+    this.memorySnaps.afterPasses = Array.from({ length: this.passCount }, () => null);
     this.currentTargets = targets.calibration;
     this.index = 0;
     this.shownAtMs = null;
@@ -492,11 +558,7 @@ export class WebEyeTrackSpikeSession {
   }
 
   notifyTargetDisplayed(atMs?: number): WebEyeTrackSpikeSnapshot {
-    if (
-      this.phase !== "calibration" &&
-      this.phase !== "validation_pass1" &&
-      this.phase !== "validation_pass2"
-    ) {
+    if (this.phase !== "calibration" && !this.isValidationPhase()) {
       return this.getSnapshot();
     }
     this.shownAtMs = atMs ?? this.nowMs();
@@ -508,8 +570,7 @@ export class WebEyeTrackSpikeSession {
   }
 
   /**
-   * Space: dismiss instructions, or confirm attention on the current dot.
-   * Settle / timeout / recording clocks start only after this confirm.
+   * Space: dismiss instructions, end break_ready → next pass, or confirm a dot.
    */
   confirmAttention(atMs?: number): WebEyeTrackSpikeSnapshot {
     const now = atMs ?? this.nowMs();
@@ -522,10 +583,12 @@ export class WebEyeTrackSpikeSession {
       this.message = `Calibration: Space to confirm, then hold. · backend ${this.backend}`;
       return this.getSnapshot();
     }
+    if (this.phase === "break_ready") {
+      this.startNextValidationPass(now);
+      return this.getSnapshot();
+    }
     if (
-      (this.phase === "calibration" ||
-        this.phase === "validation_pass1" ||
-        this.phase === "validation_pass2") &&
+      (this.phase === "calibration" || this.isValidationPhase()) &&
       this.shownAtMs != null &&
       this.confirmedAtMs == null
     ) {
@@ -564,11 +627,7 @@ export class WebEyeTrackSpikeSession {
     timestampMs: number;
   }): Promise<WebEyeTrackSpikeSnapshot> {
     if (!this.wet) return this.getSnapshot();
-    if (
-      this.phase !== "calibration" &&
-      this.phase !== "validation_pass1" &&
-      this.phase !== "validation_pass2"
-    ) {
+    if (this.phase !== "calibration" && !this.isValidationPhase()) {
       return this.getSnapshot();
     }
     const current = this.currentTargets[this.index];
@@ -646,25 +705,16 @@ export class WebEyeTrackSpikeSession {
   tick(): WebEyeTrackSpikeSnapshot {
     if (this.phase !== "break" || this.breakUntilMs == null) return this.getSnapshot();
     if (this.nowMs() >= this.breakUntilMs) {
-      const targets = buildWebEyeTrackSpikeTargets(this.nowMs() >>> 0);
-      this.phase = "validation_pass2";
-      this.currentPass = 2;
-      this.currentTargets = targets.pass2;
-      this.index = 0;
-      this.shownAtMs = null;
-      this.confirmedAtMs = null;
-      this.pendingMsToConfirm = null;
-      this.message = "Validation pass 2 (no recalibration).";
+      this.phase = "break_ready";
+      this.breakUntilMs = null;
+      this.message = WET_SPIKE_BREAK_CONTINUE_TEXT;
     }
     return this.getSnapshot();
   }
 
   getSnapshot(): WebEyeTrackSpikeSnapshot {
     const now = this.nowMs();
-    const onDotPhase =
-      this.phase === "calibration" ||
-      this.phase === "validation_pass1" ||
-      this.phase === "validation_pass2";
+    const onDotPhase = this.phase === "calibration" || this.isValidationPhase();
     const current = onDotPhase ? (this.currentTargets[this.index] ?? null) : null;
     const settleMs =
       this.phase === "calibration" ? SPIKE_CALIB_SETTLE_MS : SPIKE_VALIDATION_SETTLE_MS;
@@ -675,21 +725,27 @@ export class WebEyeTrackSpikeSession {
     const needed =
       this.phase === "calibration"
         ? SPIKE_CALIB_ACCEPTED_FRAMES
-        : this.phase === "validation_pass1" || this.phase === "validation_pass2"
+        : this.isValidationPhase()
           ? SPIKE_VALIDATION_MIN_ACCEPTED
           : 0;
     const progressDen =
-      SPIKE_CALIB_DOT_COUNT + SPIKE_VALIDATION_DOT_COUNT + SPIKE_VALIDATION_DOT_COUNT;
-    const progressNum =
-      this.phase === "validation_pass2"
-        ? SPIKE_CALIB_DOT_COUNT + SPIKE_VALIDATION_DOT_COUNT + this.index
-        : this.phase === "break" || this.phase === "analyzing" || this.phase === "complete"
-          ? SPIKE_CALIB_DOT_COUNT + SPIKE_VALIDATION_DOT_COUNT
-          : this.phase === "validation_pass1"
-            ? SPIKE_CALIB_DOT_COUNT + this.index
-            : this.phase === "calibration"
-              ? this.index
-              : 0;
+      SPIKE_CALIB_DOT_COUNT + this.passCount * SPIKE_VALIDATION_DOT_COUNT;
+    const passNum = this.validationPassNumber();
+    let progressNum = 0;
+    if (this.phase === "calibration") {
+      progressNum = this.index;
+    } else if (passNum != null) {
+      progressNum =
+        SPIKE_CALIB_DOT_COUNT + (passNum - 1) * SPIKE_VALIDATION_DOT_COUNT + this.index;
+    } else if (
+      this.phase === "break" ||
+      this.phase === "break_ready" ||
+      this.phase === "analyzing" ||
+      this.phase === "complete"
+    ) {
+      const completedPasses = this.currentPass ?? 0;
+      progressNum = SPIKE_CALIB_DOT_COUNT + completedPasses * SPIKE_VALIDATION_DOT_COUNT;
+    }
     return {
       mode: "webeyetrack_spike",
       phase: this.phase,
@@ -705,7 +761,10 @@ export class WebEyeTrackSpikeSession {
       collected: this.pointSamples.length,
       needed,
       settleRemainingMs,
-      breakRemainingMs: this.breakUntilMs == null ? 0 : Math.max(0, this.breakUntilMs - now),
+      breakRemainingMs:
+        this.phase === "break" && this.breakUntilMs != null
+          ? Math.max(0, this.breakUntilMs - now)
+          : 0,
       bundle: this.bundle,
       tfjsBackend: this.backend,
       acceptedTotal: this.acceptedStepTimestamps.length,
@@ -715,7 +774,29 @@ export class WebEyeTrackSpikeSession {
   }
 
   private isValidationPhase(): boolean {
-    return this.phase === "validation_pass1" || this.phase === "validation_pass2";
+    return this.validationPassNumber() != null;
+  }
+
+  private validationPassNumber(): number | null {
+    const m = /^validation_pass(\d+)$/.exec(this.phase);
+    return m ? Number(m[1]) : null;
+  }
+
+  private startNextValidationPass(nowMs: number): void {
+    const nextPass = (this.currentPass ?? 0) + 1;
+    if (nextPass > this.passCount) {
+      void this.finish();
+      return;
+    }
+    this.currentPass = nextPass;
+    this.phase = validationPhaseName(nextPass);
+    this.currentTargets = this.validationPasses[nextPass - 1] ?? [];
+    this.index = 0;
+    this.shownAtMs = null;
+    this.confirmedAtMs = null;
+    this.pendingMsToConfirm = null;
+    this.passStartMs[nextPass - 1] = nowMs;
+    this.message = `Validation pass ${nextPass}: Space to confirm, then hold.`;
   }
 
   private async collectCalibrationSample(
@@ -776,6 +857,7 @@ export class WebEyeTrackSpikeSession {
           wetKalmanNorm: s.wetKalmanNorm,
           wetRefitNorm: null,
           baselineNorm: null,
+          fusedNorm: null,
           durationMs: 0,
         })),
         "ok",
@@ -810,12 +892,14 @@ export class WebEyeTrackSpikeSession {
     const wetRefitNorm = this.wetRefitMatrix
       ? applyAffine2x3Flat(this.wetRefitMatrix, wetModelNorm)
       : null;
+    const fusedNorm = fusePlanePoints(wetRefitNorm, baselineNorm);
     this.pointSamples.push({
       wetModelNorm,
       wetRawNorm: wetNormPogToPlaneNorm(wet.normPogRaw),
       wetKalmanNorm: wetNormPogToPlaneNorm(wet.normPog),
       wetRefitNorm,
       baselineNorm,
+      fusedNorm,
       durationMs: wet.durations.total,
     });
   }
@@ -832,19 +916,9 @@ export class WebEyeTrackSpikeSession {
       acceptedFrames,
       msToConfirm: this.pendingMsToConfirm,
       usedForAdapt,
-      perMethod: {
-        wet_raw: { ...NULL_METHOD_STATS },
-        wet_kalman: { ...NULL_METHOD_STATS },
-        uv_affine_baseline: { ...NULL_METHOD_STATS },
-        wet_refit: { ...NULL_METHOD_STATS },
-      },
+      perMethod: { ...NULL_PER_METHOD },
       medianPred: { ...NULL_MEDIAN_PRED },
-      signedErrDeg: {
-        wetRaw: { ...NULL_SIGNED },
-        wetKalman: { ...NULL_SIGNED },
-        baseline: { ...NULL_SIGNED },
-        wetRefit: { ...NULL_SIGNED },
-      },
+      signedErrDeg: { ...NULL_SIGNED_ALL },
     });
   }
 
@@ -861,19 +935,9 @@ export class WebEyeTrackSpikeSession {
         status: "skipped_timeout",
         acceptedFrames: samples.length,
         msToConfirm: this.pendingMsToConfirm,
-        perMethod: {
-          wet_raw: { ...NULL_METHOD_STATS },
-          wet_kalman: { ...NULL_METHOD_STATS },
-          uv_affine_baseline: { ...NULL_METHOD_STATS },
-          wet_refit: { ...NULL_METHOD_STATS },
-        },
+        perMethod: { ...NULL_PER_METHOD },
         medianPred: { ...NULL_MEDIAN_PRED },
-        signedErrDeg: {
-          wetRaw: { ...NULL_SIGNED },
-          wetKalman: { ...NULL_SIGNED },
-          baseline: { ...NULL_SIGNED },
-          wetRefit: { ...NULL_SIGNED },
-        },
+        signedErrDeg: { ...NULL_SIGNED_ALL },
       };
       this.counts.skippedDots += 1;
     } else if (status === "skipped_timeout") {
@@ -882,8 +946,8 @@ export class WebEyeTrackSpikeSession {
     } else {
       dot = this.summarizeDot(current, samples, "ok");
     }
-    if (this.currentPass === 1) this.pass1Dots.push(dot);
-    else this.pass2Dots.push(dot);
+    const pass = this.currentPass ?? 1;
+    this.passDots[pass - 1]!.push(dot);
     this.pointSamples = [];
     await this.advanceDot();
   }
@@ -912,6 +976,10 @@ export class WebEyeTrackSpikeSession {
       .map((s) => s.wetRefitNorm)
       .filter((s): s is { x: number; y: number } => !!s);
     const refitCenter = center(refitPts);
+    const fusedPts = samples
+      .map((s) => s.fusedNorm)
+      .filter((s): s is { x: number; y: number } => !!s);
+    const fusedCenter = center(fusedPts);
     const perMethod = {
       wet_raw: this.methodStats(
         target,
@@ -933,6 +1001,11 @@ export class WebEyeTrackSpikeSession {
         refitCenter ?? { x: target.x, y: target.y },
         refitPts,
       ),
+      fused: this.methodStats(
+        target,
+        fusedCenter ?? { x: target.x, y: target.y },
+        fusedPts,
+      ),
     };
     return {
       targetId: target.id,
@@ -948,12 +1021,14 @@ export class WebEyeTrackSpikeSession {
         wetKalman: kalmanCenter,
         baseline: baseCenter,
         wetRefit: refitCenter,
+        fused: fusedCenter,
       },
       signedErrDeg: {
         wetRaw: this.signedErr(target, rawCenter),
         wetKalman: this.signedErr(target, kalmanCenter),
         baseline: this.signedErr(target, baseCenter),
         wetRefit: this.signedErr(target, refitCenter),
+        fused: this.signedErr(target, fusedCenter),
       },
     };
   }
@@ -1064,12 +1139,8 @@ export class WebEyeTrackSpikeSession {
     this.pointSamples = [];
     if (this.index < this.currentTargets.length) return;
     if (this.phase === "calibration") {
-      const targets = buildWebEyeTrackSpikeTargets(this.nowMs() >>> 0);
-      this.currentPass = 1;
-      this.phase = "validation_pass1";
-      this.currentTargets = targets.pass1;
-      this.index = 0;
-      this.message = "Validation pass 1: Space to confirm, then hold.";
+      const now = this.nowMs();
+      this.calibrationEndedAtMs = now;
       if (!this.baselineFit && this.fitRows.length >= 6) {
         const fitOpts: FitOptions = {
           basisKind: "affine",
@@ -1083,18 +1154,20 @@ export class WebEyeTrackSpikeSession {
       this.backfillCalibWetRefit();
       this.wetAffineMatrix = this.wet?.getAffineMatrixFlat?.() ?? this.wetAffineMatrix;
       this.memorySnaps.afterCalib = await this.readTfMemory();
+      this.startNextValidationPass(now);
       return;
     }
-    if (this.phase === "validation_pass1") {
-      this.phase = "break";
-      this.breakUntilMs = this.nowMs() + SPIKE_BREAK_MS;
-      this.message = "Relax, look anywhere, stay seated normally.";
-      this.memorySnaps.afterPass1 = await this.readTfMemory();
-      return;
-    }
-    if (this.phase === "validation_pass2") {
+    const passNum = this.validationPassNumber();
+    if (passNum == null) return;
+    this.memorySnaps.afterPasses[passNum - 1] = await this.readTfMemory();
+    if (passNum >= this.passCount) {
       await this.finish();
+      return;
     }
+    const breakMs = this.breaksMs[passNum - 1] ?? SPIKE_BREAK_MS;
+    this.phase = "break";
+    this.breakUntilMs = this.nowMs() + breakMs;
+    this.message = WET_SPIKE_BREAK_TEXT;
   }
 
   private fitWetRefitFromCalibration(): void {
@@ -1133,41 +1206,47 @@ export class WebEyeTrackSpikeSession {
       const target = { id: dot.targetId, x: dot.targetNorm.x, y: dot.targetNorm.y };
       dot.signedErrDeg.wetRefit = this.signedErr(target, wetRefit);
       dot.perMethod.wet_refit = this.methodStats(target, wetRefit, [wetRefit]);
+      const fused = fusePlanePoints(wetRefit, dot.medianPred.baseline);
+      if (fused) {
+        dot.medianPred.fused = fused;
+        dot.signedErrDeg.fused = this.signedErr(target, fused);
+        dot.perMethod.fused = this.methodStats(target, fused, [fused]);
+      }
     }
   }
 
   private async finish(): Promise<void> {
     this.phase = "analyzing";
-    this.memorySnaps.afterPass2 = await this.readTfMemory();
-    const passes: SpikePassAggregate[] = [
-      {
-        pass: 1,
-        dots: this.pass1Dots,
-        summaryByMethod: {
-          wet_raw: statsForMethod(this.pass1Dots, "wet_raw"),
-          wet_kalman: statsForMethod(this.pass1Dots, "wet_kalman"),
-          uv_affine_baseline: statsForMethod(this.pass1Dots, "uv_affine_baseline"),
-          wet_refit: statsForMethod(this.pass1Dots, "wet_refit"),
-        },
-      },
-      {
-        pass: 2,
-        dots: this.pass2Dots,
-        summaryByMethod: {
-          wet_raw: statsForMethod(this.pass2Dots, "wet_raw"),
-          wet_kalman: statsForMethod(this.pass2Dots, "wet_kalman"),
-          uv_affine_baseline: statsForMethod(this.pass2Dots, "uv_affine_baseline"),
-          wet_refit: statsForMethod(this.pass2Dots, "wet_refit"),
-        },
-      },
+    const lastPassIdx = this.passCount - 1;
+    if (this.memorySnaps.afterPasses[lastPassIdx] == null) {
+      this.memorySnaps.afterPasses[lastPassIdx] = await this.readTfMemory();
+    }
+    const calibEnd = this.calibrationEndedAtMs ?? this.nowMs();
+    const methods: MethodId[] = [
+      "wet_raw",
+      "wet_kalman",
+      "uv_affine_baseline",
+      "wet_refit",
+      "fused",
     ];
+    const passes: SpikePassAggregate[] = this.passDots.map((dots, i) => {
+      const startMs = this.passStartMs[i] ?? calibEnd;
+      const summaryByMethod = {} as SpikePassAggregate["summaryByMethod"];
+      for (const m of methods) summaryByMethod[m] = statsForMethod(dots, m);
+      return {
+        pass: i + 1,
+        minutesSinceCalibration: Math.max(0, (startMs - calibEnd) / 60_000),
+        dots,
+        summaryByMethod,
+      };
+    });
     const elapsedMs =
       this.acceptedStepTimestamps.length > 1
         ? this.acceptedStepTimestamps[this.acceptedStepTimestamps.length - 1]! -
           this.acceptedStepTimestamps[0]!
         : 0;
     this.bundle = {
-      schemaVersion: 2,
+      schemaVersion: 3,
       createdAtMs: this.nowMs(),
       appGitSha: this.appGitSha,
       upstreamCommit: "75fbd2f5f784f2eb3a39675a8dcbf1b01c697f1c",
@@ -1177,6 +1256,7 @@ export class WebEyeTrackSpikeSession {
       },
       tfjsBackend: this.backend ?? "cpu",
       protocol: {
+        kind: this.protocolKind,
         calibration: {
           settleMs: SPIKE_CALIB_SETTLE_MS,
           acceptedFrames: SPIKE_CALIB_ACCEPTED_FRAMES,
@@ -1189,8 +1269,9 @@ export class WebEyeTrackSpikeSession {
           timeoutMs: SPIKE_VALIDATION_TIMEOUT_MS,
           minAcceptedFrames: SPIKE_VALIDATION_MIN_ACCEPTED,
           dotCount: SPIKE_VALIDATION_DOT_COUNT,
+          passCount: this.passCount,
         },
-        breakMs: SPIKE_BREAK_MS,
+        breaksMs: [...this.breaksMs],
         maxPoints: this.wet?.maxPoints ?? SPIKE_MAX_POINTS,
       },
       display: {
@@ -1212,7 +1293,10 @@ export class WebEyeTrackSpikeSession {
       wetAffineMatrix: this.wetAffineMatrix,
       wetRefitMatrix: this.wetRefitMatrix,
       wetRefitDroppedIds: [...this.wetRefitDroppedIds],
-      memory: { ...this.memorySnaps },
+      memory: {
+        afterCalib: this.memorySnaps.afterCalib,
+        afterPasses: [...this.memorySnaps.afterPasses],
+      },
       timing: {
         medianStepMs: median(this.stepDurations),
         p90StepMs: p90(this.stepDurations),
@@ -1223,7 +1307,7 @@ export class WebEyeTrackSpikeSession {
       passes,
     };
     this.phase = "complete";
-    this.message = "WebEyeTrack spike complete. Export aggregate JSON.";
+    this.message = "Drift session complete. Export aggregate JSON.";
     this.disposeRuntimeOnly();
   }
 
