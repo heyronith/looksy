@@ -50,7 +50,8 @@ import type {
  * Legacy = 2 passes / 30s break.
  * Quick = 25-dot calib + ONE validation pass, no breaks (Task 04.3 accuracy check).
  */
-export type SpikeProtocolKind = "drift" | "legacy" | "quick";
+/** eyeswipe = 25 calib dots, no validation pass (Task 05.3i). */
+export type SpikeProtocolKind = "drift" | "legacy" | "quick" | "eyeswipe";
 
 export type MethodId =
   | "wet_raw"
@@ -575,11 +576,13 @@ export class WebEyeTrackSpikeSession {
         ? 2
         : this.protocolKind === "quick"
           ? 1
-          : SPIKE_VALIDATION_PASS_COUNT;
+          : this.protocolKind === "eyeswipe"
+            ? 0
+            : SPIKE_VALIDATION_PASS_COUNT;
     this.breaksMs =
       this.protocolKind === "legacy"
         ? [SPIKE_BREAK_MS]
-        : this.protocolKind === "quick"
+        : this.protocolKind === "quick" || this.protocolKind === "eyeswipe"
           ? []
           : [...SPIKE_BREAKS_MS];
     this.message = "Loading WebEyeTrack model offline…";
@@ -1234,8 +1237,8 @@ export class WebEyeTrackSpikeSession {
     if (this.phase === "calibration") {
       const now = this.nowMs();
       this.calibrationEndedAtMs = now;
-      // Quick check (Task 04.3a): skip landmark UV baseline; wet_refit only.
-      if (this.protocolKind !== "quick") {
+      // Quick / eyeswipe (Task 04.3a / 05.3i): skip landmark UV baseline; wet_refit only.
+      if (this.protocolKind !== "quick" && this.protocolKind !== "eyeswipe") {
         if (!this.baselineFit && this.fitRows.length >= 6) {
           const fitOpts: FitOptions = {
             basisKind: "affine",
@@ -1252,6 +1255,11 @@ export class WebEyeTrackSpikeSession {
       this.backfillCalibWetRefit();
       this.wetAffineMatrix = this.wet?.getAffineMatrixFlat?.() ?? this.wetAffineMatrix;
       this.memorySnaps.afterCalib = await this.readTfMemory();
+      // eyeswipe: no 16-dot validation — G/Q/M keyboard check is the accuracy measure.
+      if (this.passCount === 0) {
+        await this.finish();
+        return;
+      }
       this.startNextValidationPass(now);
       return;
     }

@@ -30,6 +30,7 @@ Third-party datasets, pretrained weights, fonts, icons, and other assets remain 
 
 - `ml/data/lexicon_en_v1.tsv` (reference) and `lexicon_en_v2.tsv` (default) are aggregate word→count tables. Rebuild with `ml/scripts/build_lexicon.py` (offline only; CI must never download corpora).
 - Retain `ml/data/LEXICON_NOTICE.md` when redistributing either lexicon.
+- Task 05.3 bundles a copy for the desktop decoder worker at `apps/desktop/public/decoder/lexicon_en_v2.tsv` (+ `LEXICON_NOTICE.md`). Same license chain; no network fetch at runtime.
 
 ### WebEyeTrack / BlazeGaze notes
 

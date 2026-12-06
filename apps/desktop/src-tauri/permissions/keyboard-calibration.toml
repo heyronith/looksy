@@ -1,0 +1,17 @@
+[[permission]]
+identifier = "allow-keyboard-calibration-store"
+description = "Allow the Settings window to read/write/delete the local eye-swipe keyboard calibration file in app data."
+commands.allow = [
+  "save_keyboard_calibration_json",
+  "load_keyboard_calibration_json",
+  "delete_keyboard_calibration_json"
+]
+
+[[permission]]
+identifier = "deny-keyboard-calibration-store"
+description = "Deny local keyboard calibration persistence."
+commands.deny = [
+  "save_keyboard_calibration_json",
+  "load_keyboard_calibration_json",
+  "delete_keyboard_calibration_json"
+]

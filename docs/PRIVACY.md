@@ -12,6 +12,8 @@ Looksy is designed to keep sensing and inference on the user’s machine.
 - Camera access is **user-initiated** (Start tracking). Capture stops on Stop / dispose.
 - **No default persistence** of biometric landmarks or video.
 - Calibration coefficients may be stored in **local** browser storage **only** after an explicit Save action. Clearing is user-initiated. No upload of video, landmarks, or calibration blobs.
+- **Eye-swipe keyboard calibration** (Task 05.3i) may also be stored as a JSON file in the Tauri **app-data** directory after a successful in-keyboard G/Q/M check. That file contains only: the 6-number wet_refit affine, plane bounds, physical display mm, camera resolution, app version, timestamps, and aggregate median errors (refresh / G/Q/M). It does **not** store images, eye patches, landmarks, or per-frame gaze. Users can delete it from Settings.
+- **Swipe lab export** (Task 05.4) is aggregate by default (per-word ranks, top-1/top-3, latencies, affine snapshots, medians). An optional checkbox, **Include swipe gaze traces (screen points only)** (off by default), adds each swipe’s smoothed gaze points as `{ tMs, xDeg, yDeg }` plus the target word — nothing else. Opt-in traces never include frames, landmarks, eye patches, or head data. The aggregate export guard still bans biometric field names.
 - Opt-in **diagnostics export** uses a native Save dialog from the trusted
   Settings window only (not the floating keyboard). It writes aggregate
   calibration statistics only (counts, median errors, biases, dispersion,

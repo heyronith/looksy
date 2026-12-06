@@ -1,4 +1,4 @@
-import { useEffect, useEffectEvent, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 import { DiagnosticsPanel } from "./DiagnosticsPanel";
 import { GazePreview } from "./GazePreview";
 import { SignalAuditPanel } from "./SignalAuditPanel";
@@ -7,6 +7,30 @@ import { HeadPosePanel } from "./HeadPosePanel";
 import { FullScreenFeasibilityPanel } from "./FullScreenFeasibilityPanel";
 import { WebEyeTrackSpikePanel } from "./WebEyeTrackSpikePanel";
 import { EngineBenchmarkPanel } from "./EngineBenchmarkPanel";
+import { EyeSwipeHost } from "../keyboard/EyeSwipeHost";
+import { SwipeLabHost } from "../keyboard/SwipeLabHost";
+import type {
+  CalibrationSource,
+  EyeSwipeMode,
+} from "../keyboard/eyeSwipeSession";
+import type { SwipeLabSession } from "../keyboard/swipeLabSession";
+import { swipeLabFullscreenGate } from "../keyboard/swipeLabSession";
+import {
+  defaultSwipeLabFilename,
+} from "../keyboard/swipeLabExport";
+import { invoke } from "@tauri-apps/api/core";
+import {
+  CalibrationRefreshSession,
+  type CalibrationRefreshSnapshot,
+} from "../gaze/calibrationRefresh";
+import {
+  buildSavedKeyboardCalibration,
+  deleteKeyboardCalibration,
+  geometryMatchesSaved,
+  loadKeyboardCalibration,
+  saveKeyboardCalibration,
+  type SavedKeyboardCalibrationV1,
+} from "../gaze/savedKeyboardCalibration";
 import {
   ENGINE_BENCHMARK_SUITE,
   GazeEngine,
@@ -49,6 +73,7 @@ import {
   enterFeasibilityFullscreen,
   readWindowGeometry,
   restoreWindowGeometry,
+  type WindowGeometrySnapshot,
 } from "../lib/windowGeometry";
 import { FullscreenTransitionController } from "../lib/fullscreenLifecycle";
 import { measureTargetAgainstFrozenPlane } from "../gaze/signalAudit";
@@ -255,7 +280,9 @@ type RunMode =
   | "stable"
   | "headpose"
   | "fullscreen"
-  | "wetspike";
+  | "wetspike"
+  | "eyeswipe"
+  | "calib_refresh";
 
 function isCollectingPhase(phase: string): boolean {
   return (
@@ -343,7 +370,36 @@ export function CalibrationPanel({
     }),
   );
   const gazeEngineRef = useRef<GazeEngine | null>(null);
+  /** Bumped on GazeEngine create/dispose so the pump effect re-runs (Task 05.3i). */
+  const [gazeEngineEpoch, setGazeEngineEpoch] = useState(0);
   const quickCheckActiveRef = useRef(false);
+  const eyeswipeAfterCalibRef = useRef<EyeSwipeMode | null>(null);
+  const eyeswipeSessionRef = useRef<import("../keyboard/eyeSwipeSession").EyeSwipeSession | null>(
+    null,
+  );
+  const swipeLabSessionRef = useRef<SwipeLabSession | null>(null);
+  const eyeswipeFrozenWindowRef = useRef<WindowGeometrySnapshot | null>(null);
+  const [eyeswipeFrozenWindow, setEyeswipeFrozenWindow] =
+    useState<WindowGeometrySnapshot | null>(null);
+  const [eyeswipeMode, setEyeswipeMode] = useState<EyeSwipeMode | null>(null);
+  const [eyeswipeCalibSource, setEyeswipeCalibSource] =
+    useState<CalibrationSource>("full");
+  const [eyeswipeRefreshMedianDeg, setEyeswipeRefreshMedianDeg] = useState<
+    number | null
+  >(null);
+  const [refreshSnap, setRefreshSnap] =
+    useState<CalibrationRefreshSnapshot | null>(null);
+  const refreshSessionRef = useRef<CalibrationRefreshSession | null>(null);
+  const refreshFinishedRef = useRef(false);
+  const finishCalibrationRefreshRef = useRef<
+    (snap: CalibrationRefreshSnapshot) => void
+  >(() => {});
+  const [recalibratePromptMedian, setRecalibratePromptMedian] = useState<
+    number | null
+  >(null);
+  const pendingEyeswipeModeRef = useRef<EyeSwipeMode | null>(null);
+  const pendingSavedCalibRef = useRef<SavedKeyboardCalibrationV1 | null>(null);
+  const [showGazeDot, setShowGazeDot] = useState(true);
   const fullscreenTransitionRef = useRef<FullscreenTransitionController | null>(
     null,
   );
@@ -403,6 +459,75 @@ export function CalibrationPanel({
     null,
   );
   const [keyboardPlane, setKeyboardPlane] = useState<PlaneBounds | null>(null);
+
+  // Memoize by value so EyeSwipeHost does not see a new object every render.
+  const eyeswipePlane = useMemo(() => {
+    const fallbackW =
+      typeof window !== "undefined" ? window.innerWidth : 1280;
+    const fallbackH =
+      typeof window !== "undefined" ? window.innerHeight : 800;
+    return (
+      wetSpikeSession.frozenPlane ?? {
+        left: 0,
+        top: 0,
+        width: fallbackW,
+        height: fallbackH,
+      }
+    );
+    // Value-keyed on purpose — object identity must not churn the Host.
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- Task 05.3h
+  }, [
+    wetSpikeSession.frozenPlane?.left,
+    wetSpikeSession.frozenPlane?.top,
+    wetSpikeSession.frozenPlane?.width,
+    wetSpikeSession.frozenPlane?.height,
+  ]);
+
+  const eyeswipeWetRefitApplied = Boolean(
+    wetSpikeSession.bundle?.wetRefitMatrix,
+  );
+  const eyeswipeWetRefitMedian =
+    wetSpikeSession.bundle?.passes?.[0]?.summaryByMethod?.wet_refit?.median ??
+    null;
+
+  const eyeswipeAngularCtx = useMemo(
+    () =>
+      buildAngularGeometryContext({
+        physical: physicalDisplay,
+        frozen: {
+          window: {
+            outerX: 0,
+            outerY: 0,
+            // CSS px extents — scaleFactor must stay 1 (avoid DPR double-divide).
+            outerWidth: eyeswipePlane.width,
+            outerHeight: eyeswipePlane.height,
+            innerWidth: eyeswipePlane.width,
+            innerHeight: eyeswipePlane.height,
+            scaleFactor: 1,
+            fullscreen: true,
+            decorations: false,
+          },
+          plane: eyeswipePlane,
+          camera: {
+            widthPx: metrics.cameraWidth,
+            heightPx: metrics.cameraHeight,
+          },
+          devicePixelRatio:
+            typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1,
+        },
+      }),
+    // Primitives only — avoid physicalDisplay object identity churn.
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- Task 05.3h
+    [
+      physicalDisplay.widthMm,
+      physicalDisplay.heightMm,
+      physicalDisplay.viewingDistanceMm,
+      physicalDisplay.confirmed,
+      eyeswipePlane,
+      metrics.cameraWidth,
+      metrics.cameraHeight,
+    ],
+  );
 
   const notifyModel = useEffectEvent((m: CalibrationModelV1 | null) => {
     onModelChange?.(m);
@@ -751,16 +876,50 @@ export function CalibrationPanel({
     };
   }, [runMode, wetSpikeSession.phase, trackingApi]);
 
-  // Quick-check: GazeEngine video pump (RVFC when available; else soft-throttled rAF).
+  // Quick-check + eye-swipe: one GazeEngine video pump (RVFC when available).
+  // gazeEngineEpoch re-runs the effect after the engine is created (Task 05.3i);
+  // do not depend on wetSpikeSession.phase during eyeswipe (Task 05.3h).
   useEffect(() => {
-    if (runMode !== "wetspike" || !quickCheckActiveRef.current) return;
+    const eyeswipe = runMode === "eyeswipe";
+    const refresh = runMode === "calib_refresh";
+    const quick =
+      runMode === "wetspike" && quickCheckActiveRef.current;
+    if (!eyeswipe && !quick && !refresh) return;
     const video = trackingVideoEl;
     const engine = gazeEngineRef.current;
     if (!video || !engine) return;
+    // Keep landmarker paused so only GazeEngine owns inference in this mode.
+    trackingApi?.setLandmarkerPaused(true);
     let cancelled = false;
     const dummyFrame = new ImageData(1, 1);
     const { stop } = engine.startVideoPump(video, (point) => {
       if (cancelled || !point) return;
+      if (eyeswipe) {
+        // Push straight into the session — do not bounce through React state.
+        const gazeIn = {
+          tMs: point.frameTimestampMs,
+          planeNorm: point.planeNormRefit ?? point.planeNorm,
+          facePresent: point.gazeState !== "no_face",
+        };
+        eyeswipeSessionRef.current?.pushGazePoint(gazeIn);
+        swipeLabSessionRef.current?.pushGazePoint(gazeIn);
+        return;
+      }
+      if (refresh) {
+        const session = refreshSessionRef.current;
+        if (!session) return;
+        // Pre-refit planeNorm — refresh updates the affine itself.
+        const snap = session.pushSample({
+          tMs: point.frameTimestampMs,
+          planeNorm: point.planeNorm,
+        });
+        setRefreshSnap(snap);
+        if (snap.phase === "done" && !refreshFinishedRef.current) {
+          refreshFinishedRef.current = true;
+          finishCalibrationRefreshRef.current(snap);
+        }
+        return;
+      }
       const phase = wetSpikeRef.current.getSnapshot().phase;
       if (!wetSpikeAcceptsFrames(phase)) return;
       if (!point.wet || point.gazeState === "no_face") return;
@@ -782,7 +941,9 @@ export function CalibrationPanel({
       cancelled = true;
       stop();
     };
-  }, [runMode, trackingVideoEl, wetSpikeSession.phase]);
+    // trackingApi is stable after mount; omit from deps to avoid pump churn.
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- Task 05.3i
+  }, [runMode, trackingVideoEl, gazeEngineEpoch]);
 
   const ingestFrame = useEffectEvent((frame: FaceFeaturesV1 | null) => {
     if (runMode === "audit") {
@@ -1102,10 +1263,184 @@ export function CalibrationPanel({
     trackingApi?.setLandmarkerPaused(false);
     const eng = gazeEngineRef.current;
     gazeEngineRef.current = null;
-    if (eng) await eng.dispose();
+    if (eng) {
+      await eng.dispose();
+      setGazeEngineEpoch((n) => n + 1);
+    }
   }
 
-  function onStartWetSpike(protocolKind: "drift" | "legacy" | "quick" = "drift") {
+  function enterEyeswipeKeyboard(options: {
+    mode: EyeSwipeMode;
+    source: CalibrationSource;
+    refreshMedianDeg: number | null;
+    matrix: number[] | null;
+  }): void {
+    const eng = gazeEngineRef.current;
+    if (eng && options.matrix) eng.setWetRefitMatrix(options.matrix);
+    setEyeswipeCalibSource(options.source);
+    setEyeswipeRefreshMedianDeg(options.refreshMedianDeg);
+    pendingSavedCalibRef.current = pendingSavedCalibRef.current
+      ? {
+          ...pendingSavedCalibRef.current,
+          wetRefitMatrix: options.matrix
+            ? ([
+                options.matrix[0]!,
+                options.matrix[1]!,
+                options.matrix[2]!,
+                options.matrix[3]!,
+                options.matrix[4]!,
+                options.matrix[5]!,
+              ] as SavedKeyboardCalibrationV1["wetRefitMatrix"])
+            : pendingSavedCalibRef.current.wetRefitMatrix,
+          refreshMedianDeg: options.refreshMedianDeg,
+        }
+      : pendingSavedCalibRef.current;
+    eyeswipeAfterCalibRef.current = null;
+
+    if (options.mode === "swipe_lab") {
+      const plane =
+        wetSpikeSession.frozenPlane ?? eyeswipePlane;
+      const gate = swipeLabFullscreenGate(
+        plane,
+        eyeswipeFrozenWindowRef.current,
+      );
+      if (!gate.ok) {
+        setSaveNote(gate.reason ?? "Swipe lab needs fullscreen");
+        setEyeswipeMode(null);
+        setRunMode("calibration");
+        void disposeGazeEngine();
+        void restoreFeasibilityWindow();
+        return;
+      }
+    }
+
+    setEyeswipeMode(options.mode);
+    setRunMode("eyeswipe");
+    setRefreshSnap(null);
+    refreshSessionRef.current = null;
+    setRecalibratePromptMedian(null);
+    setSaveNote(
+      options.mode === "typing_test"
+        ? "Typing test: 3 practice + 15 scored phrases. Look at ↵ to submit."
+        : options.mode === "swipe_lab"
+          ? options.source === "saved+refresh"
+            ? "Swipe lab ready (saved calibration + refresh)."
+            : "Swipe lab ready (25-dot calib)."
+          : options.source === "saved+refresh"
+            ? "Eye-swipe keyboard ready (saved calibration + refresh)."
+            : "Eye-swipe keyboard ready (25-dot calib).",
+    );
+  }
+
+  const finishCalibrationRefresh = useEffectEvent(
+    (snap: CalibrationRefreshSnapshot) => {
+      if (snap.phase !== "done" || !snap.updatedMatrix) return;
+      const mode = pendingEyeswipeModeRef.current ?? "free";
+      if (snap.needsRecalibratePrompt) {
+        setRecalibratePromptMedian(snap.medianErrDeg);
+        setEyeswipeRefreshMedianDeg(snap.medianErrDeg);
+        return;
+      }
+      enterEyeswipeKeyboard({
+        mode,
+        source: "saved+refresh",
+        refreshMedianDeg: snap.medianErrDeg,
+        matrix: snap.updatedMatrix,
+      });
+    },
+  );
+  useEffect(() => {
+    finishCalibrationRefreshRef.current = finishCalibrationRefresh;
+  });
+
+  // After eyeswipe/quick calib: apply wet_refit and enter keyboard mode.
+  useEffect(() => {
+    const pending = eyeswipeAfterCalibRef.current;
+    if (!pending) return;
+    if (runMode !== "wetspike") return;
+    if (wetSpikeSession.phase !== "complete" || !wetSpikeSession.bundle) return;
+    const eng = gazeEngineRef.current;
+    const matrix = wetSpikeSession.bundle.wetRefitMatrix;
+    if (eng && matrix) eng.setWetRefitMatrix(matrix);
+    if (matrix && matrix.length === 6 && wetSpikeSession.frozenPlane) {
+      pendingSavedCalibRef.current = buildSavedKeyboardCalibration({
+        wetRefitMatrix: matrix,
+        plane: wetSpikeSession.frozenPlane,
+        physical: physicalDisplay,
+        camera: {
+          widthPx: metrics.cameraWidth,
+          heightPx: metrics.cameraHeight,
+        },
+        appVersion: import.meta.env.VITE_APP_VERSION ?? "0.1.0",
+        keyboardCheckMedianDeg: null,
+        refreshMedianDeg: null,
+      });
+    }
+    const t = window.setTimeout(() => {
+      enterEyeswipeKeyboard({
+        mode: pending,
+        source: "full",
+        refreshMedianDeg: null,
+        matrix,
+      });
+    }, 0);
+    return () => window.clearTimeout(t);
+  }, [
+    runMode,
+    wetSpikeSession.phase,
+    wetSpikeSession.bundle,
+    wetSpikeSession.frozenPlane,
+    physicalDisplay,
+    metrics.cameraWidth,
+    metrics.cameraHeight,
+  ]);
+
+  async function beginRefreshWithSaved(
+    saved: SavedKeyboardCalibrationV1,
+    mode: EyeSwipeMode,
+    frozen: {
+      plane: PlaneBounds;
+      window: WindowGeometrySnapshot;
+      dpr: number;
+    },
+  ): Promise<void> {
+    const named = QUICK_CHECK_ENGINE_CONFIGS[0] ?? ENGINE_BENCHMARK_SUITE[0]!;
+    const engine = new GazeEngine({ config: named.config });
+    await engine.init();
+    engine.setWetRefitMatrix([...saved.wetRefitMatrix]);
+    gazeEngineRef.current = engine;
+    quickCheckActiveRef.current = true;
+    setGazeEngineEpoch((n) => n + 1);
+    trackingApi?.setLandmarkerPaused(true);
+    trackingApi?.setCaptureMode(false);
+
+    const angularCtx = buildAngularGeometryContext({
+      physical: physicalDisplay,
+      frozen: {
+        window: frozen.window,
+        plane: frozen.plane,
+        camera: { widthPx: metrics.cameraWidth, heightPx: metrics.cameraHeight },
+        devicePixelRatio: frozen.dpr,
+      },
+    });
+    const session = new CalibrationRefreshSession({
+      matrix: [...saved.wetRefitMatrix],
+      plane: { left: 0, top: 0, width: frozen.plane.width, height: frozen.plane.height },
+      ctx: angularCtx,
+    });
+    refreshSessionRef.current = session;
+    refreshFinishedRef.current = false;
+    pendingEyeswipeModeRef.current = mode;
+    pendingSavedCalibRef.current = saved;
+    setEyeswipeCalibSource("saved+refresh");
+    setRefreshSnap(session.getSnapshot());
+    setRunMode("calib_refresh");
+    setSaveNote("Calibration refresh: look at each target (auto-advance).");
+  }
+
+  function onStartWetSpike(
+    protocolKind: "drift" | "legacy" | "quick" | "eyeswipe" = "drift",
+  ) {
     if (!trackingLive) {
       setSaveNote("Start landmark tracking before WebEyeTrack spike.");
       return;
@@ -1180,18 +1515,52 @@ export function CalibrationPanel({
           camera: { widthPx: metrics.cameraWidth, heightPx: metrics.cameraHeight },
           devicePixelRatio: outcome.devicePixelRatio,
         };
+        eyeswipeFrozenWindowRef.current = outcome.frozenWindow;
+        setEyeswipeFrozenWindow(outcome.frozenWindow);
         const angularCtx = buildAngularGeometryContext({
           physical: physicalDisplay,
           frozen,
         });
         applySelectedEngineConfigToTracking();
 
-        if (protocolKind === "quick") {
+        // Eye-swipe with a matching saved calib → 5-dot refresh (Task 05.3i).
+        if (protocolKind === "eyeswipe") {
+          const saved = await loadKeyboardCalibration();
+          const live = {
+            plane: outcome.frozenPlane,
+            physical: physicalDisplay,
+            camera: {
+              widthPx: metrics.cameraWidth,
+              heightPx: metrics.cameraHeight,
+            },
+          };
+          if (saved && geometryMatchesSaved(saved, live)) {
+            const mode = eyeswipeAfterCalibRef.current ?? "free";
+            await beginRefreshWithSaved(saved, mode, {
+              plane: outcome.frozenPlane,
+              window: outcome.frozenWindow,
+              dpr: outcome.devicePixelRatio,
+            });
+            setWetSpikeSession((prev) => ({
+              ...prev,
+              frozenPlane: outcome.frozenPlane,
+              phase: "complete",
+            }));
+            refreshSession();
+            return;
+          }
+          setEyeswipeCalibSource("full");
+          setEyeswipeRefreshMedianDeg(null);
+          pendingSavedCalibRef.current = null;
+        }
+
+        if (protocolKind === "quick" || protocolKind === "eyeswipe") {
           const named = QUICK_CHECK_ENGINE_CONFIGS[0] ?? ENGINE_BENCHMARK_SUITE[0]!;
           const engine = new GazeEngine({ config: named.config });
           const status = await engine.init();
           gazeEngineRef.current = engine;
           quickCheckActiveRef.current = true;
+          setGazeEngineEpoch((n) => n + 1);
           trackingApi?.setLandmarkerPaused(true);
           trackingApi?.setCaptureMode(false);
           wetSpikeRef.current.setEngineFactory(async () =>
@@ -1199,7 +1568,7 @@ export function CalibrationPanel({
           );
           wetSpikeRef.current.setEngineConfigMeta(named.id, named.config);
           setSaveNote(
-            `Quick check on ${named.id} (delegate=${status.delegateUsed}` +
+            `${protocolKind === "eyeswipe" ? "Eye-swipe calib" : "Quick check"} on ${named.id} (delegate=${status.delegateUsed}` +
               `${status.workerActive ? ", wet-worker" : ""}` +
               `${named.config.cropReadback ? ", crop" : ""})`,
           );
@@ -1262,6 +1631,13 @@ export function CalibrationPanel({
       trackingApi?.setCaptureMode(false);
       void disposeGazeEngine();
       void restoreFeasibilityWindow();
+    } else if (runMode === "calib_refresh") {
+      refreshSessionRef.current = null;
+      setRefreshSnap(null);
+      setRecalibratePromptMedian(null);
+      void disposeGazeEngine();
+      void restoreFeasibilityWindow();
+      setRunMode("calibration");
     } else {
       sessionRef.current.cancel();
     }
@@ -1297,6 +1673,49 @@ export function CalibrationPanel({
     setSaveNote("Local calibration cleared.");
   }
 
+  async function onDeleteSavedKeyboardCalibration() {
+    await deleteKeyboardCalibration();
+    pendingSavedCalibRef.current = null;
+    setSaveNote("Saved eye-swipe keyboard calibration deleted.");
+  }
+
+  function onKeyboardAccuracyComplete(medianDeg: number | null) {
+    const plane = wetSpikeSession.frozenPlane ?? eyeswipePlane;
+    const matrix =
+      pendingSavedCalibRef.current?.wetRefitMatrix ??
+      wetSpikeSession.bundle?.wetRefitMatrix ??
+      null;
+    if (!matrix || matrix.length !== 6) return;
+    const payload = buildSavedKeyboardCalibration({
+      wetRefitMatrix: matrix,
+      plane,
+      physical: physicalDisplay,
+      camera: {
+        widthPx: metrics.cameraWidth,
+        heightPx: metrics.cameraHeight,
+      },
+      appVersion: import.meta.env.VITE_APP_VERSION ?? "0.1.0",
+      keyboardCheckMedianDeg: medianDeg,
+      refreshMedianDeg: eyeswipeRefreshMedianDeg,
+    });
+    void saveKeyboardCalibration(payload)
+      .then(() => {
+        pendingSavedCalibRef.current = payload;
+        setSaveNote(
+          medianDeg != null
+            ? `Keyboard calibration saved (G/Q/M median ${medianDeg.toFixed(2)}°).`
+            : "Keyboard calibration saved.",
+        );
+      })
+      .catch((err) => {
+        setSaveNote(
+          err instanceof Error
+            ? `Save failed: ${err.message}`
+            : "Save failed.",
+        );
+      });
+  }
+
   const active =
     runMode === "audit"
       ? isCollectingPhase(auditSession.phase)
@@ -1308,6 +1727,8 @@ export function CalibrationPanel({
             ? isFullscreenPresenting(fullscreenSession.phase)
             : runMode === "wetspike"
               ? isWetSpikeOverlayActive(wetSpikeSession.phase)
+              : runMode === "eyeswipe" || runMode === "calib_refresh"
+                ? true
             : isCollectingPhase(session.phase);
 
   const experimentNeedsRestart =
@@ -1425,6 +1846,14 @@ export function CalibrationPanel({
               }
             />
           </label>
+          <button
+            type="button"
+            className="ghost-btn"
+            disabled={active}
+            onClick={() => void onDeleteSavedKeyboardCalibration()}
+          >
+            Delete saved keyboard calibration
+          </button>
           <label className="fit-config-field">
             <span className="fine-print">Key width (mm, optional)</span>
             <input
@@ -1802,6 +2231,39 @@ export function CalibrationPanel({
             ? "Quick check…"
             : "Quick check C4 (calib + 1 val)"}
         </button>
+        <button
+          type="button"
+          className="ghost-btn"
+          onClick={() => {
+            eyeswipeAfterCalibRef.current = "free";
+            onStartWetSpike("eyeswipe");
+          }}
+          disabled={active || !trackingLive || fullscreenTransitionBusy || engineBenchRunning}
+        >
+          Eye-swipe keyboard
+        </button>
+        <button
+          type="button"
+          className="ghost-btn"
+          onClick={() => {
+            eyeswipeAfterCalibRef.current = "typing_test";
+            onStartWetSpike("eyeswipe");
+          }}
+          disabled={active || !trackingLive || fullscreenTransitionBusy || engineBenchRunning}
+        >
+          G4 typing test
+        </button>
+        <button
+          type="button"
+          className="ghost-btn"
+          onClick={() => {
+            eyeswipeAfterCalibRef.current = "swipe_lab";
+            onStartWetSpike("eyeswipe");
+          }}
+          disabled={active || !trackingLive || fullscreenTransitionBusy || engineBenchRunning}
+        >
+          Swipe lab
+        </button>
         <button type="button" className="ghost-btn" onClick={onCancel} disabled={!active}>
           Cancel
         </button>
@@ -1943,6 +2405,191 @@ export function CalibrationPanel({
 
       {wetSpikeSession.bundle ? (
         <WebEyeTrackSpikePanel bundle={wetSpikeSession.bundle} />
+      ) : null}
+
+      {runMode === "calib_refresh" && refreshSnap ? (
+        <div
+          style={{
+            position: "fixed",
+            inset: 0,
+            zIndex: 10000,
+            background: "#0d1016",
+            color: "#e8e6e1",
+            fontFamily: '"IBM Plex Sans", "Segoe UI", sans-serif',
+          }}
+        >
+          {refreshSnap.current ? (
+            <div
+              style={{
+                position: "absolute",
+                left: `${refreshSnap.current.x * 100}%`,
+                top: `${refreshSnap.current.y * 100}%`,
+                width: 28,
+                height: 28,
+                marginLeft: -14,
+                marginTop: -14,
+                borderRadius: "50%",
+                background: "rgba(240,200,120,0.95)",
+                transform: `scale(${1 - refreshSnap.progress * 0.55})`,
+                boxShadow: "0 0 0 6px rgba(240,200,120,0.2)",
+              }}
+            />
+          ) : null}
+          <div
+            style={{
+              position: "absolute",
+              bottom: 24,
+              left: 0,
+              right: 0,
+              textAlign: "center",
+              opacity: 0.75,
+              fontSize: 14,
+            }}
+          >
+            Calibration refresh {refreshSnap.dotIndex + 1}/
+            {refreshSnap.dots.length} — hold gaze (auto)
+          </div>
+          {recalibratePromptMedian != null ? (
+            <div
+              role="dialog"
+              style={{
+                position: "absolute",
+                inset: 0,
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                background: "rgba(0,0,0,0.55)",
+              }}
+            >
+              <div
+                style={{
+                  background: "#1a1f2a",
+                  padding: "24px 28px",
+                  borderRadius: 12,
+                  maxWidth: 420,
+                  textAlign: "center",
+                }}
+              >
+                <p style={{ marginTop: 0 }}>
+                  Calibration looks off — recalibrate?
+                </p>
+                <p style={{ opacity: 0.7, fontSize: 13 }}>
+                  Refresh median {recalibratePromptMedian.toFixed(2)}°
+                </p>
+                <div
+                  style={{
+                    display: "flex",
+                    gap: 12,
+                    justifyContent: "center",
+                    marginTop: 16,
+                  }}
+                >
+                  <button
+                    type="button"
+                    className="ghost-btn"
+                    onClick={() => {
+                      setRecalibratePromptMedian(null);
+                      refreshSessionRef.current = null;
+                      setRefreshSnap(null);
+                      eyeswipeAfterCalibRef.current =
+                        pendingEyeswipeModeRef.current ?? "free";
+                      setEyeswipeCalibSource("full");
+                      onStartWetSpike("eyeswipe");
+                    }}
+                  >
+                    Recalibrate
+                  </button>
+                  <button
+                    type="button"
+                    className="ghost-btn"
+                    onClick={() => {
+                      const snap = refreshSessionRef.current?.getSnapshot();
+                      if (!snap?.updatedMatrix) return;
+                      enterEyeswipeKeyboard({
+                        mode: pendingEyeswipeModeRef.current ?? "free",
+                        source: "saved+refresh",
+                        refreshMedianDeg: snap.medianErrDeg,
+                        matrix: snap.updatedMatrix,
+                      });
+                    }}
+                  >
+                    Continue anyway
+                  </button>
+                </div>
+              </div>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
+      {runMode === "eyeswipe" && eyeswipeMode === "swipe_lab" ? (
+        <SwipeLabHost
+          plane={eyeswipePlane}
+          ctx={eyeswipeAngularCtx}
+          physical={physicalDisplay}
+          appGitSha={import.meta.env.VITE_GIT_SHA ?? "unknown"}
+          sessionRef={swipeLabSessionRef}
+          calibrationSource={eyeswipeCalibSource}
+          refreshMedianDeg={eyeswipeRefreshMedianDeg}
+          windowGeo={eyeswipeFrozenWindow}
+          onKeyboardAccuracyComplete={onKeyboardAccuracyComplete}
+          onRecalibrate={() => {
+            setEyeswipeMode(null);
+            swipeLabSessionRef.current = null;
+            eyeswipeAfterCalibRef.current = "swipe_lab";
+            setEyeswipeCalibSource("full");
+            void disposeGazeEngine().then(() => onStartWetSpike("eyeswipe"));
+          }}
+          onExport={async (json) => {
+            const path = await invoke<string | null>("save_diagnostics_json", {
+              contents: json,
+              defaultFilename: defaultSwipeLabFilename(Date.now()),
+            });
+            if (!path) throw new Error("Export cancelled");
+          }}
+          onExit={() => {
+            setEyeswipeMode(null);
+            swipeLabSessionRef.current = null;
+            setRunMode("calibration");
+            void disposeGazeEngine();
+            void restoreFeasibilityWindow();
+          }}
+        />
+      ) : null}
+
+      {runMode === "eyeswipe" && eyeswipeMode && eyeswipeMode !== "swipe_lab" ? (
+        <EyeSwipeHost
+          mode={eyeswipeMode}
+          plane={eyeswipePlane}
+          ctx={eyeswipeAngularCtx}
+          physical={physicalDisplay}
+          appGitSha={import.meta.env.VITE_GIT_SHA ?? "unknown"}
+          sessionRef={eyeswipeSessionRef}
+          showGazeDot={showGazeDot}
+          onToggleGazeDot={() => setShowGazeDot((v) => !v)}
+          wetRefitApplied={
+            eyeswipeWetRefitApplied || eyeswipeCalibSource === "saved+refresh"
+          }
+          wetRefitValidationMedianDeg={eyeswipeWetRefitMedian}
+          calibrationSource={eyeswipeCalibSource}
+          refreshMedianDeg={eyeswipeRefreshMedianDeg}
+          onKeyboardAccuracyComplete={onKeyboardAccuracyComplete}
+          onRecalibrate={() => {
+            setEyeswipeMode(null);
+            eyeswipeSessionRef.current = null;
+            eyeswipeAfterCalibRef.current =
+              pendingEyeswipeModeRef.current ?? eyeswipeMode ?? "free";
+            setEyeswipeCalibSource("full");
+            void disposeGazeEngine().then(() => onStartWetSpike("eyeswipe"));
+          }}
+          onExit={() => {
+            setEyeswipeMode(null);
+            eyeswipeSessionRef.current = null;
+            setRunMode("calibration");
+            void disposeGazeEngine();
+            void restoreFeasibilityWindow();
+          }}
+        />
       ) : null}
 
       <EngineBenchmarkPanel
