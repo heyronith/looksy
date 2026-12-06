@@ -86,3 +86,31 @@ export {
 } from "./swipeLabSession";
 export { SwipeLabHost } from "./SwipeLabHost";
 export { SwipeLabKeyboard } from "./SwipeLabKeyboard";
+export {
+  GLANCE_LAB_LAYOUT,
+  computeGlanceLabGeometryPx,
+  glanceLabRowOffsetU,
+} from "./glanceLabLayout";
+export {
+  distanceFromIrisPx,
+  irisDiameterPx,
+  irisDiameterNorm,
+} from "./glanceLabDistance";
+export {
+  samplesInGlanceWindow,
+  medianSmoothedGlance,
+  GLANCE_LAB_TIMING,
+} from "./glanceLabWindows";
+export {
+  buildGlanceLabExport,
+  glanceLabExportJson,
+  glanceLabPassesAggregateGuard,
+  glanceLabGlanceFieldsAreAllowed,
+} from "./glanceLabExport";
+export { MAD_TO_SIGMA, computeGlanceBlockStats } from "./glanceLabStats";
+export {
+  GlanceLabSession,
+  glanceLabFullscreenGate,
+} from "./glanceLabSession";
+export { GlanceLabHost } from "./GlanceLabHost";
+export { GlanceLabKeyboard } from "./GlanceLabKeyboard";

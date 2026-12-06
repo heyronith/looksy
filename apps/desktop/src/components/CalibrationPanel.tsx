@@ -9,15 +9,21 @@ import { WebEyeTrackSpikePanel } from "./WebEyeTrackSpikePanel";
 import { EngineBenchmarkPanel } from "./EngineBenchmarkPanel";
 import { EyeSwipeHost } from "../keyboard/EyeSwipeHost";
 import { SwipeLabHost } from "../keyboard/SwipeLabHost";
+import { GlanceLabHost } from "../keyboard/GlanceLabHost";
 import type {
   CalibrationSource,
   EyeSwipeMode,
 } from "../keyboard/eyeSwipeSession";
 import type { SwipeLabSession } from "../keyboard/swipeLabSession";
 import { swipeLabFullscreenGate } from "../keyboard/swipeLabSession";
+import type { GlanceLabSession } from "../keyboard/glanceLabSession";
+import { glanceLabFullscreenGate } from "../keyboard/glanceLabSession";
 import {
   defaultSwipeLabFilename,
 } from "../keyboard/swipeLabExport";
+import { defaultGlanceLabFilename } from "../keyboard/glanceLabExport";
+import { irisDiameterPx, median as irisMedian } from "../keyboard/glanceLabDistance";
+import { preferCameraResolution } from "../tracking/cameraResolution";
 import { invoke } from "@tauri-apps/api/core";
 import {
   CalibrationRefreshSession,
@@ -378,6 +384,13 @@ export function CalibrationPanel({
     null,
   );
   const swipeLabSessionRef = useRef<SwipeLabSession | null>(null);
+  const glanceLabSessionRef = useRef<GlanceLabSession | null>(null);
+  const glanceIrisPxSamplesRef = useRef<number[]>([]);
+  const [glanceIrisPxCal, setGlanceIrisPxCal] = useState<number | null>(null);
+  const [glanceCameraSize, setGlanceCameraSize] = useState<{
+    width: number;
+    height: number;
+  } | null>(null);
   const eyeswipeFrozenWindowRef = useRef<WindowGeometrySnapshot | null>(null);
   const [eyeswipeFrozenWindow, setEyeswipeFrozenWindow] =
     useState<WindowGeometrySnapshot | null>(null);
@@ -894,6 +907,17 @@ export function CalibrationPanel({
     const dummyFrame = new ImageData(1, 1);
     const { stop } = engine.startVideoPump(video, (point) => {
       if (cancelled || !point) return;
+      if (
+        (eyeswipe || quick) &&
+        eyeswipeAfterCalibRef.current === "glance_lab" &&
+        point.features
+      ) {
+        const px = irisDiameterPx(
+          point.features,
+          metrics.cameraWidth || glanceCameraSize?.width || 0,
+        );
+        if (px != null) glanceIrisPxSamplesRef.current.push(px);
+      }
       if (eyeswipe) {
         // Push straight into the session — do not bounce through React state.
         const gazeIn = {
@@ -903,6 +927,10 @@ export function CalibrationPanel({
         };
         eyeswipeSessionRef.current?.pushGazePoint(gazeIn);
         swipeLabSessionRef.current?.pushGazePoint(gazeIn);
+        glanceLabSessionRef.current?.pushGazePoint({
+          ...gazeIn,
+          features: point.features ?? null,
+        });
         return;
       }
       if (refresh) {
@@ -1297,21 +1325,30 @@ export function CalibrationPanel({
       : pendingSavedCalibRef.current;
     eyeswipeAfterCalibRef.current = null;
 
-    if (options.mode === "swipe_lab") {
-      const plane =
-        wetSpikeSession.frozenPlane ?? eyeswipePlane;
-      const gate = swipeLabFullscreenGate(
-        plane,
-        eyeswipeFrozenWindowRef.current,
-      );
+    if (options.mode === "swipe_lab" || options.mode === "glance_lab") {
+      const plane = wetSpikeSession.frozenPlane ?? eyeswipePlane;
+      const gate =
+        options.mode === "glance_lab"
+          ? glanceLabFullscreenGate(plane, eyeswipeFrozenWindowRef.current)
+          : swipeLabFullscreenGate(plane, eyeswipeFrozenWindowRef.current);
       if (!gate.ok) {
-        setSaveNote(gate.reason ?? "Swipe lab needs fullscreen");
+        setSaveNote(
+          gate.reason ??
+            (options.mode === "glance_lab"
+              ? "Glance lab needs fullscreen"
+              : "Swipe lab needs fullscreen"),
+        );
         setEyeswipeMode(null);
         setRunMode("calibration");
         void disposeGazeEngine();
         void restoreFeasibilityWindow();
         return;
       }
+    }
+
+    if (options.mode === "glance_lab") {
+      const med = irisMedian(glanceIrisPxSamplesRef.current);
+      setGlanceIrisPxCal(med);
     }
 
     setEyeswipeMode(options.mode);
@@ -1326,9 +1363,11 @@ export function CalibrationPanel({
           ? options.source === "saved+refresh"
             ? "Swipe lab ready (saved calibration + refresh)."
             : "Swipe lab ready (25-dot calib)."
-          : options.source === "saved+refresh"
-            ? "Eye-swipe keyboard ready (saved calibration + refresh)."
-            : "Eye-swipe keyboard ready (25-dot calib).",
+          : options.mode === "glance_lab"
+            ? "Glance lab ready (fresh 25-dot calib)."
+            : options.source === "saved+refresh"
+              ? "Eye-swipe keyboard ready (saved calibration + refresh)."
+              : "Eye-swipe keyboard ready (25-dot calib).",
     );
   }
 
@@ -1523,31 +1562,55 @@ export function CalibrationPanel({
         });
         applySelectedEngineConfigToTracking();
 
-        // Eye-swipe with a matching saved calib → 5-dot refresh (Task 05.3i).
-        if (protocolKind === "eyeswipe") {
-          const saved = await loadKeyboardCalibration();
-          const live = {
-            plane: outcome.frozenPlane,
-            physical: physicalDisplay,
-            camera: {
-              widthPx: metrics.cameraWidth,
-              heightPx: metrics.cameraHeight,
-            },
-          };
-          if (saved && geometryMatchesSaved(saved, live)) {
-            const mode = eyeswipeAfterCalibRef.current ?? "free";
-            await beginRefreshWithSaved(saved, mode, {
-              plane: outcome.frozenPlane,
-              window: outcome.frozenWindow,
-              dpr: outcome.devicePixelRatio,
+        // Glance lab: prefer 1920×1080, fall back to 1280×720 (Task 05.5).
+        if (eyeswipeAfterCalibRef.current === "glance_lab") {
+          glanceIrisPxSamplesRef.current = [];
+          setGlanceIrisPxCal(null);
+          const track =
+            trackingVideoEl?.srcObject instanceof MediaStream
+              ? trackingVideoEl.srcObject.getVideoTracks()[0]
+              : null;
+          const res = await preferCameraResolution(track);
+          if (res) {
+            setGlanceCameraSize(res);
+            // Keep metrics in sync for iris-px conversion.
+            // (TrackingPanel owns metrics; we stash the negotiated size locally.)
+          } else {
+            setGlanceCameraSize({
+              width: metrics.cameraWidth,
+              height: metrics.cameraHeight,
             });
-            setWetSpikeSession((prev) => ({
-              ...prev,
-              frozenPlane: outcome.frozenPlane,
-              phase: "complete",
-            }));
-            refreshSession();
-            return;
+          }
+        }
+
+        // Eye-swipe with a matching saved calib → 5-dot refresh (Task 05.3i).
+        // Glance lab always runs a fresh 25-dot calib (Task 05.5).
+        if (protocolKind === "eyeswipe") {
+          const mode = eyeswipeAfterCalibRef.current ?? "free";
+          if (mode !== "glance_lab") {
+            const saved = await loadKeyboardCalibration();
+            const live = {
+              plane: outcome.frozenPlane,
+              physical: physicalDisplay,
+              camera: {
+                widthPx: metrics.cameraWidth,
+                heightPx: metrics.cameraHeight,
+              },
+            };
+            if (saved && geometryMatchesSaved(saved, live)) {
+              await beginRefreshWithSaved(saved, mode, {
+                plane: outcome.frozenPlane,
+                window: outcome.frozenWindow,
+                dpr: outcome.devicePixelRatio,
+              });
+              setWetSpikeSession((prev) => ({
+                ...prev,
+                frozenPlane: outcome.frozenPlane,
+                phase: "complete",
+              }));
+              refreshSession();
+              return;
+            }
           }
           setEyeswipeCalibSource("full");
           setEyeswipeRefreshMedianDeg(null);
@@ -2264,6 +2327,17 @@ export function CalibrationPanel({
         >
           Swipe lab
         </button>
+        <button
+          type="button"
+          className="ghost-btn"
+          onClick={() => {
+            eyeswipeAfterCalibRef.current = "glance_lab";
+            onStartWetSpike("eyeswipe");
+          }}
+          disabled={active || !trackingLive || fullscreenTransitionBusy || engineBenchRunning}
+        >
+          Glance lab
+        </button>
         <button type="button" className="ghost-btn" onClick={onCancel} disabled={!active}>
           Cancel
         </button>
@@ -2557,7 +2631,43 @@ export function CalibrationPanel({
         />
       ) : null}
 
-      {runMode === "eyeswipe" && eyeswipeMode && eyeswipeMode !== "swipe_lab" ? (
+      {runMode === "eyeswipe" && eyeswipeMode === "glance_lab" ? (
+        <GlanceLabHost
+          plane={eyeswipePlane}
+          ctx={eyeswipeAngularCtx}
+          physical={physicalDisplay}
+          appGitSha={import.meta.env.VITE_GIT_SHA ?? "unknown"}
+          sessionRef={glanceLabSessionRef}
+          cameraWidthPx={
+            glanceCameraSize?.width || metrics.cameraWidth || 1280
+          }
+          cameraHeightPx={
+            glanceCameraSize?.height || metrics.cameraHeight || 720
+          }
+          calibrationValidationMedianDeg={eyeswipeWetRefitMedian}
+          irisPxCal={glanceIrisPxCal}
+          windowGeo={eyeswipeFrozenWindow}
+          onExport={async (json) => {
+            const path = await invoke<string | null>("save_diagnostics_json", {
+              contents: json,
+              defaultFilename: defaultGlanceLabFilename(Date.now()),
+            });
+            if (!path) throw new Error("Export cancelled");
+          }}
+          onExit={() => {
+            setEyeswipeMode(null);
+            glanceLabSessionRef.current = null;
+            setRunMode("calibration");
+            void disposeGazeEngine();
+            void restoreFeasibilityWindow();
+          }}
+        />
+      ) : null}
+
+      {runMode === "eyeswipe" &&
+      eyeswipeMode &&
+      eyeswipeMode !== "swipe_lab" &&
+      eyeswipeMode !== "glance_lab" ? (
         <EyeSwipeHost
           mode={eyeswipeMode}
           plane={eyeswipePlane}

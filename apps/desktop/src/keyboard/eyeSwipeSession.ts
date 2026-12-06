@@ -64,7 +64,7 @@ import {
   type AccuracyTargetKeyId,
 } from "./accuracyCheck";
 
-export type EyeSwipeMode = "free" | "typing_test" | "swipe_lab";
+export type EyeSwipeMode = "free" | "typing_test" | "swipe_lab" | "glance_lab";
 
 /** Decoder init must finish within this window or surface a visible error. */
 export const DECODER_INIT_TIMEOUT_MS = 15_000;
