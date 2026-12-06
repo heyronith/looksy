@@ -7,6 +7,8 @@ import { HeadPosePanel } from "./HeadPosePanel";
 import { FullScreenFeasibilityPanel } from "./FullScreenFeasibilityPanel";
 import { WebEyeTrackSpikePanel } from "./WebEyeTrackSpikePanel";
 import { EngineBenchmarkPanel } from "./EngineBenchmarkPanel";
+import { EyeSwipeHost } from "../keyboard/EyeSwipeHost";
+import type { EyeSwipeMode } from "../keyboard/eyeSwipeSession";
 import {
   ENGINE_BENCHMARK_SUITE,
   GazeEngine,
@@ -255,7 +257,8 @@ type RunMode =
   | "stable"
   | "headpose"
   | "fullscreen"
-  | "wetspike";
+  | "wetspike"
+  | "eyeswipe";
 
 function isCollectingPhase(phase: string): boolean {
   return (
@@ -344,6 +347,14 @@ export function CalibrationPanel({
   );
   const gazeEngineRef = useRef<GazeEngine | null>(null);
   const quickCheckActiveRef = useRef(false);
+  const eyeswipeAfterCalibRef = useRef<EyeSwipeMode | null>(null);
+  const [eyeswipeMode, setEyeswipeMode] = useState<EyeSwipeMode | null>(null);
+  const [showGazeDot, setShowGazeDot] = useState(true);
+  const [eyeswipeGaze, setEyeswipeGaze] = useState<{
+    tMs: number;
+    planeNorm: { x: number; y: number };
+    facePresent: boolean;
+  } | null>(null);
   const fullscreenTransitionRef = useRef<FullscreenTransitionController | null>(
     null,
   );
@@ -751,9 +762,12 @@ export function CalibrationPanel({
     };
   }, [runMode, wetSpikeSession.phase, trackingApi]);
 
-  // Quick-check: GazeEngine video pump (RVFC when available; else soft-throttled rAF).
+  // Quick-check + eye-swipe: GazeEngine video pump (RVFC when available).
   useEffect(() => {
-    if (runMode !== "wetspike" || !quickCheckActiveRef.current) return;
+    const eyeswipe = runMode === "eyeswipe";
+    const quick =
+      runMode === "wetspike" && quickCheckActiveRef.current;
+    if (!eyeswipe && !quick) return;
     const video = trackingVideoEl;
     const engine = gazeEngineRef.current;
     if (!video || !engine) return;
@@ -761,6 +775,14 @@ export function CalibrationPanel({
     const dummyFrame = new ImageData(1, 1);
     const { stop } = engine.startVideoPump(video, (point) => {
       if (cancelled || !point) return;
+      if (eyeswipe) {
+        setEyeswipeGaze({
+          tMs: point.frameTimestampMs,
+          planeNorm: point.planeNormRefit ?? point.planeNorm,
+          facePresent: point.gazeState !== "no_face",
+        });
+        return;
+      }
       const phase = wetSpikeRef.current.getSnapshot().phase;
       if (!wetSpikeAcceptsFrames(phase)) return;
       if (!point.wet || point.gazeState === "no_face") return;
@@ -783,6 +805,25 @@ export function CalibrationPanel({
       stop();
     };
   }, [runMode, trackingVideoEl, wetSpikeSession.phase]);
+
+  // After quick calib for eye-swipe: apply wet_refit and enter keyboard mode.
+  useEffect(() => {
+    const pending = eyeswipeAfterCalibRef.current;
+    if (!pending) return;
+    if (runMode !== "wetspike") return;
+    if (wetSpikeSession.phase !== "complete" || !wetSpikeSession.bundle) return;
+    const eng = gazeEngineRef.current;
+    const matrix = wetSpikeSession.bundle.wetRefitMatrix;
+    if (eng && matrix) eng.setWetRefitMatrix(matrix);
+    eyeswipeAfterCalibRef.current = null;
+    setEyeswipeMode(pending);
+    setRunMode("eyeswipe");
+    setSaveNote(
+      pending === "typing_test"
+        ? "Typing test: 3 practice + 15 scored phrases. Look at ↵ to submit."
+        : "Eye-swipe keyboard ready (C4 + wet_refit).",
+    );
+  }, [runMode, wetSpikeSession.phase, wetSpikeSession.bundle]);
 
   const ingestFrame = useEffectEvent((frame: FaceFeaturesV1 | null) => {
     if (runMode === "audit") {
@@ -1308,6 +1349,8 @@ export function CalibrationPanel({
             ? isFullscreenPresenting(fullscreenSession.phase)
             : runMode === "wetspike"
               ? isWetSpikeOverlayActive(wetSpikeSession.phase)
+              : runMode === "eyeswipe"
+                ? true
             : isCollectingPhase(session.phase);
 
   const experimentNeedsRestart =
@@ -1802,6 +1845,28 @@ export function CalibrationPanel({
             ? "Quick check…"
             : "Quick check C4 (calib + 1 val)"}
         </button>
+        <button
+          type="button"
+          className="ghost-btn"
+          onClick={() => {
+            eyeswipeAfterCalibRef.current = "free";
+            onStartWetSpike("quick");
+          }}
+          disabled={active || !trackingLive || fullscreenTransitionBusy || engineBenchRunning}
+        >
+          Eye-swipe keyboard
+        </button>
+        <button
+          type="button"
+          className="ghost-btn"
+          onClick={() => {
+            eyeswipeAfterCalibRef.current = "typing_test";
+            onStartWetSpike("quick");
+          }}
+          disabled={active || !trackingLive || fullscreenTransitionBusy || engineBenchRunning}
+        >
+          G4 typing test
+        </button>
         <button type="button" className="ghost-btn" onClick={onCancel} disabled={!active}>
           Cancel
         </button>
@@ -1943,6 +2008,74 @@ export function CalibrationPanel({
 
       {wetSpikeSession.bundle ? (
         <WebEyeTrackSpikePanel bundle={wetSpikeSession.bundle} />
+      ) : null}
+
+      {runMode === "eyeswipe" && eyeswipeMode ? (
+        <EyeSwipeHost
+          mode={eyeswipeMode}
+          viewportWidth={
+            typeof window !== "undefined" ? window.innerWidth : 1280
+          }
+          viewportHeight={
+            typeof window !== "undefined" ? window.innerHeight : 800
+          }
+          plane={
+            wetSpikeSession.frozenPlane ?? {
+              left: 0,
+              top: 0,
+              width: typeof window !== "undefined" ? window.innerWidth : 1280,
+              height: typeof window !== "undefined" ? window.innerHeight : 800,
+            }
+          }
+          ctx={buildAngularGeometryContext({
+            physical: physicalDisplay,
+            frozen: {
+              window: {
+                outerX: 0,
+                outerY: 0,
+                outerWidth:
+                  typeof window !== "undefined" ? window.innerWidth : 1280,
+                outerHeight:
+                  typeof window !== "undefined" ? window.innerHeight : 800,
+                innerWidth:
+                  typeof window !== "undefined" ? window.innerWidth : 1280,
+                innerHeight:
+                  typeof window !== "undefined" ? window.innerHeight : 800,
+                scaleFactor: typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1,
+                fullscreen: true,
+                decorations: false,
+              },
+              plane: wetSpikeSession.frozenPlane ?? {
+                left: 0,
+                top: 0,
+                width: typeof window !== "undefined" ? window.innerWidth : 1280,
+                height: typeof window !== "undefined" ? window.innerHeight : 800,
+              },
+              camera: {
+                widthPx: metrics.cameraWidth,
+                heightPx: metrics.cameraHeight,
+              },
+              devicePixelRatio:
+                typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1,
+            },
+          })}
+          physical={physicalDisplay}
+          appGitSha={import.meta.env.VITE_GIT_SHA ?? "unknown"}
+          gaze={eyeswipeGaze}
+          showGazeDot={showGazeDot}
+          onToggleGazeDot={() => setShowGazeDot((v) => !v)}
+          onExit={() => {
+            setEyeswipeMode(null);
+            setEyeswipeGaze(null);
+            setRunMode("calibration");
+            quickCheckActiveRef.current = false;
+            trackingApi?.setLandmarkerPaused(false);
+            const eng = gazeEngineRef.current;
+            gazeEngineRef.current = null;
+            if (eng) void eng.dispose();
+            void restoreFeasibilityWindow();
+          }}
+        />
       ) : null}
 
       <EngineBenchmarkPanel

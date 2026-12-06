@@ -1,0 +1,65 @@
+import { describe, expect, it } from "vitest";
+import {
+  KEYBOARD_LAYOUT,
+  computeKeyboardGeometryPx,
+  hitTestKey,
+} from "./keyboardLayout";
+import { letterKeyCentresFromGeometry, pxToPlaneNorm } from "./pxToDegrees";
+import type { PhysicalDisplayConfig } from "../gaze/physicalDisplayGeometry";
+
+describe("keyboardLayout", () => {
+  it("letter keys span full width with width/10 and kb ≤ 60% height", () => {
+    const geo = computeKeyboardGeometryPx(1000, 800);
+    expect(geo.keyWidth).toBe(100);
+    expect(geo.keyboardHeight).toBeLessThanOrEqual(
+      800 * KEYBOARD_LAYOUT.maxKeyboardHeightFraction + 1,
+    );
+    expect(geo.letters).toHaveLength(26);
+    const topRow = geo.letters.filter((k) =>
+      "qwertyuiop".includes(k.id),
+    );
+    expect(topRow).toHaveLength(10);
+    const xs = topRow.map((k) => k.x).sort((a, b) => a - b);
+    expect(xs[0]).toBeGreaterThanOrEqual(0);
+    expect(xs[9]! + geo.keyWidth).toBeLessThanOrEqual(1000 + 2);
+  });
+
+  it("hit-tests key centres", () => {
+    const geo = computeKeyboardGeometryPx(1200, 900);
+    const a = geo.letters.find((k) => k.id === "a")!;
+    expect(hitTestKey(geo, a.cx, a.cy)?.id).toBe("a");
+    expect(hitTestKey(geo, 0, 0)).toBeNull();
+  });
+});
+
+describe("pxToDegrees", () => {
+  it("converts px centres to finite degrees with confirmed display", () => {
+    const geo = computeKeyboardGeometryPx(1440, 900);
+    const plane = { left: 0, top: 0, width: 1440, height: 900 };
+    const physical: PhysicalDisplayConfig = {
+      widthMm: 345,
+      heightMm: 215,
+      viewingDistanceMm: 550,
+      confirmed: true,
+    };
+    const keys = letterKeyCentresFromGeometry({
+      letters: geo.letters,
+      plane,
+      physical,
+      ctx: {
+        quality: "unsupported",
+        mmPerPxX: null,
+        mmPerPxY: null,
+        eyeMm: null,
+        note: "test",
+      },
+    });
+    expect(Object.keys(keys)).toHaveLength(26);
+    expect(keys.a!.x_deg).not.toBe(keys.p!.x_deg);
+    expect(Number.isFinite(keys.a!.x_deg)).toBe(true);
+    expect(Number.isFinite(keys.a!.y_deg)).toBe(true);
+    const norm = pxToPlaneNorm(geo.letters[0]!.cx, geo.letters[0]!.cy, plane);
+    expect(norm.x).toBeGreaterThan(0);
+    expect(norm.x).toBeLessThan(1);
+  });
+});
