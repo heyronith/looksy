@@ -49,7 +49,8 @@ export function WebEyeTrackSpikePanel({ bundle }: Props) {
         <strong>{bundle.protocol.kind}</strong>
       </p>
       <pre className="accuracy-report" aria-label="Timing and counts">
-        {`stepWithLandmarks ms median ${fmt(bundle.timing.medianStepMs)} · p90 ${fmt(bundle.timing.p90StepMs)} · effective fps ${fmt(bundle.timing.effectiveFps, 1)}
+        {`stepWithLandmarks ms median ${fmt(bundle.timing.medianStepMs)} · p90 ${fmt(bundle.timing.p90StepMs)} · session fps (incl. idle) ${fmt(bundle.timing.effectiveFps, 1)} · record-window fps ${fmt(bundle.timing.recordWindowFps, 1)}
+engine ${bundle.engineConfigId ?? "—"} · MP ${bundle.engineConfig?.mediapipeInput ?? "—"}
 reject counts: noFace ${bundle.counts.noFace} · closedEye ${bundle.counts.closedEye} · skippedDots ${bundle.counts.skippedDots} · busy ${bundle.counts.droppedBusy} · engineErrors ${bundle.counts.engineErrors} · calibAdapted ${bundle.counts.calibDotsAdapted}
 lastError: ${bundle.lastErrorMessage ?? "—"}`}
       </pre>

@@ -42,6 +42,10 @@ import {
   fitTrimmedAffine2d,
 } from "./webEyeTrackSpikeRefit";
 import { truncateErrorMessage, WET_SPIKE_INSTRUCTION_TEXT } from "./webEyeTrackSpikeUi";
+import type {
+  EngineBenchmarkConfigId,
+  GazeEngineConfig,
+} from "./engine/types";
 
 /**
  * Drift = 4 passes / long breaks (default).
@@ -156,12 +160,16 @@ export type SpikePassAggregate = {
 };
 
 export type WebEyeTrackSpikeBundle = {
-  schemaVersion: 3;
+  schemaVersion: 4;
   createdAtMs: number;
   appGitSha: string;
   upstreamCommit: string;
   modelSha256: { modelJson: string; group1Shard1of1: string };
   tfjsBackend: "webgl" | "cpu";
+  /** Quick-check GazeEngine config id (null for drift/legacy). */
+  engineConfigId: EngineBenchmarkConfigId | null;
+  /** Full GazeEngine config used for the run (null for drift/legacy). */
+  engineConfig: GazeEngineConfig | null;
   protocol: {
     kind: SpikeProtocolKind;
     calibration: {
@@ -211,7 +219,17 @@ export type WebEyeTrackSpikeBundle = {
     afterCalib: SpikeTfMemorySnap | null;
     afterPasses: Array<SpikeTfMemorySnap | null>;
   };
-  timing: { medianStepMs: number | null; p90StepMs: number | null; effectiveFps: number | null };
+  timing: {
+    medianStepMs: number | null;
+    p90StepMs: number | null;
+    /**
+     * Session-wide accepted fps from first→last accepted step (includes settle
+     * and idle gaps between dots). Prefer `recordWindowFps` for throughput.
+     */
+    effectiveFps: number | null;
+    /** Median accepted frames/sec inside validation record windows only. */
+    recordWindowFps: number | null;
+  };
   calibration: SpikeDotAggregate[];
   passes: SpikePassAggregate[];
 };
@@ -422,6 +440,11 @@ export class WebEyeTrackSpikeSession {
   private physicalDisplay: PhysicalDisplayConfig | null = null;
   private stepDurations: number[] = [];
   private acceptedStepTimestamps: number[] = [];
+  /** Accepted-frame counts per completed validation record window (for FPS). */
+  private recordWindowAcceptedCounts: number[] = [];
+  private currentRecordWindowAccepted = 0;
+  private engineConfigId: EngineBenchmarkConfigId | null = null;
+  private engineConfig: GazeEngineConfig | null = null;
   private counts = {
     noFace: 0,
     closedEye: 0,
@@ -451,6 +474,15 @@ export class WebEyeTrackSpikeSession {
    */
   setEngineFactory(factory: WetEngineFactory): void {
     this.createEngine = factory;
+  }
+
+  /** Attach GazeEngine config metadata for quick-check exports (Task 04.3d). */
+  setEngineConfigMeta(
+    id: EngineBenchmarkConfigId,
+    config: GazeEngineConfig,
+  ): void {
+    this.engineConfigId = id;
+    this.engineConfig = { ...config };
   }
 
   setProtocolKind(kind: SpikeProtocolKind): void {
@@ -491,6 +523,10 @@ export class WebEyeTrackSpikeSession {
     this.baselineFit = null;
     this.stepDurations = [];
     this.acceptedStepTimestamps = [];
+    this.recordWindowAcceptedCounts = [];
+    this.currentRecordWindowAccepted = 0;
+    this.engineConfigId = null;
+    this.engineConfig = null;
     this.counts = {
       noFace: 0,
       closedEye: 0,
@@ -725,6 +761,7 @@ export class WebEyeTrackSpikeSession {
     if (this.phase === "calibration") {
       await this.collectCalibrationSample(current, options.features, wetResult);
     } else {
+      this.currentRecordWindowAccepted += 1;
       this.collectValidationSample(current, options.features, wetResult);
       const recordAt =
         this.confirmedAtMs + SPIKE_VALIDATION_SETTLE_MS + SPIKE_VALIDATION_RECORD_MS;
@@ -968,6 +1005,10 @@ export class WebEyeTrackSpikeSession {
     current: CalibrationTarget,
     status: DotStatus,
   ): Promise<void> {
+    if (this.currentRecordWindowAccepted > 0) {
+      this.recordWindowAcceptedCounts.push(this.currentRecordWindowAccepted);
+    }
+    this.currentRecordWindowAccepted = 0;
     const samples = this.pointSamples;
     let dot: SpikeDotAggregate;
     if (status === "skipped_timeout" && samples.length < SPIKE_VALIDATION_TIMEOUT_MIN_SAMPLES) {
@@ -1179,6 +1220,7 @@ export class WebEyeTrackSpikeSession {
     this.confirmedAtMs = null;
     this.pendingMsToConfirm = null;
     this.pointSamples = [];
+    this.currentRecordWindowAccepted = 0;
     if (this.index < this.currentTargets.length) return;
     if (this.phase === "calibration") {
       const now = this.nowMs();
@@ -1292,8 +1334,11 @@ export class WebEyeTrackSpikeSession {
         ? this.acceptedStepTimestamps[this.acceptedStepTimestamps.length - 1]! -
           this.acceptedStepTimestamps[0]!
         : 0;
+    const recordWindowFpses = this.recordWindowAcceptedCounts.map(
+      (n) => (n * 1000) / SPIKE_VALIDATION_RECORD_MS,
+    );
     this.bundle = {
-      schemaVersion: 3,
+      schemaVersion: 4,
       createdAtMs: this.nowMs(),
       appGitSha: this.appGitSha,
       upstreamCommit: "75fbd2f5f784f2eb3a39675a8dcbf1b01c697f1c",
@@ -1302,6 +1347,8 @@ export class WebEyeTrackSpikeSession {
         group1Shard1of1: "c030a762a2d21ac0f3c59700a723b2d8790f2003b3f8e72fbe31129fcb234e58",
       },
       tfjsBackend: this.backend ?? "cpu",
+      engineConfigId: this.engineConfigId,
+      engineConfig: this.engineConfig ? { ...this.engineConfig } : null,
       protocol: {
         kind: this.protocolKind,
         calibration: {
@@ -1347,8 +1394,10 @@ export class WebEyeTrackSpikeSession {
       timing: {
         medianStepMs: median(this.stepDurations),
         p90StepMs: p90(this.stepDurations),
+        // Includes settle + idle between dots; see recordWindowFps for throughput.
         effectiveFps:
           elapsedMs > 0 ? (this.acceptedStepTimestamps.length * 1000) / elapsedMs : null,
+        recordWindowFps: median(recordWindowFpses),
       },
       calibration: this.calibDots,
       passes,

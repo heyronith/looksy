@@ -108,7 +108,7 @@ function fixtureBundle(): WebEyeTrackSpikeBundle {
     fused: { median: 5.0, p90: 6.0, medianH: 2.5, medianV: 2.2, medianJitter: 0.7 },
   };
   return {
-    schemaVersion: 3,
+    schemaVersion: 4,
     createdAtMs: 1,
     appGitSha: "abc123",
     upstreamCommit: "75fbd2f5f784f2eb3a39675a8dcbf1b01c697f1c",
@@ -117,6 +117,8 @@ function fixtureBundle(): WebEyeTrackSpikeBundle {
       group1Shard1of1: "c030a762a2d21ac0f3c59700a723b2d8790f2003b3f8e72fbe31129fcb234e58",
     },
     tfjsBackend: "webgl",
+    engineConfigId: null,
+    engineConfig: null,
     protocol: {
       kind: "drift",
       calibration: { settleMs: 300, acceptedFrames: 5, timeoutMs: 4000, dotCount: 25 },
@@ -168,7 +170,12 @@ function fixtureBundle(): WebEyeTrackSpikeBundle {
         { liveObjects: 128, liveBytes: 4_400_000 },
       ],
     },
-    timing: { medianStepMs: 11, p90StepMs: 18, effectiveFps: 28 },
+    timing: {
+      medianStepMs: 11,
+      p90StepMs: 18,
+      effectiveFps: 28,
+      recordWindowFps: 30,
+    },
     calibration: Array.from({ length: 25 }, (_, i) => {
       const x = 0.1 + (i % 5) * 0.2;
       const y = 0.1 + Math.floor(i / 5) * 0.2;
@@ -361,13 +368,39 @@ function showAndConfirm(
   expect(session.getSnapshot().awaitingConfirm).toBe(false);
 }
 
+async function runCalibDot(
+  session: WebEyeTrackSpikeSession,
+  clock: { now: number },
+) {
+  showAndConfirm(session, clock);
+  clock.now += SPIKE_CALIB_SETTLE_MS + 1;
+  for (let s = 0; s < 5; s += 1) {
+    await ingestAccepted(session, clock.now + s);
+  }
+  clock.now += 5;
+}
+
+async function runValDot(
+  session: WebEyeTrackSpikeSession,
+  clock: { now: number },
+) {
+  showAndConfirm(session, clock);
+  const confirmed = clock.now;
+  clock.now = confirmed + SPIKE_VALIDATION_SETTLE_MS + 1;
+  for (let s = 0; s < 5; s += 1) {
+    await ingestAccepted(session, clock.now + s);
+  }
+  clock.now = confirmed + SPIKE_VALIDATION_SETTLE_MS + SPIKE_VALIDATION_RECORD_MS;
+  await ingestAccepted(session, clock.now);
+  clock.now += 5;
+}
+
 async function ingestAccepted(
   session: WebEyeTrackSpikeSession,
   timestampMs: number,
 ) {
   return session.ingest({
-    frame: fakeImageData(),
-    features: openFaceFeatures(timestampMs),
+    frame: fakeImageData(),    features: openFaceFeatures(timestampMs),
     result: stubResult(),
     timestampMs,
   });
@@ -908,33 +941,6 @@ describe("webeyetrack spike session timing and concurrency", () => {
     }
   });
 
-  async function runCalibDot(
-    session: WebEyeTrackSpikeSession,
-    clock: { now: number },
-  ) {
-    showAndConfirm(session, clock);
-    clock.now += SPIKE_CALIB_SETTLE_MS + 1;
-    for (let s = 0; s < 5; s += 1) {
-      await ingestAccepted(session, clock.now + s);
-    }
-    clock.now += 5;
-  }
-
-  async function runValDot(
-    session: WebEyeTrackSpikeSession,
-    clock: { now: number },
-  ) {
-    showAndConfirm(session, clock);
-    const confirmed = clock.now;
-    clock.now = confirmed + SPIKE_VALIDATION_SETTLE_MS + 1;
-    for (let s = 0; s < 5; s += 1) {
-      await ingestAccepted(session, clock.now + s);
-    }
-    clock.now = confirmed + SPIKE_VALIDATION_SETTLE_MS + SPIKE_VALIDATION_RECORD_MS;
-    await ingestAccepted(session, clock.now);
-    clock.now += 5;
-  }
-
   /** Break must finish countdown AND receive Space before the next pass starts. */
   function advanceBreakToNextPass(
     session: WebEyeTrackSpikeSession,
@@ -989,7 +995,9 @@ describe("webeyetrack spike session timing and concurrency", () => {
     const snap = session.getSnapshot();
     expect(snap.phase).toBe("complete");
     expect(snap.bundle).not.toBeNull();
-    expect(snap.bundle!.schemaVersion).toBe(3);
+    expect(snap.bundle!.schemaVersion).toBe(4);
+    expect(snap.bundle!.engineConfigId).toBeNull();
+    expect(snap.bundle!.timing.recordWindowFps).not.toBeNull();
     expect(snap.bundle!.protocol.kind).toBe("drift");
     expect(snap.bundle!.protocol.maxPoints).toBe(SPIKE_MAX_POINTS);
     expect(snap.bundle!.protocol.calibration.settleMs).toBe(300);
@@ -1043,7 +1051,7 @@ describe("webeyetrack spike session timing and concurrency", () => {
     const snap = session.getSnapshot();
     expect(snap.phase).toBe("complete");
     const bundle = snap.bundle!;
-    expect(bundle.schemaVersion).toBe(3);
+    expect(bundle.schemaVersion).toBe(4);
     expect(bundle.lastErrorMessage).toBeNull();
     expect(bundle.wetAffineMatrix).toEqual([1, 0, 0.02, 0, 1, -0.01]);
     expect(bundle.wetRefitMatrix).toHaveLength(6);
@@ -1132,5 +1140,68 @@ describe("Task 04.3b spike start session lifecycle", () => {
     expect(snap.phase).not.toBe("instructions");
     expect(snap.phase).not.toBe("calibration");
     expect(snap.message ?? "").toMatch(/not preparing|restart/i);
+  });
+});
+
+describe("Task 04.3d C8 full-res MediaPipe + quick export meta", () => {
+  it("C8 uses full-resolution MediaPipe input (C4 twin otherwise)", async () => {
+    const { ENGINE_BENCHMARK_SUITE, QUICK_CHECK_ENGINE_CONFIGS } = await import(
+      "./engine/benchmarkConfigs"
+    );
+    const c8 = ENGINE_BENCHMARK_SUITE.find((c) => c.id === "C8");
+    const c4 = ENGINE_BENCHMARK_SUITE.find((c) => c.id === "C4");
+    expect(c8).toBeDefined();
+    expect(c4).toBeDefined();
+    expect(c8!.config.mediapipeInput).toBe("full");
+    expect(c4!.config.mediapipeInput).toBe("downscale_640x360");
+    expect(c8!.config.inferenceIntervalMs).toBe(c4!.config.inferenceIntervalMs);
+    expect(c8!.config.delegate).toBe(c4!.config.delegate);
+    expect(c8!.config.cropReadback).toBe(c4!.config.cropReadback);
+    expect(c8!.config.useWetWorker).toBe(c4!.config.useWetWorker);
+    expect(QUICK_CHECK_ENGINE_CONFIGS.some((c) => c.id === "C8")).toBe(true);
+    expect(ENGINE_BENCHMARK_SUITE.map((c) => c.id)).toEqual([
+      "C4",
+      "C6",
+      "C7",
+      "C8",
+    ]);
+  });
+
+  it("quick-run export contains engineConfigId and full engine config", async () => {
+    const { QUICK_CHECK_ENGINE_CONFIGS } = await import("./engine/benchmarkConfigs");
+    const c8 = QUICK_CHECK_ENGINE_CONFIGS.find((c) => c.id === "C8")!;
+    const clock = { now: 50_000 };
+    const session = new WebEyeTrackSpikeSession({
+      nowMs: () => clock.now,
+      appGitSha: "testsha",
+      protocolKind: "quick",
+      createEngine: makeFakeEngine({ stepMs: 1 }),
+    });
+    session.markPreparing();
+    session.setEngineConfigMeta(c8.id, c8.config);
+    await session.loadAndStart({
+      seed: 9,
+      maxPoints: SPIKE_MAX_POINTS,
+      protocolKind: "quick",
+      ...frozenFixtures(),
+    });
+    session.confirmAttention(clock.now);
+    clock.now += 1;
+    for (let i = 0; i < 25; i += 1) await runCalibDot(session, clock);
+    expect(session.getSnapshot().phase).toBe("validation_pass1");
+    for (let i = 0; i < 16; i += 1) await runValDot(session, clock);
+    const snap = session.getSnapshot();
+    expect(snap.phase).toBe("complete");
+    expect(snap.bundle).not.toBeNull();
+    expect(snap.bundle!.engineConfigId).toBe("C8");
+    expect(snap.bundle!.engineConfig).toEqual(c8.config);
+    expect(snap.bundle!.engineConfig!.mediapipeInput).toBe("full");
+    expect(snap.bundle!.timing.recordWindowFps).toBeGreaterThan(0);
+    const json = webEyeTrackSpikeExportJson(
+      buildWebEyeTrackSpikeExport({ bundle: snap.bundle!, nowMs: clock.now }),
+    );
+    expect(json).toMatch(/"engineConfigId":"C8"/);
+    expect(json).toMatch(/"mediapipeInput":"full"/);
+    expect(json).toMatch(/"recordWindowFps"/);
   });
 });

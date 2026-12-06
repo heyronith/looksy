@@ -104,7 +104,7 @@ export type GazeEngineStatus = {
   timing: GazeEngineTimingSnapshot;
 };
 
-export type EngineBenchmarkConfigId = "C4" | "C6" | "C7";
+export type EngineBenchmarkConfigId = "C4" | "C6" | "C7" | "C8";
 
 export type EngineBenchmarkRow = {
   configId: EngineBenchmarkConfigId;

@@ -1204,10 +1204,12 @@ export function CalibrationPanel({
           wetSpikeRef.current.setEngineFactory(async () =>
             makeGazeEngineWetBridge(engine),
           );
+          wetSpikeRef.current.setEngineConfigMeta(named.id, named.config);
           setSaveNote(
             `Quick check on ${named.id} (delegate=${status.delegateUsed}` +
               `${status.workerActive ? ", wet-worker" : ""}` +
-              `${named.config.cropReadback ? ", crop" : ""})`,
+              `${named.config.cropReadback ? ", crop" : ""}` +
+              `${named.config.mediapipeInput === "full" ? ", full-MP" : ""})`,
           );
         } else {
           trackingApi?.setCaptureMode(true);

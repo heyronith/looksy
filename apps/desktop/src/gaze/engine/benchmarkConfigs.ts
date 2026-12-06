@@ -6,7 +6,7 @@ export type NamedEngineConfig = {
   config: GazeEngineConfig;
 };
 
-/** Task 04.3a suite: C4 reference → C6 crop → C7 crop+WET worker. */
+/** Task 04.3d suite: C4 → C6 → C7 → C8 (full-res MediaPipe accuracy probe). */
 export const ENGINE_BENCHMARK_SUITE: NamedEngineConfig[] = [
   {
     id: "C4",
@@ -41,9 +41,20 @@ export const ENGINE_BENCHMARK_SUITE: NamedEngineConfig[] = [
       useWetWorker: true,
     },
   },
+  {
+    id: "C8",
+    label: "C8 C4 + full-resolution MediaPipe",
+    config: {
+      inferenceIntervalMs: 33,
+      delegate: "GPU",
+      mediapipeInput: "full",
+      cropReadback: false,
+      useWetWorker: false,
+    },
+  },
 ];
 
-/** Configs selectable for quick accuracy check (includes C4/C6/C7). */
+/** Configs selectable for quick accuracy check (C4/C6/C7/C8). */
 export const QUICK_CHECK_ENGINE_CONFIGS = ENGINE_BENCHMARK_SUITE;
 
 export const BENCHMARK_RUN_MS = 15_000;

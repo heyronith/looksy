@@ -75,8 +75,9 @@ export function EngineBenchmarkPanel({
         Engine benchmark (Task 04.3a)
       </h3>
       <p className="panel-copy">
-        Runs C4 → C6 → C7 for 15 s each (~45 s) with your face in view. Target:
-        effective fps ≥ 28 and end-to-end p95 ≤ 66 ms.
+        Runs C4 → C6 → C7 → C8 for 15 s each (~60 s) with your face in view. Target:
+        effective fps ≥ 28 and end-to-end p95 ≤ 66 ms. C8 matches C4 but feeds
+        MediaPipe the full camera resolution.
       </p>
       {workerNote ? <p className="panel-copy warn">{workerNote}</p> : null}
       <div className="button-row">
