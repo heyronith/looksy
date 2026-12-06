@@ -1,14 +1,24 @@
 export {
   KEYBOARD_LAYOUT,
   actionPadInStrip,
+  candidateBarBoundsPx,
   computeKeyboardGeometryPx,
   hitTestKey,
+  pointInRect,
   rectsOverlap,
 } from "./keyboardLayout";
 export { INTERACTION } from "./interactionConstants";
 export { MovingMedian2D } from "./gazeMedian";
 export {
+  DEFAULT_DISPLAY_METRICS,
+  degDistance,
+  pxToDegX,
+  pxToDegY,
+} from "./displayDegrees";
+export {
+  generateGestureGaze,
   generateRealisticGaze,
+  gestureWaypoints,
   keyWaypoint,
   padWaypoint,
   SYNTH_SAMPLE_HZ,

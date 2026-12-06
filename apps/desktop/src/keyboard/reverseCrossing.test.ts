@@ -24,7 +24,6 @@ function sample(
   return { tMs, xPx, yPx, xDeg: 0, yDeg: 0, facePresent };
 }
 
-/** Hold gaze; accumulate all events. Does not jump the clock without samples. */
 function hold(
   m: ReverseCrossingMachine,
   g: ReturnType<typeof geo>,
@@ -43,42 +42,43 @@ function hold(
   return { t, events };
 }
 
+/** Uniform-distance reverse cross: fixate → move up 1.5 h → return. */
 function dwellAndCross(
   m: ReverseCrossingMachine,
   g: ReturnType<typeof geo>,
   key: { id: string; cx: number; cy: number },
   t0: number,
-  /** Keep < actionPadDwellMs after the fire so a second pad does not appear. */
-  returnSamplesMs = 200,
+  returnSamplesMs = 120,
 ): { t: number; events: ReverseCrossingEvent[] } {
   const all: ReverseCrossingEvent[] = [];
-  // Allow median to settle + off-target grace if the previous gaze was elsewhere.
   let { t, events } = hold(
     m,
     g,
     t0,
     key.cx,
     key.cy,
-    INTERACTION.actionPadDwellMs + INTERACTION.dwellOffTargetGraceMs + 180,
+    INTERACTION.fixationWindowMs + 80,
   );
   all.push(...events);
-  const pad = m.getSnapshot().pad;
-  expect(pad).not.toBeNull();
-  ({ t, events } = hold(m, g, t, pad!.cx, pad!.cy, 220));
+  expect(m.getSnapshot().pad).not.toBeNull();
+  // Up: at least 1.5 × key height above P0 / key centre.
+  const upY = key.cy - INTERACTION.upTravelKeyHeights * g.keyHeight;
+  ({ t, events } = hold(m, g, t, key.cx, upY, 180));
   all.push(...events);
-  // Return path: keep sampling (no silent clock jump — that would trip the timeout).
+  expect(m.getSnapshot().phase).toBe("up_seen");
   ({ t, events } = hold(m, g, t, key.cx, key.cy, returnSamplesMs));
   all.push(...events);
   return { t, events: all };
 }
 
-describe("ReverseCrossingMachine", () => {
-  it("starts a word via reverse crossing", () => {
+describe("ReverseCrossingMachine (05.3f)", () => {
+  it("starts a word via uniform-distance reverse crossing", () => {
     const g = geo();
     const key = g.letters.find((k) => k.id === "h")!;
     const m = new ReverseCrossingMachine();
     const { events } = dwellAndCross(m, g, key, 0);
     expect(events.some((e) => e.type === "word_start")).toBe(true);
+    expect(events.some((e) => e.type === "gesture_up")).toBe(true);
     expect(m.getSnapshot().wordInProgress).toBe(true);
     const preview = actionPadInStrip(key, g);
     expect(preview.y).toBe(g.actionStrip.y);
@@ -99,7 +99,7 @@ describe("ReverseCrossingMachine", () => {
     expect(m.getSnapshot().wordInProgress).toBe(false);
   });
 
-  it("needed swipe D→E→D with dwell ≥ 250 ms on D does not end the word", () => {
+  it("needed swipe D→E→D does not end the word without Up", () => {
     const g = geo();
     const a = g.letters.find((k) => k.id === "a")!;
     const d = g.letters.find((k) => k.id === "d")!;
@@ -115,9 +115,8 @@ describe("ReverseCrossingMachine", () => {
     expect(m.getSnapshot().wordInProgress).toBe(true);
   });
 
-  it("start and end gestures from each row work within 1,500 ms", () => {
+  it("start and end gestures from each row work", () => {
     const g = geo();
-    expect(INTERACTION.reverseCrossingWindowMs).toBe(1_500);
     const rows = [
       g.letters.find((k) => k.id === "t")!,
       g.letters.find((k) => k.id === "g")!,
@@ -125,139 +124,34 @@ describe("ReverseCrossingMachine", () => {
     ];
     for (const key of rows) {
       const m = new ReverseCrossingMachine();
-      const start = dwellAndCross(m, g, key, 0, 200);
+      const start = dwellAndCross(m, g, key, 0, 120);
       expect(start.events.some((e) => e.type === "word_start")).toBe(true);
       const endKey = g.letters.find((k) => k.id === "m")!;
-      const end = dwellAndCross(m, g, endKey, start.t, 200);
+      const end = dwellAndCross(m, g, endKey, start.t, 120);
       expect(end.events.some((e) => e.type === "word_end")).toBe(true);
     }
   });
 
-  it("incomplete pad visit keeps its samples; dismiss needs >200 ms foreign rest", () => {
-    const g = geo();
-    const start = g.letters.find((k) => k.id === "f")!;
-    const other = g.letters.find((k) => k.id === "g")!;
-    const m = new ReverseCrossingMachine();
-    let t = dwellAndCross(m, g, start, 0).t;
-    const mid = g.letters.find((k) => k.id === "h")!;
-    ({ t } = hold(
-      m,
-      g,
-      t,
-      mid.cx,
-      mid.cy,
-      INTERACTION.actionPadDwellMs + INTERACTION.dwellOffTargetGraceMs + 180,
-    ));
-    const pad = m.getSnapshot().pad!;
-    expect(pad).not.toBeNull();
-    ({ t } = hold(m, g, t, pad.cx, pad.cy, 220));
-    const beforeLeave = m.getSwipeTraceLength();
-    // Brief pass over other key — pad stays.
-    t += 30;
-    m.step(g, sample(t, other.cx, other.cy));
-    expect(m.getSnapshot().pad).not.toBeNull();
-    ({ t } = hold(
-      m,
-      g,
-      t,
-      other.cx,
-      other.cy,
-      INTERACTION.padForeignKeyRestMs + 90,
-    ));
-    expect(m.getSnapshot().pad).toBeNull();
-    expect(m.getSnapshot().wordInProgress).toBe(true);
-    expect(m.getSwipeTraceLength()).toBeGreaterThanOrEqual(beforeLeave);
-  });
-
-  it("does not start when leaving pad toward a different key (after rest)", () => {
-    const g = geo();
-    const key = g.letters.find((k) => k.id === "f")!;
-    const other = g.letters.find((k) => k.id === "g")!;
-    const m = new ReverseCrossingMachine();
-    let t = 0;
-    ({ t } = hold(m, g, t, key.cx, key.cy, INTERACTION.actionPadDwellMs + 120));
-    const pad = m.getSnapshot().pad!;
-    ({ t } = hold(m, g, t, pad.cx, pad.cy, 220));
-    ({ t } = hold(
-      m,
-      g,
-      t,
-      other.cx,
-      other.cy,
-      INTERACTION.padForeignKeyRestMs + 90,
-    ));
-    expect(m.getSnapshot().wordInProgress).toBe(false);
-    expect(m.getSnapshot().pad).toBeNull();
-  });
-
-  it("cancels on reverse-crossing timeout without starting", () => {
+  it("cancels on gesture timeout after Up without Return", () => {
     const g = geo();
     const key = g.letters.find((k) => k.id === "a")!;
     const m = new ReverseCrossingMachine();
     let t = 0;
-    ({ t } = hold(m, g, t, key.cx, key.cy, INTERACTION.actionPadDwellMs + 120));
-    const pad = m.getSnapshot().pad!;
-    ({ t } = hold(m, g, t, pad.cx, pad.cy, 220));
-    // Keep sampling on the pad until the entry window expires.
-    ({ t } = hold(
+    ({ t } = hold(m, g, t, key.cx, key.cy, INTERACTION.fixationWindowMs + 80));
+    const upY = key.cy - INTERACTION.upTravelKeyHeights * g.keyHeight;
+    ({ t } = hold(m, g, t, key.cx, upY, 180));
+    expect(m.getSnapshot().phase).toBe("up_seen");
+    const { events } = hold(
       m,
       g,
       t,
-      pad.cx,
-      pad.cy,
-      INTERACTION.reverseCrossingWindowMs + 60,
-    ));
+      key.cx,
+      upY,
+      INTERACTION.gestureWindowMs + 60,
+    );
     expect(m.getSnapshot().pad).toBeNull();
     expect(m.getSnapshot().wordInProgress).toBe(false);
-  });
-
-  it("end trace is cut at last on-key sample before leaving toward the pad", () => {
-    const g = geo();
-    const start = g.letters.find((k) => k.id === "t")!;
-    const end = g.letters.find((k) => k.id === "e")!;
-    const m = new ReverseCrossingMachine();
-    let t = dwellAndCross(m, g, start, 0).t;
-    const swipeMarkers: number[] = [];
-    for (let i = 0; i < 5; i += 1) {
-      t += 33;
-      swipeMarkers.push(t);
-      m.step(g, sample(t, start.cx + i * 10, start.cy));
-    }
-    ({ t } = hold(
-      m,
-      g,
-      t,
-      end.cx,
-      end.cy,
-      INTERACTION.actionPadDwellMs + INTERACTION.dwellOffTargetGraceMs + 180,
-    ));
-    const lastOnEndKey = t;
-    const pad = m.getSnapshot().pad!;
-    const { t: tPad, events: padEv } = hold(m, g, t, pad.cx, pad.cy, 220);
-    t = tPad;
-    const { events: endEvents } = hold(m, g, t, end.cx, end.cy, 220);
-    const endEv = [...padEv, ...endEvents].find((e) => e.type === "word_end");
-    expect(endEv).toBeDefined();
-    if (endEv?.type === "word_end") {
-      const times = endEv.trace.map((s) => s.tMs);
-      expect(Math.max(...times)).toBeLessThanOrEqual(lastOnEndKey);
-      for (const marker of swipeMarkers) {
-        expect(times).toContain(marker);
-      }
-    }
-  });
-
-  it("dwell survives ≤150 ms off-target excursions", () => {
-    const g = geo();
-    const key = g.letters.find((k) => k.id === "j")!;
-    const other = g.letters.find((k) => k.id === "k")!;
-    const m = new ReverseCrossingMachine();
-    let t = 0;
-    ({ t } = hold(m, g, t, key.cx, key.cy, 120));
-    ({ t } = hold(m, g, t, other.cx, other.cy, 90));
-    ({ t } = hold(m, g, t, key.cx, key.cy, 200));
-    expect(m.getSnapshot().pad).not.toBeNull();
-    expect(m.getSnapshot().padKeyId).toBe("j");
+    expect(events.some((e) => e.type === "gesture_failed")).toBe(true);
   });
 
   it("cancels swipe on face-loss beyond threshold", () => {
@@ -273,17 +167,28 @@ describe("ReverseCrossingMachine", () => {
   });
 });
 
-describe("action strip layout (05.3b)", () => {
-  it("keeps ≤60% height, strip between candidates and keys, no overlaps", () => {
+describe("layout (05.3f)", () => {
+  it("6 h ≤ 85% of screen, strip→candidates→letters, no overlaps", () => {
     const g = computeKeyboardGeometryPx(1280, 800);
-    const maxH = 800 * KEYBOARD_LAYOUT.maxKeyboardHeightFraction;
-    expect(g.keyboardHeight).toBeLessThanOrEqual(maxH + 1);
-    expect(g.actionStrip.height).toBeCloseTo(
-      g.keyHeight * KEYBOARD_LAYOUT.actionStripHeightFractionOfKey,
+    const h = g.keyHeight;
+    expect(6 * h).toBeLessThanOrEqual(
+      800 * KEYBOARD_LAYOUT.maxBandHeightFraction + 1,
+    );
+    expect(g.actionStrip.height).toBeCloseTo(h, 5);
+    expect(g.candidateBar.height).toBeCloseTo(h, 5);
+    expect(g.candidateBar.y).toBeCloseTo(
+      g.actionStrip.y + g.actionStrip.height,
       5,
     );
+    const topLetter = g.letters.find((k) => k.id === "q")!;
+    expect(topLetter.y).toBeCloseTo(
+      g.candidateBar.y + g.candidateBar.height,
+      5,
+    );
+    expect(rectsOverlap(g.actionStrip, g.candidateBar)).toBe(false);
     for (const k of g.keys) {
       expect(rectsOverlap(g.actionStrip, k)).toBe(false);
+      expect(rectsOverlap(g.candidateBar, k)).toBe(false);
     }
   });
 });

@@ -102,6 +102,11 @@ export class EyeSwipeSession {
   private top3Hits = 0;
   private decodeCount = 0;
   private accidentalStartOrEnd = 0;
+  private gestureAttempts = 0;
+  private completedStarts = 0;
+  private completedEnds = 0;
+  private failedGestures = 0;
+  private accidentalSplits = 0;
   private statusLine: string | null = null;
   private gazePx: { x: number; y: number } | null = null;
   private phase: "keyboard" | "complete" = "keyboard";
@@ -273,20 +278,25 @@ export class EyeSwipeSession {
     for (const e of events) {
       this.handleEvent(e, options.tMs);
     }
-    const sm = this.reverse.getSmoothedGazePx();
-    for (const e of this.candidateMachine.step({
-      tMs: options.tMs,
-      xPx: sm.x,
-      yPx: sm.y,
-      slots: this.candidateSlots().filter((s) => s.word),
-    })) {
-      if (e.type === "replace") {
-        this.text = replaceLastInsertedWord(this.text, e.word);
-        this.corrections += 1;
-        this.candidates = [
-          e.word,
-          ...this.candidates.filter((w) => w !== e.word),
-        ].slice(0, 3);
+    // Task 05.3e: suspend candidate-bar replacement during a reverse-crossing gesture.
+    if (this.reverse.isGestureActive()) {
+      this.candidateMachine.reset();
+    } else {
+      const sm = this.reverse.getSmoothedGazePx();
+      for (const e of this.candidateMachine.step({
+        tMs: options.tMs,
+        xPx: sm.x,
+        yPx: sm.y,
+        slots: this.candidateSlots().filter((s) => s.word),
+      })) {
+        if (e.type === "replace") {
+          this.text = replaceLastInsertedWord(this.text, e.word);
+          this.corrections += 1;
+          this.candidates = [
+            e.word,
+            ...this.candidates.filter((w) => w !== e.word),
+          ].slice(0, 3);
+        }
       }
     }
     this.samplesProcessed += 1;
@@ -309,21 +319,29 @@ export class EyeSwipeSession {
   }
 
   private candidateSlots(): CandidateSlot[] {
-    const h = Math.max(36, this.geo.viewportHeight * 0.06);
-    const y = Math.max(40, this.geo.actionStrip.y - h - 8);
+    const bar = this.geo.candidateBar;
     const w = (this.geo.viewportWidth - 48 - 24) / 3;
     return [0, 1, 2].map((i) => ({
       index: i as 0 | 1 | 2,
       word: this.candidates[i] ?? "",
       x: 24 + i * (w + 12),
-      y,
+      y: bar.y,
       width: w,
-      height: h,
+      height: bar.height,
     }));
   }
 
   private handleEvent(e: ReverseCrossingEvent, tMs: number): void {
+    if (e.type === "gesture_up") {
+      this.gestureAttempts += 1;
+      return;
+    }
+    if (e.type === "gesture_failed") {
+      this.failedGestures += 1;
+      return;
+    }
     if (e.type === "word_start") {
+      this.completedStarts += 1;
       if (this.firstStartAtMs == null) this.firstStartAtMs = tMs;
       if (this.phraseStartedAtMs == null) this.phraseStartedAtMs = tMs;
       if (
@@ -340,11 +358,13 @@ export class EyeSwipeSession {
       return;
     }
     if (e.type === "word_end") {
+      this.completedEnds += 1;
       if (
         this.mode === "typing_test" &&
         this.intendedWordIndex >= this.intendedWords.length
       ) {
         this.accidentalStartOrEnd += 1;
+        this.accidentalSplits += 1;
       }
       const trace = {
         t_ms: e.trace.map((s) => s.tMs),
@@ -487,6 +507,11 @@ export class EyeSwipeSession {
         },
         gazeEnginePointsEmitted: this.gazeEnginePointsEmitted,
         samplesProcessed: this.samplesProcessed,
+        gestureAttempts: this.gestureAttempts,
+        completedStarts: this.completedStarts,
+        completedEnds: this.completedEnds,
+        failedGestures: this.failedGestures,
+        accidentalSplits: this.accidentalSplits,
       },
     };
   }

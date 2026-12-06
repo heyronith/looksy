@@ -41,15 +41,11 @@ export function EyeSwipeKeyboard({
     [viewportWidth, viewportHeight],
   );
 
-  // Candidate bar sits above the action strip with no overlap.
-  const candidateH = Math.max(36, viewportHeight * 0.06);
-  const candidateGap = 8;
-  const candidateTop = Math.max(
-    prompt ? 56 : 24,
-    geo.actionStrip.y - candidateH - candidateGap,
-  );
-  const textTop = prompt ? 48 : 16;
-  const textH = Math.max(48, candidateTop - textTop - 8);
+  // 05.3f: strip then candidate bar then letters; text/prompt shrink above.
+  const candidateTop = geo.candidateBar.y;
+  const candidateH = geo.candidateBar.height;
+  const textTop = prompt ? 28 : 8;
+  const textH = Math.max(28, geo.actionStrip.y - textTop - 6);
 
   return (
     <div

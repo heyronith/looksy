@@ -15,21 +15,18 @@ import {
 } from "./pxToDegrees";
 import type { PhysicalDisplayConfig } from "../gaze/physicalDisplayGeometry";
 
-describe("keyboardLayout", () => {
-  it("letter keys span full width with width/10 and kb ≤ 60% height", () => {
+describe("keyboardLayout (05.3f)", () => {
+  it("letter keys span full width; 6 h ≤ 85%", () => {
     const geo = computeKeyboardGeometryPx(1000, 800);
     expect(geo.keyWidth).toBe(100);
-    expect(geo.keyboardHeight).toBeLessThanOrEqual(
-      800 * KEYBOARD_LAYOUT.maxKeyboardHeightFraction + 1,
+    expect(6 * geo.keyHeight).toBeLessThanOrEqual(
+      800 * KEYBOARD_LAYOUT.maxBandHeightFraction + 1,
     );
     expect(geo.letters).toHaveLength(26);
     const topRow = geo.letters.filter((k) =>
       "qwertyuiop".includes(k.id),
     );
     expect(topRow).toHaveLength(10);
-    const xs = topRow.map((k) => k.x).sort((a, b) => a - b);
-    expect(xs[0]).toBeGreaterThanOrEqual(0);
-    expect(xs[9]! + geo.keyWidth).toBeLessThanOrEqual(1000 + 2);
   });
 
   it("hit-tests key centres", () => {
@@ -39,16 +36,24 @@ describe("keyboardLayout", () => {
     expect(hitTestKey(geo, 0, 0)).toBeNull();
   });
 
-  it("action strip does not overlap keys and pad sits in the strip", () => {
+  it("strip then candidates then letters; pad in strip; no overlaps", () => {
     const geo = computeKeyboardGeometryPx(1000, 800);
-    expect(geo.actionStrip.height).toBeCloseTo(
-      geo.keyHeight * KEYBOARD_LAYOUT.actionStripHeightFractionOfKey,
+    expect(geo.actionStrip.height).toBeCloseTo(geo.keyHeight, 5);
+    expect(geo.candidateBar.height).toBeCloseTo(geo.keyHeight, 5);
+    expect(geo.candidateBar.y).toBeCloseTo(
+      geo.actionStrip.y + geo.actionStrip.height,
       5,
     );
+    const q = geo.letters.find((k) => k.id === "q")!;
+    expect(q.y).toBeCloseTo(
+      geo.candidateBar.y + geo.candidateBar.height,
+      5,
+    );
+    expect(rectsOverlap(geo.actionStrip, geo.candidateBar)).toBe(false);
     for (const k of geo.keys) {
       expect(rectsOverlap(geo.actionStrip, k)).toBe(false);
+      expect(rectsOverlap(geo.candidateBar, k)).toBe(false);
     }
-    const q = geo.letters.find((k) => k.id === "q")!;
     const pad = actionPadInStrip(q, geo);
     expect(pad.y).toBe(geo.actionStrip.y);
     expect(pad.height).toBe(geo.actionStrip.height);

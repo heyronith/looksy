@@ -41,6 +41,11 @@ function sampleBundle(): TypingTestBundle {
       decodeLatencyMs: { median: 40, p95: 90 },
       gazeEnginePointsEmitted: 900,
       samplesProcessed: 900,
+      gestureAttempts: 10,
+      completedStarts: 8,
+      completedEnds: 7,
+      failedGestures: 2,
+      accidentalSplits: 1,
     },
   };
 }

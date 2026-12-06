@@ -1,25 +1,35 @@
 /**
- * Realistic synthetic gaze at 30 Hz for gesture noise tests (Task 05.3c).
+ * Realistic synthetic gaze at 30 Hz (Task 05.3e).
  *
- * - per-axis jitter σ = 1.0°
- * - fixed bias per trial (σ = 1.0°)
- * - saccades as 2–3 intermediate samples along the straight path
- * - letter fixations 200–300 ms
- *
- * During intentional fixations, noisy samples are clipped into the target
- * hit-rect so the trial models “looking at” the key/pad under tremor rather
- * than randomly leaving a thin target every frame.
+ * Behaviour model (do not retune to make tests pass):
+ * - jitter σ = 1.0° per axis; per-trial bias σ = 1.0°; unclipped
+ * - 2–3 saccade samples per move
+ * - ordinary letter fixations 200–300 ms
+ * - deliberate gesture: anchor 350–500 ms, glance at 90–100% of the way to
+ *   pad centre, pad fixation 150–300 ms, return to key centre ±0.1 key
+ *   height for 300–400 ms
  */
 
 import { mulberry32 } from "../decoder/simulate";
 import type { GazeSampleIn } from "./reverseCrossing";
 import type { KeyRectPx, KeyboardGeometryPx } from "./keyboardLayout";
+import { actionPadInStrip } from "./keyboardLayout";
 
 export const SYNTH_SAMPLE_HZ = 30;
 export const SYNTH_JITTER_SIGMA_DEG = 1.0;
 export const SYNTH_BIAS_SIGMA_DEG = 1.0;
 export const SYNTH_FIXATION_MS_MIN = 200;
 export const SYNTH_FIXATION_MS_MAX = 300;
+
+export const SYNTH_GESTURE_ANCHOR_MS_MIN = 350;
+export const SYNTH_GESTURE_ANCHOR_MS_MAX = 500;
+export const SYNTH_GESTURE_PAD_MS_MIN = 150;
+export const SYNTH_GESTURE_PAD_MS_MAX = 300;
+export const SYNTH_GESTURE_RETURN_MS_MIN = 300;
+export const SYNTH_GESTURE_RETURN_MS_MAX = 400;
+export const SYNTH_GESTURE_GLANCE_FRAC_MIN = 0.9;
+export const SYNTH_GESTURE_GLANCE_FRAC_MAX = 1.0;
+export const SYNTH_GESTURE_RETURN_Y_JITTER_KEY_H = 0.1;
 
 export const SYNTH_DISPLAY = {
   widthMm: 345,
@@ -51,16 +61,10 @@ function degToPxY(deg: number, viewportHeight: number): number {
   );
 }
 
-function clamp(n: number, lo: number, hi: number): number {
-  return Math.max(lo, Math.min(hi, n));
-}
-
 export type SynthWaypoint = {
   x: number;
   y: number;
   fixationMs?: number;
-  /** When set, fixation samples are clipped into this rect after noise. */
-  clip?: { x: number; y: number; width: number; height: number };
 };
 
 export type SynthGazeOptions = {
@@ -89,18 +93,11 @@ export function generateRealisticGaze(
     y: geo.viewportHeight / 2,
   };
 
-  const pushRaw = (x: number, y: number, clip?: SynthWaypoint["clip"]) => {
-    let px = x + biasX + jx();
-    let py = y + biasY + jy();
-    if (clip && clip.width > 4 && clip.height > 4) {
-      const m = 2;
-      px = clamp(px, clip.x + m, clip.x + clip.width - m);
-      py = clamp(py, clip.y + m, clip.y + clip.height - m);
-    }
+  const pushAt = (x: number, y: number) => {
     out.push({
       tMs: Math.round(t),
-      xPx: px,
-      yPx: py,
+      xPx: x + biasX + jx(),
+      yPx: y + biasY + jy(),
       xDeg: 0,
       yDeg: 0,
       facePresent: true,
@@ -114,8 +111,7 @@ export function generateRealisticGaze(
       const nMid = 2 + Math.floor(rng() * 2); // 2 or 3
       for (let s = 1; s <= nMid; s += 1) {
         const u = s / (nMid + 1);
-        // Saccade intermediates: full noise, no clip.
-        pushRaw(prev.x + (wp.x - prev.x) * u, prev.y + (wp.y - prev.y) * u);
+        pushAt(prev.x + (wp.x - prev.x) * u, prev.y + (wp.y - prev.y) * u);
       }
     }
     const fixMs =
@@ -124,7 +120,7 @@ export function generateRealisticGaze(
         rng() * (SYNTH_FIXATION_MS_MAX - SYNTH_FIXATION_MS_MIN);
     const nFix = Math.max(1, Math.round(fixMs / dt));
     for (let i = 0; i < nFix; i += 1) {
-      pushRaw(wp.x, wp.y, wp.clip);
+      pushAt(wp.x, wp.y);
     }
     prev = wp;
   }
@@ -135,32 +131,66 @@ export function keyWaypoint(
   key: KeyRectPx,
   fixationMs?: number,
 ): SynthWaypoint {
-  return {
-    x: key.cx,
-    y: key.cy,
-    fixationMs,
-    clip: {
-      x: key.x,
-      y: key.y,
-      width: key.width,
-      height: key.height,
-    },
-  };
+  return { x: key.cx, y: key.cy, fixationMs };
 }
 
 export function padWaypoint(
-  pad: { x: number; y: number; width: number; height: number; cx: number; cy: number },
+  pad: { cx: number; cy: number },
   fixationMs = 280,
 ): SynthWaypoint {
-  return {
-    x: pad.cx,
-    y: pad.cy,
-    fixationMs,
-    clip: {
-      x: pad.x,
-      y: pad.y,
-      width: pad.width,
-      height: pad.height,
+  return { x: pad.cx, y: pad.cy, fixationMs };
+}
+
+/**
+ * Deliberate reverse-crossing gesture waypoints (Task 05.3e behaviour model).
+ */
+export function gestureWaypoints(
+  key: KeyRectPx,
+  geo: KeyboardGeometryPx,
+  rng: () => number,
+): SynthWaypoint[] {
+  const pad = actionPadInStrip(key, geo);
+  const anchorMs =
+    SYNTH_GESTURE_ANCHOR_MS_MIN +
+    rng() * (SYNTH_GESTURE_ANCHOR_MS_MAX - SYNTH_GESTURE_ANCHOR_MS_MIN);
+  const glanceFrac =
+    SYNTH_GESTURE_GLANCE_FRAC_MIN +
+    rng() * (SYNTH_GESTURE_GLANCE_FRAC_MAX - SYNTH_GESTURE_GLANCE_FRAC_MIN);
+  const padMs =
+    SYNTH_GESTURE_PAD_MS_MIN +
+    rng() * (SYNTH_GESTURE_PAD_MS_MAX - SYNTH_GESTURE_PAD_MS_MIN);
+  const returnMs =
+    SYNTH_GESTURE_RETURN_MS_MIN +
+    rng() * (SYNTH_GESTURE_RETURN_MS_MAX - SYNTH_GESTURE_RETURN_MS_MIN);
+  const returnY =
+    key.cy +
+    (rng() * 2 - 1) * SYNTH_GESTURE_RETURN_Y_JITTER_KEY_H * key.height;
+  return [
+    { x: key.cx, y: key.cy, fixationMs: anchorMs },
+    {
+      x: key.cx + glanceFrac * (pad.cx - key.cx),
+      y: key.cy + glanceFrac * (pad.cy - key.cy),
+      fixationMs: padMs,
     },
-  };
+    { x: key.cx, y: returnY, fixationMs: returnMs },
+  ];
+}
+
+/** Full gaze stream for one deliberate start/end gesture on `key`. */
+export function generateGestureGaze(options: {
+  geo: KeyboardGeometryPx;
+  seed: number;
+  key: KeyRectPx;
+}): GazeSampleIn[] {
+  // Waypoint timing/geometry uses a derived stream so bias/jitter keep `seed`.
+  const waypoints = gestureWaypoints(
+    options.key,
+    options.geo,
+    mulberry32(options.seed ^ 0x9e3779b9),
+  );
+  return generateRealisticGaze({
+    geo: options.geo,
+    seed: options.seed,
+    waypoints,
+  });
 }

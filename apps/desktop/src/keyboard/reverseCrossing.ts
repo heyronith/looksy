@@ -1,11 +1,25 @@
 /**
- * Reverse-crossing state machine (Task 05.3b / 05.3c).
+ * Uniform-distance reverse-crossing (Task 05.3f).
  *
- * Interaction hit-tests use a 5-sample moving median; the swipe trace keeps
- * raw samples. Dwells tolerate ≤150 ms off-target; pads tolerate transit over
- * other keys until a >200 ms rest or a 1.5 s timeout.
+ * On 5-sample median-smoothed gaze (degrees; no row/pad-position terms):
+ * - W = smoothed samples in the last fixationWindowMs
+ * - if max dist(W, mean(W)) ≤ fixationRadiusDeg → update P0, anchorIdx
+ * - within gestureWindowMs of anchorIdx:
+ *     Up: (P0.y − y) ≥ upTravelKeyHeights · h_deg
+ *         and |x − P0.x| ≤ upMaxLateralKeyWidths · keyW_deg
+ *     Return: after Up, returnConsecutiveSamples within
+ *         returnRadiusKeyWidths · keyW_deg of P0
+ * - on Return → start or end word; reset
+ * End-trace cut at anchorIdx. Pad visual = key under P0.
  */
 
+import {
+  DEFAULT_DISPLAY_METRICS,
+  degDistance,
+  pxToDegX,
+  pxToDegY,
+  type DisplayMetrics,
+} from "./displayDegrees";
 import { INTERACTION } from "./interactionConstants";
 import { MovingMedian2D } from "./gazeMedian";
 import {
@@ -28,9 +42,11 @@ export type GazeSampleIn = {
 export type ReverseCrossingEvent =
   | { type: "pad_shown"; keyId: KeyId; pad: KeyRectPx }
   | { type: "pad_hidden" }
+  | { type: "gesture_up"; tMs: number }
   | { type: "word_start"; keyId: KeyId; tMs: number }
   | { type: "word_end"; keyId: KeyId; tMs: number; trace: GazeSampleIn[] }
   | { type: "word_cancel"; reason: "face_lost" | "timeout" | "manual" }
+  | { type: "gesture_failed"; tMs: number }
   | { type: "special_fire"; keyId: "backspace" | "space" | "enter"; tMs: number }
   | {
       type: "dwell_progress";
@@ -44,100 +60,89 @@ export type ReverseCrossingSnapshot = {
   pad: KeyRectPx | null;
   phase:
     | "idle"
-    | "key_dwell"
-    | "pad_visible"
-    | "pad_entered"
+    | "anchored"
+    | "up_seen"
     | "swiping"
     | "special_dwell";
   dwellProgress: number;
   dwellTargetId: string | null;
   faceLostSinceMs: number | null;
   swipeStartedAtMs: number | null;
+  p0: { x: number; y: number } | null;
 };
+
+type SmoothSample = { tMs: number; x: number; y: number };
 
 type Internal = {
   wordInProgress: boolean;
   phase:
     | "idle"
-    | "key_dwell"
-    | "pad_visible"
-    | "pad_entered"
+    | "anchored"
+    | "up_seen"
     | "swiping"
     | "special_dwell";
-  dwellKeyId: KeyId | null;
-  dwellStartedAtMs: number | null;
-  dwellOffSinceMs: number | null;
   padKeyId: KeyId | null;
   pad: KeyRectPx | null;
-  padAppearedAtMs: number | null;
-  padEnteredAtMs: number | null;
-  padForeignKeyId: KeyId | null;
-  padForeignSinceMs: number | null;
+  p0: { x: number; y: number } | null;
+  /** Sample ordinal (0-based) of the latest anchor update. */
+  anchorIdx: number | null;
+  /** Time of the latest anchor update. */
+  anchorAtMs: number | null;
+  /** Index in swipeTrace corresponding to the latest anchor (while swiping). */
+  anchorSwipeIndex: number | null;
+  returnStreak: number;
+  sampleOrdinal: number;
   specialKeyId: "backspace" | "space" | "enter" | null;
   specialStartedAtMs: number | null;
   specialOffSinceMs: number | null;
   swipeStartedAtMs: number | null;
   swipeTrace: GazeSampleIn[];
-  endKeyLastHitIndex: number | null;
   faceLostSinceMs: number | null;
+  smoothHistory: SmoothSample[];
 };
-
-function hitPad(pad: KeyRectPx, x: number, y: number): boolean {
-  return (
-    x >= pad.x &&
-    x <= pad.x + pad.width &&
-    y >= pad.y &&
-    y <= pad.y + pad.height
-  );
-}
 
 export class ReverseCrossingMachine {
   private s: Internal = this.freshState();
   private median = new MovingMedian2D();
   private lastTMs: number | null = null;
   private lastSmoothed: { x: number; y: number } = { x: 0, y: 0 };
+  private display: DisplayMetrics = DEFAULT_DISPLAY_METRICS;
 
   private freshState(): Internal {
     return {
       wordInProgress: false,
       phase: "idle",
-      dwellKeyId: null,
-      dwellStartedAtMs: null,
-      dwellOffSinceMs: null,
       padKeyId: null,
       pad: null,
-      padAppearedAtMs: null,
-      padEnteredAtMs: null,
-      padForeignKeyId: null,
-      padForeignSinceMs: null,
+      p0: null,
+      anchorIdx: null,
+      anchorAtMs: null,
+      anchorSwipeIndex: null,
+      returnStreak: 0,
+      sampleOrdinal: -1,
       specialKeyId: null,
       specialStartedAtMs: null,
       specialOffSinceMs: null,
       swipeStartedAtMs: null,
       swipeTrace: [],
-      endKeyLastHitIndex: null,
       faceLostSinceMs: null,
+      smoothHistory: [],
     };
+  }
+
+  setDisplayMetrics(display: DisplayMetrics): void {
+    this.display = display;
   }
 
   getSnapshot(): ReverseCrossingSnapshot {
     let dwellProgress = 0;
     let dwellTargetId: string | null = null;
     if (
-      (this.s.phase === "key_dwell" || this.s.phase === "pad_visible") &&
-      this.s.dwellStartedAtMs != null &&
-      this.s.dwellKeyId
+      (this.s.phase === "anchored" || this.s.phase === "up_seen") &&
+      this.s.padKeyId
     ) {
-      dwellTargetId = this.s.dwellKeyId;
-      dwellProgress =
-        this.s.phase === "pad_visible"
-          ? 1
-          : Math.min(
-              1,
-              ((this.lastTMs ?? this.s.dwellStartedAtMs) -
-                this.s.dwellStartedAtMs) /
-                INTERACTION.actionPadDwellMs,
-            );
+      dwellTargetId = this.s.padKeyId;
+      dwellProgress = this.s.phase === "up_seen" ? 0.5 : 1;
     } else if (
       this.s.phase === "special_dwell" &&
       this.s.specialStartedAtMs != null &&
@@ -150,9 +155,6 @@ export class ReverseCrossingMachine {
           this.s.specialStartedAtMs) /
           INTERACTION.specialKeyDwellMs,
       );
-    } else if (this.s.phase === "pad_entered" && this.s.padKeyId) {
-      dwellTargetId = this.s.padKeyId;
-      dwellProgress = 0.5;
     }
     return {
       wordInProgress: this.s.wordInProgress,
@@ -163,12 +165,20 @@ export class ReverseCrossingMachine {
       dwellTargetId,
       faceLostSinceMs: this.s.faceLostSinceMs,
       swipeStartedAtMs: this.s.swipeStartedAtMs,
+      p0: this.s.p0 ? { ...this.s.p0 } : null,
     };
   }
 
-  /** Latest moving-median gaze (for candidate hit-testing). */
   getSmoothedGazePx(): { x: number; y: number } {
     return { ...this.lastSmoothed };
+  }
+
+  isPadActive(): boolean {
+    return this.s.phase === "anchored" || this.s.phase === "up_seen";
+  }
+
+  isGestureActive(): boolean {
+    return this.isPadActive();
   }
 
   reset(): void {
@@ -182,8 +192,8 @@ export class ReverseCrossingMachine {
     this.s.wordInProgress = false;
     this.s.swipeTrace = [];
     this.s.swipeStartedAtMs = null;
-    this.s.endKeyLastHitIndex = null;
-    this.hidePad();
+    this.s.anchorSwipeIndex = null;
+    this.hideGesture();
     this.s.phase = "idle";
   }
 
@@ -191,52 +201,203 @@ export class ReverseCrossingMachine {
     return this.s.swipeTrace.length;
   }
 
-  private hidePad(): void {
+  private hideGesture(): void {
     this.s.pad = null;
     this.s.padKeyId = null;
-    this.s.padAppearedAtMs = null;
-    this.s.padEnteredAtMs = null;
-    this.s.padForeignKeyId = null;
-    this.s.padForeignSinceMs = null;
-    this.s.dwellKeyId = null;
-    this.s.dwellStartedAtMs = null;
-    this.s.dwellOffSinceMs = null;
+    this.s.p0 = null;
+    this.s.anchorIdx = null;
+    this.s.anchorAtMs = null;
+    this.s.returnStreak = 0;
   }
 
-  private clearPadForeign(): void {
-    this.s.padForeignKeyId = null;
-    this.s.padForeignSinceMs = null;
-  }
-
-  /** Returns true if the pad should be dismissed for foreign-key rest. */
-  private updatePadForeignRest(
-    hit: KeyRectPx | null,
-    tMs: number,
-  ): boolean {
-    if (
-      hit &&
-      hit.kind === "letter" &&
-      this.s.padKeyId != null &&
-      hit.id !== this.s.padKeyId
+  private pushSmoothHistory(tMs: number, x: number, y: number): void {
+    this.s.smoothHistory.push({ tMs, x, y });
+    const cutoff = tMs - INTERACTION.fixationWindowMs - 50;
+    while (
+      this.s.smoothHistory.length > 0 &&
+      this.s.smoothHistory[0]!.tMs < cutoff
     ) {
-      if (this.s.padForeignKeyId !== hit.id) {
-        this.s.padForeignKeyId = hit.id;
-        this.s.padForeignSinceMs = tMs;
-        return false;
-      }
-      if (
-        this.s.padForeignSinceMs != null &&
-        tMs - this.s.padForeignSinceMs > INTERACTION.padForeignKeyRestMs
-      ) {
-        return true;
-      }
-      return false;
+      this.s.smoothHistory.shift();
     }
-    // Not resting on a foreign letter key — clear foreign rest timer.
-    if (!hit || hit.id === this.s.padKeyId || hit.kind !== "letter") {
-      this.clearPadForeign();
+  }
+
+  /**
+   * If the last fixationWindowMs of smoothed samples are tight around their
+   * mean, update P0 / anchorIdx. Returns whether the pad key newly appeared
+   * or changed (for pad_shown events).
+   */
+  private tryUpdateAnchor(
+    geo: KeyboardGeometryPx,
+    sampleOrdinal: number,
+    tMs: number,
+  ): "none" | "shown" | "changed" {
+    // Do not update the anchor after Up until the gesture resets.
+    if (this.s.phase === "up_seen") return "none";
+
+    const h = this.s.smoothHistory;
+    if (h.length < 2) return "none";
+    const tNow = h[h.length - 1]!.tMs;
+    const win = h.filter(
+      (p) => tNow - p.tMs <= INTERACTION.fixationWindowMs,
+    );
+    if (win.length < 2) return "none";
+    // Require a nearly full 250 ms span.
+    if (tNow - win[0]!.tMs < INTERACTION.fixationWindowMs - 40) return "none";
+
+    let sx = 0;
+    let sy = 0;
+    for (const p of win) {
+      sx += p.x;
+      sy += p.y;
     }
-    return false;
+    const mx = sx / win.length;
+    const my = sy / win.length;
+    for (const p of win) {
+      const d = degDistance(
+        p.x,
+        p.y,
+        mx,
+        my,
+        geo.viewportWidth,
+        geo.viewportHeight,
+        this.display,
+      );
+      if (d > INTERACTION.fixationRadiusDeg) return "none";
+    }
+
+    // Key under P0; if bias pushed the mean off-rect (common on the bottom
+    // row), use the nearest letter centre for the pad visual only. P0 itself
+    // stays the fixation mean for Up / Return.
+    let key = hitTestKey(geo, mx, my);
+    if (!key || key.kind !== "letter") {
+      let best: KeyRectPx | null = null;
+      let bestD = Infinity;
+      for (const letter of geo.letters) {
+        const d = degDistance(
+          mx,
+          my,
+          letter.cx,
+          letter.cy,
+          geo.viewportWidth,
+          geo.viewportHeight,
+          this.display,
+        );
+        if (d < bestD) {
+          bestD = d;
+          best = letter;
+        }
+      }
+      if (!best) return "none";
+      key = best;
+    }
+
+    const prevKey = this.s.padKeyId;
+    this.s.p0 = { x: mx, y: my };
+    this.s.anchorIdx = sampleOrdinal;
+    this.s.anchorAtMs = tMs;
+    if (this.s.wordInProgress) {
+      this.s.anchorSwipeIndex = this.s.swipeTrace.length - 1;
+    }
+    this.s.pad = actionPadInStrip(key, geo);
+    this.s.padKeyId = key.id;
+    if (this.s.phase === "idle" || this.s.phase === "swiping") {
+      this.s.phase = "anchored";
+    } else if (this.s.phase !== "anchored") {
+      this.s.phase = "anchored";
+    }
+    if (prevKey == null) return "shown";
+    if (prevKey !== key.id) return "changed";
+    return "none";
+  }
+
+  private isUp(geo: KeyboardGeometryPx, sm: { x: number; y: number }): boolean {
+    if (!this.s.p0) return false;
+    const p0 = this.s.p0;
+    const upNeed = pxToDegY(
+      INTERACTION.upTravelKeyHeights * geo.keyHeight,
+      geo.viewportHeight,
+      this.display,
+    );
+    const dy = pxToDegY(p0.y - sm.y, geo.viewportHeight, this.display);
+    if (dy < upNeed) return false;
+    const dx = Math.abs(
+      pxToDegX(sm.x - p0.x, geo.viewportWidth, this.display),
+    );
+    const maxLat = pxToDegX(
+      INTERACTION.upMaxLateralKeyWidths * geo.keyWidth,
+      geo.viewportWidth,
+      this.display,
+    );
+    return dx <= maxLat;
+  }
+
+  private isNearP0(
+    geo: KeyboardGeometryPx,
+    sm: { x: number; y: number },
+  ): boolean {
+    if (!this.s.p0) return false;
+    const d = degDistance(
+      sm.x,
+      sm.y,
+      this.s.p0.x,
+      this.s.p0.y,
+      geo.viewportWidth,
+      geo.viewportHeight,
+      this.display,
+    );
+    const maxD = pxToDegX(
+      INTERACTION.returnRadiusKeyWidths * geo.keyWidth,
+      geo.viewportWidth,
+      this.display,
+    );
+    return d <= maxD;
+  }
+
+  private fireReturn(
+    sample: GazeSampleIn,
+    events: ReverseCrossingEvent[],
+  ): void {
+    const keyId = this.s.padKeyId!;
+    if (!this.s.wordInProgress) {
+      this.s.wordInProgress = true;
+      this.s.swipeStartedAtMs = sample.tMs;
+      this.s.swipeTrace = [sample];
+      this.s.anchorSwipeIndex = null;
+      this.hideGesture();
+      this.s.phase = "swiping";
+      this.s.smoothHistory = [];
+      events.push({ type: "pad_hidden" });
+      events.push({ type: "word_start", keyId, tMs: sample.tMs });
+    } else {
+      const cut = this.s.anchorSwipeIndex;
+      const trace =
+        cut != null && cut >= 0
+          ? this.s.swipeTrace.slice(0, cut + 1)
+          : [...this.s.swipeTrace];
+      this.s.wordInProgress = false;
+      this.s.swipeTrace = [];
+      this.s.swipeStartedAtMs = null;
+      this.s.anchorSwipeIndex = null;
+      this.hideGesture();
+      this.s.phase = "idle";
+      this.s.smoothHistory = [];
+      events.push({ type: "pad_hidden" });
+      events.push({ type: "word_end", keyId, tMs: sample.tMs, trace });
+    }
+  }
+
+  private failGesture(
+    sample: GazeSampleIn,
+    events: ReverseCrossingEvent[],
+  ): void {
+    const hadUp = this.s.phase === "up_seen";
+    this.hideGesture();
+    this.s.phase = this.s.wordInProgress ? "swiping" : "idle";
+    this.s.smoothHistory = [];
+    events.push({ type: "pad_hidden" });
+    if (hadUp) {
+      events.push({ type: "gesture_failed", tMs: sample.tMs });
+    }
   }
 
   step(
@@ -245,6 +406,8 @@ export class ReverseCrossingMachine {
   ): ReverseCrossingEvent[] {
     this.lastTMs = sample.tMs;
     const events: ReverseCrossingEvent[] = [];
+    this.s.sampleOrdinal += 1;
+    const ordinal = this.s.sampleOrdinal;
     this.lastSmoothed = this.median.push(sample.xPx, sample.yPx);
     const sm = this.lastSmoothed;
 
@@ -271,114 +434,81 @@ export class ReverseCrossingMachine {
       return events;
     }
 
-    // Interaction hits use the smoothed point; raw samples feed the trace.
-    const hit = hitTestKey(geo, sm.x, sm.y);
-    const rawHit = hitTestKey(geo, sample.xPx, sample.yPx);
-    const onPad =
-      this.s.pad != null ? hitPad(this.s.pad, sm.x, sm.y) : false;
-
     if (this.s.wordInProgress) {
       this.s.swipeTrace.push(sample);
-      if (
-        this.s.phase !== "pad_entered" &&
-        rawHit &&
-        rawHit.kind === "letter" &&
-        ((this.s.padKeyId != null && rawHit.id === this.s.padKeyId) ||
-          (this.s.phase === "key_dwell" &&
-            this.s.dwellKeyId === rawHit.id))
-      ) {
-        this.s.endKeyLastHitIndex = this.s.swipeTrace.length - 1;
-      }
     }
 
-    // --- Pad entered ---
+    this.pushSmoothHistory(sample.tMs, sm.x, sm.y);
+
+    if (this.s.phase === "swiping") {
+      this.s.phase = "idle";
+    }
+
+    // --- Anchor update first (letter gestures beat special keys under bias) ---
+    const anchorEvent = this.tryUpdateAnchor(geo, ordinal, sample.tMs);
+    if (anchorEvent === "shown" && this.s.padKeyId && this.s.pad) {
+      // Leave special dwell if a letter fixation won.
+      this.s.specialKeyId = null;
+      this.s.specialStartedAtMs = null;
+      this.s.specialOffSinceMs = null;
+      events.push({
+        type: "pad_shown",
+        keyId: this.s.padKeyId,
+        pad: this.s.pad,
+      });
+    } else if (anchorEvent === "changed" && this.s.padKeyId && this.s.pad) {
+      events.push({ type: "pad_hidden" });
+      events.push({
+        type: "pad_shown",
+        keyId: this.s.padKeyId,
+        pad: this.s.pad,
+      });
+    }
+
+    // --- Gesture window after an anchor ---
     if (
-      this.s.phase === "pad_entered" &&
-      this.s.padKeyId &&
-      this.s.padEnteredAtMs != null
+      this.s.p0 &&
+      this.s.anchorAtMs != null &&
+      (this.s.phase === "anchored" || this.s.phase === "up_seen")
     ) {
-      if (
-        sample.tMs - this.s.padEnteredAtMs >
-        INTERACTION.reverseCrossingWindowMs
-      ) {
-        const hadPad = this.s.pad != null;
-        this.hidePad();
-        this.s.phase = this.s.wordInProgress ? "swiping" : "idle";
-        if (hadPad) events.push({ type: "pad_hidden" });
+      if (sample.tMs - this.s.anchorAtMs > INTERACTION.gestureWindowMs) {
+        this.failGesture(sample, events);
         return events;
       }
-      // Return: smoothed gaze on the original key.
-      if (hit && hit.id === this.s.padKeyId && hit.kind === "letter") {
-        const keyId = this.s.padKeyId;
-        if (!this.s.wordInProgress) {
-          this.s.wordInProgress = true;
-          this.s.swipeStartedAtMs = sample.tMs;
-          this.s.swipeTrace = [sample];
-          this.s.endKeyLastHitIndex = null;
-          this.hidePad();
-          this.s.phase = "swiping";
-          events.push({ type: "pad_hidden" });
-          events.push({ type: "word_start", keyId, tMs: sample.tMs });
-        } else {
-          const cut = this.s.endKeyLastHitIndex;
-          const trace =
-            cut != null
-              ? this.s.swipeTrace.slice(0, cut + 1)
-              : [...this.s.swipeTrace];
-          this.s.wordInProgress = false;
-          this.s.swipeTrace = [];
-          this.s.swipeStartedAtMs = null;
-          this.s.endKeyLastHitIndex = null;
-          this.hidePad();
-          this.s.phase = "idle";
-          events.push({ type: "pad_hidden" });
-          events.push({ type: "word_end", keyId, tMs: sample.tMs, trace });
+
+      if (this.s.phase === "anchored") {
+        if (this.isUp(geo, sm)) {
+          this.s.phase = "up_seen";
+          this.s.returnStreak = 0;
+          // Freeze swipe cut at the last anchor sample.
+          if (this.s.wordInProgress && this.s.anchorSwipeIndex != null) {
+            // already set on last anchor update
+          } else if (this.s.wordInProgress && this.s.swipeTrace.length > 1) {
+            this.s.anchorSwipeIndex = Math.max(
+              0,
+              this.s.swipeTrace.length - 2,
+            );
+          }
+          events.push({ type: "gesture_up", tMs: sample.tMs });
+          return events;
         }
         return events;
       }
-      if (onPad) {
-        this.clearPadForeign();
-        return events;
-      }
-      if (this.updatePadForeignRest(hit, sample.tMs)) {
-        this.hidePad();
-        this.s.phase = this.s.wordInProgress ? "swiping" : "idle";
-        events.push({ type: "pad_hidden" });
+
+      // up_seen → Return
+      if (this.isNearP0(geo, sm)) {
+        this.s.returnStreak += 1;
+        if (this.s.returnStreak >= INTERACTION.returnConsecutiveSamples) {
+          this.fireReturn(sample, events);
+        }
+      } else {
+        this.s.returnStreak = 0;
       }
       return events;
     }
 
-    // --- Pad visible ---
-    if (this.s.phase === "pad_visible" && this.s.pad && this.s.padKeyId) {
-      if (
-        this.s.padAppearedAtMs != null &&
-        sample.tMs - this.s.padAppearedAtMs >
-          INTERACTION.reverseCrossingWindowMs
-      ) {
-        this.hidePad();
-        this.s.phase = this.s.wordInProgress ? "swiping" : "idle";
-        events.push({ type: "pad_hidden" });
-        return events;
-      }
-      if (onPad) {
-        this.s.phase = "pad_entered";
-        this.s.padEnteredAtMs = sample.tMs;
-        this.clearPadForeign();
-        return events;
-      }
-      if (hit && hit.id === this.s.padKeyId && hit.kind === "letter") {
-        this.clearPadForeign();
-        return events;
-      }
-      if (this.updatePadForeignRest(hit, sample.tMs)) {
-        this.hidePad();
-        this.s.phase = this.s.wordInProgress ? "swiping" : "idle";
-        events.push({ type: "pad_hidden" });
-      }
-      return events;
-    }
-
-    // --- Special keys (smoothed), with dwell grace ---
+    // --- Special keys (only when no letter gesture is active) ---
+    const hit = hitTestKey(geo, sm.x, sm.y);
     if (
       hit &&
       hit.kind === "special" &&
@@ -388,11 +518,12 @@ export class ReverseCrossingMachine {
         this.s.phase !== "special_dwell" ||
         this.s.specialKeyId !== hit.id
       ) {
-        this.hidePad();
+        this.hideGesture();
         this.s.phase = "special_dwell";
         this.s.specialKeyId = hit.id;
         this.s.specialStartedAtMs = sample.tMs;
         this.s.specialOffSinceMs = null;
+        this.s.smoothHistory = [];
       } else {
         this.s.specialOffSinceMs = null;
         if (
@@ -405,27 +536,11 @@ export class ReverseCrossingMachine {
           this.s.specialKeyId = null;
           this.s.specialStartedAtMs = null;
           events.push({ type: "special_fire", keyId, tMs: sample.tMs });
-          events.push({
-            type: "dwell_progress",
-            targetId: keyId,
-            progress: 1,
-          });
-        } else if (this.s.specialStartedAtMs != null) {
-          events.push({
-            type: "dwell_progress",
-            targetId: hit.id,
-            progress: Math.min(
-              1,
-              (sample.tMs - this.s.specialStartedAtMs) /
-                INTERACTION.specialKeyDwellMs,
-            ),
-          });
         }
       }
       return events;
     }
 
-    // Special dwell off-target grace.
     if (this.s.phase === "special_dwell" && this.s.specialKeyId) {
       if (this.s.specialOffSinceMs == null) {
         this.s.specialOffSinceMs = sample.tMs;
@@ -440,130 +555,9 @@ export class ReverseCrossingMachine {
       }
       return events;
     }
-
     this.s.specialKeyId = null;
     this.s.specialStartedAtMs = null;
     this.s.specialOffSinceMs = null;
-
-    // --- Letter dwell with grace ---
-    if (hit && hit.kind === "letter") {
-      const onSame =
-        this.s.dwellKeyId === hit.id &&
-        (this.s.phase === "key_dwell" || this.s.phase === "pad_visible");
-
-      if (
-        this.s.phase === "key_dwell" &&
-        this.s.dwellKeyId != null &&
-        this.s.dwellKeyId !== hit.id
-      ) {
-        // Excursion to another letter — grace before reset.
-        if (this.s.dwellOffSinceMs == null) {
-          this.s.dwellOffSinceMs = sample.tMs;
-        }
-        if (
-          sample.tMs - this.s.dwellOffSinceMs <=
-          INTERACTION.dwellOffTargetGraceMs
-        ) {
-          // Still counting original dwell; ignore foreign key briefly.
-          if (this.s.dwellStartedAtMs != null && this.s.dwellKeyId) {
-            events.push({
-              type: "dwell_progress",
-              targetId: this.s.dwellKeyId,
-              progress: Math.min(
-                1,
-                (sample.tMs - this.s.dwellStartedAtMs) /
-                  INTERACTION.actionPadDwellMs,
-              ),
-            });
-          }
-          return events;
-        }
-        // Grace expired — start dwell on the new key.
-        this.s.phase = "key_dwell";
-        this.s.dwellKeyId = hit.id;
-        this.s.dwellStartedAtMs = sample.tMs;
-        this.s.dwellOffSinceMs = null;
-        if (this.s.wordInProgress) {
-          this.s.endKeyLastHitIndex = this.s.swipeTrace.length - 1;
-        }
-        events.push({
-          type: "dwell_progress",
-          targetId: hit.id,
-          progress: 0,
-        });
-        return events;
-      }
-
-      if (
-        !onSame ||
-        this.s.phase === "idle" ||
-        this.s.phase === "swiping"
-      ) {
-        this.s.phase = "key_dwell";
-        this.s.dwellKeyId = hit.id;
-        this.s.dwellStartedAtMs = sample.tMs;
-        this.s.dwellOffSinceMs = null;
-        if (this.s.wordInProgress) {
-          this.s.endKeyLastHitIndex = this.s.swipeTrace.length - 1;
-        }
-        events.push({
-          type: "dwell_progress",
-          targetId: hit.id,
-          progress: 0,
-        });
-        return events;
-      }
-
-      // On-target dwell continuation.
-      this.s.dwellOffSinceMs = null;
-      if (
-        this.s.dwellStartedAtMs != null &&
-        sample.tMs - this.s.dwellStartedAtMs >= INTERACTION.actionPadDwellMs
-      ) {
-        const pad = actionPadInStrip(hit, geo);
-        this.s.pad = pad;
-        this.s.padKeyId = hit.id;
-        this.s.padAppearedAtMs = sample.tMs;
-        this.s.phase = "pad_visible";
-        this.clearPadForeign();
-        if (this.s.wordInProgress) {
-          this.s.endKeyLastHitIndex = this.s.swipeTrace.length - 1;
-        }
-        events.push({ type: "pad_shown", keyId: hit.id, pad });
-        events.push({
-          type: "dwell_progress",
-          targetId: hit.id,
-          progress: 1,
-        });
-      } else if (this.s.dwellStartedAtMs != null) {
-        events.push({
-          type: "dwell_progress",
-          targetId: hit.id,
-          progress: Math.min(
-            1,
-            (sample.tMs - this.s.dwellStartedAtMs) /
-              INTERACTION.actionPadDwellMs,
-          ),
-        });
-      }
-      return events;
-    }
-
-    // Off all keys during letter dwell — grace then cancel.
-    if (this.s.phase === "key_dwell" && this.s.dwellKeyId) {
-      if (this.s.dwellOffSinceMs == null) {
-        this.s.dwellOffSinceMs = sample.tMs;
-      } else if (
-        sample.tMs - this.s.dwellOffSinceMs >
-        INTERACTION.dwellOffTargetGraceMs
-      ) {
-        this.s.phase = this.s.wordInProgress ? "swiping" : "idle";
-        this.s.dwellKeyId = null;
-        this.s.dwellStartedAtMs = null;
-        this.s.dwellOffSinceMs = null;
-      }
-      return events;
-    }
 
     return events;
   }

@@ -43,6 +43,20 @@ export type TypingTestBundle = {
     gazeEnginePointsEmitted: number;
     /** Samples fully processed by the ordered session queue. */
     samplesProcessed: number;
+    // --- Task 05.3f pilot logging (aggregate only) ---
+    /** Gesture attempts inferred from Up events. */
+    gestureAttempts: number;
+    /** Completed reverse-crossing starts. */
+    completedStarts: number;
+    /** Completed reverse-crossing ends. */
+    completedEnds: number;
+    /** Up events with no Return (failed gestures). */
+    failedGestures: number;
+    /**
+     * Word ends where the decoded word count exceeded the phrase's
+     * (accidental splits).
+     */
+    accidentalSplits: number;
   };
 };
 
