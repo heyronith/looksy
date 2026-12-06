@@ -22,14 +22,15 @@ export function irisDiameterNorm(iris: readonly LandmarkPoint[]): number | null 
 }
 
 /**
- * Mean horizontal iris diameter in camera pixels.
- * Uses both eyes when available.
+ * Mean horizontal iris diameter in pixels of the processed frame.
+ * `frameWidthPx` must be the actual width of the frame that produced the
+ * landmarks (e.g. `video.videoWidth`) — never a cached constant.
  */
 export function irisDiameterPx(
   features: FaceFeaturesV1 | null | undefined,
-  cameraWidthPx: number,
+  frameWidthPx: number,
 ): number | null {
-  if (!features || !(cameraWidthPx > 0)) return null;
+  if (!features || !(frameWidthPx > 0)) return null;
   const left = irisDiameterNorm(features.left_iris);
   const right = irisDiameterNorm(features.right_iris);
   const norms: number[] = [];
@@ -37,7 +38,33 @@ export function irisDiameterPx(
   if (right != null && right > 0) norms.push(right);
   if (!norms.length) return null;
   const mean = norms.reduce((s, n) => s + n, 0) / norms.length;
-  return mean * cameraWidthPx;
+  return mean * frameWidthPx;
+}
+
+/**
+ * Distance sanity: live median must be within ±tol of d_cal.
+ * Returns null when ok; otherwise both values for logging/UI.
+ */
+export function distanceSanityCheck(options: {
+  dCalMm: number;
+  liveMedianMm: number;
+  tol?: number;
+}): { ok: true } | { ok: false; dCalMm: number; liveMedianMm: number } {
+  const tol = options.tol ?? 0.1;
+  if (!(options.dCalMm > 0) || !(options.liveMedianMm > 0)) {
+    return {
+      ok: false,
+      dCalMm: options.dCalMm,
+      liveMedianMm: options.liveMedianMm,
+    };
+  }
+  const ratio = options.liveMedianMm / options.dCalMm;
+  if (ratio >= 1 - tol && ratio <= 1 + tol) return { ok: true };
+  return {
+    ok: false,
+    dCalMm: options.dCalMm,
+    liveMedianMm: options.liveMedianMm,
+  };
 }
 
 /** Pure distance update: d = d_cal × iris_px_cal / iris_px. */

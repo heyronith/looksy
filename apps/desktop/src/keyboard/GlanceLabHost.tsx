@@ -132,6 +132,8 @@ export function GlanceLabHost({
     // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed by sessionKey
   }, [sessionKey]);
 
+  const lastHighlightRef = useRef<string | null>(null);
+
   useEffect(() => {
     if (sessionEpoch === 0) return;
     let raf = 0;
@@ -141,7 +143,19 @@ export function GlanceLabHost({
       dirtyRef.current = false;
       const s = localSession.current;
       if (!s) return;
-      setUi(s.getUiState());
+      const next = s.getUiState();
+      setUi(next);
+      // First animation frame after the highlight key changes → paint time
+      // on the gaze clock (performance.now, same as GazeEngine RVFC).
+      if (next.highlightKey !== lastHighlightRef.current) {
+        lastHighlightRef.current = next.highlightKey;
+        if (next.highlightKey != null) {
+          // First RAF after the highlight change — same clock as gaze samples.
+          requestAnimationFrame(() => {
+            localSession.current?.noteHighlightPainted(performance.now());
+          });
+        }
+      }
     };
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
@@ -190,7 +204,9 @@ export function GlanceLabHost({
   if (!ui) return null;
   const diag = ui.diagnostics;
   const blocked =
-    ui.phase === "fullscreen_blocked" ? ui.statusLine : null;
+    ui.phase === "fullscreen_blocked" || ui.phase === "distance_failed"
+      ? ui.statusLine
+      : null;
 
   return (
     <>
@@ -238,6 +254,9 @@ export function GlanceLabHost({
           diag.distanceIqrMm != null
             ? `iqr ${diag.distanceIqrMm.toFixed(0)}`
             : "iqr —",
+          diag.medianRenderDelayMs != null
+            ? `render Δ ${diag.medianRenderDelayMs.toFixed(0)} ms`
+            : "render Δ —",
           `glances ${diag.glanceCount}`,
           diag.lastError ? `err ${diag.lastError}` : "err —",
         ].join(" · ")}

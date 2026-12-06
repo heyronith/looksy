@@ -3,6 +3,7 @@
  * Opt-in per-glance records (item-5 fields only).
  */
 
+import type { ArrivalCurveAggregate } from "./glanceLabArrival";
 import { TYPING_TEST_BANNED_TERM_SOURCE } from "./typingTestExport";
 import type { GlanceLabWidthMode } from "./glanceLabLayout";
 import type { GlanceLabBlock } from "./glanceLabWindows";
@@ -22,11 +23,17 @@ export type GlanceLabBundle = {
   appGitSha: string;
   camera: { widthPx: number; heightPx: number };
   calibrationValidationMedianDeg: number | null;
+  /** Median (paint − schedule) on the gaze clock. */
+  medianRenderDelayMs: number | null;
+  /** Aggregate typing arrival curve (100 ms bins). */
+  arrivalCurve: ArrivalCurveAggregate[];
   distance: {
     dCalMm: number;
     irisPxCal: number | null;
     medianMm: number | null;
     iqrMm: number | null;
+    sanityOk: boolean | null;
+    sanityLiveMedianMm: number | null;
   };
   cells: Record<
     string,
@@ -85,7 +92,7 @@ export function buildGlanceLabExport(options: {
         options.includeGlances && experiment.glances?.length,
       ),
       note: options.includeGlances
-        ? "Glance-lab aggregate metrics plus opt-in per-glance records (target key, dx/dy deg, nearest key, distance mm, block, width). No camera frames, face mesh, eye crops, or head pose."
+        ? "Glance-lab aggregate metrics plus opt-in per-glance records (target key, dx/dy deg, nearest key, distance mm, block, width, arrival bins). No camera frames, face mesh, eye crops, or head pose."
         : "Aggregate-only glance-lab metrics (Task 05.5). No per-glance series or biometric payloads.",
     },
     experiment,
@@ -115,10 +122,23 @@ export function glanceLabGlanceFieldsAreAllowed(
     "widthMode",
     "word",
     "letterIndex",
+    "arrivalBins",
+  ]);
+  const binAllowed = new Set([
+    "binStartMs",
+    "errCurrentDeg",
+    "errPreviousDeg",
   ]);
   for (const g of glances) {
     for (const k of Object.keys(g)) {
       if (!allowed.has(k)) return false;
+    }
+    if (g.arrivalBins) {
+      for (const b of g.arrivalBins) {
+        for (const k of Object.keys(b)) {
+          if (!binAllowed.has(k)) return false;
+        }
+      }
     }
   }
   return true;

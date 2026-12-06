@@ -2,6 +2,7 @@
  * Aggregate glance-lab statistics (Task 05.5).
  */
 
+import type { ArrivalBin } from "./glanceLabArrival";
 import { median } from "./glanceLabDistance";
 import { keysWithinOneStep } from "./glanceLabLayout";
 import { GLANCE_LAB_LAYOUT } from "./glanceLabLayout";
@@ -21,6 +22,8 @@ export type GlanceRecord = {
   widthMode: GlanceLabWidthMode;
   word?: string;
   letterIndex?: number;
+  /** Typing only: per-bin median errors (opt-in export). */
+  arrivalBins?: ArrivalBin[];
 };
 
 export type GlanceBlockStats = {

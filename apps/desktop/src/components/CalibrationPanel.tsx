@@ -907,15 +907,18 @@ export function CalibrationPanel({
     const dummyFrame = new ImageData(1, 1);
     const { stop } = engine.startVideoPump(video, (point) => {
       if (cancelled || !point) return;
+      // Actual processed-frame width (never a stale constant) — Task 05.5a.
+      const frameWidthPx =
+        trackingVideoEl?.videoWidth ||
+        glanceCameraSize?.width ||
+        metrics.cameraWidth ||
+        0;
       if (
         (eyeswipe || quick) &&
         eyeswipeAfterCalibRef.current === "glance_lab" &&
         point.features
       ) {
-        const px = irisDiameterPx(
-          point.features,
-          metrics.cameraWidth || glanceCameraSize?.width || 0,
-        );
+        const px = irisDiameterPx(point.features, frameWidthPx);
         if (px != null) glanceIrisPxSamplesRef.current.push(px);
       }
       if (eyeswipe) {
@@ -930,6 +933,7 @@ export function CalibrationPanel({
         glanceLabSessionRef.current?.pushGazePoint({
           ...gazeIn,
           features: point.features ?? null,
+          frameWidthPx,
         });
         return;
       }

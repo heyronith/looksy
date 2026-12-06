@@ -1,20 +1,23 @@
 /**
- * Glance-window extraction (Task 05.5).
- * Typing pace: highlight 450 ms, window 150–450 ms after onset.
+ * Glance-window extraction (Task 05.5 / 05.5a).
+ * Typing pace: highlight 700 ms, primary window 350–700 ms after paint.
  * Long stare: highlight 1,200 ms, window 300–1,200 ms after onset.
  */
 
 import { MovingMedian2D } from "./gazeMedian";
 
 export const GLANCE_LAB_TIMING = {
-  typingHighlightMs: 450,
-  typingWindowStartMs: 150,
-  typingWindowEndMs: 450,
+  typingHighlightMs: 700,
+  typingWindowStartMs: 350,
+  typingWindowEndMs: 700,
   stareHighlightMs: 1_200,
   stareWindowStartMs: 300,
   stareWindowEndMs: 1_200,
   /** Moving-median samples for glance position. */
   medianWindow: 5,
+  /** First 3 s of the lab: distance must stay within ±10% of d_cal. */
+  distanceSanityMs: 3_000,
+  distanceSanityTol: 0.1,
 } as const;
 
 export type GlanceLabBlock = "typing" | "stare";

@@ -93,6 +93,7 @@ export {
 } from "./glanceLabLayout";
 export {
   distanceFromIrisPx,
+  distanceSanityCheck,
   irisDiameterPx,
   irisDiameterNorm,
 } from "./glanceLabDistance";
@@ -101,6 +102,11 @@ export {
   medianSmoothedGlance,
   GLANCE_LAB_TIMING,
 } from "./glanceLabWindows";
+export {
+  computeGlanceArrivalBins,
+  aggregateArrivalCurve,
+  arrivalBinStartsMs,
+} from "./glanceLabArrival";
 export {
   buildGlanceLabExport,
   glanceLabExportJson,
