@@ -224,13 +224,23 @@ export class ReverseCrossingMachine {
       return events;
     }
 
-    if (this.s.wordInProgress) {
-      this.s.swipeTrace.push(sample);
-    }
-
     const hit = hitTestKey(geo, sample.xPx, sample.yPx);
     const onPad =
       this.s.pad != null ? hitPad(this.s.pad, sample.xPx, sample.yPx) : false;
+
+    // Record swipe samples until (but not including) end-pad entry / return.
+    // Pad excursion and the reverse-crossing return are trimmed for the decoder.
+    const enteringEndPad =
+      this.s.wordInProgress &&
+      this.s.phase === "pad_visible" &&
+      onPad;
+    if (
+      this.s.wordInProgress &&
+      this.s.phase !== "pad_entered" &&
+      !enteringEndPad
+    ) {
+      this.s.swipeTrace.push(sample);
+    }
 
     // Special keys: dwell only when not mid-swipe pad sequence.
     if (
@@ -301,7 +311,8 @@ export class ReverseCrossingMachine {
           events.push({ type: "pad_hidden" });
           events.push({ type: "word_start", keyId, tMs: sample.tMs });
         } else {
-          const trace = [...this.s.swipeTrace, sample];
+          // End-glance trim: last sample before end-pad entry only.
+          const trace = [...this.s.swipeTrace];
           this.s.wordInProgress = false;
           this.s.swipeTrace = [];
           this.s.swipeStartedAtMs = null;

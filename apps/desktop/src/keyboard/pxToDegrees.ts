@@ -1,6 +1,8 @@
 /**
- * Convert on-screen key centres (CSS px) to visual degrees using the confirmed
- * physical display — not the simulator’s fixed layout (Task 05.3).
+ * Convert on-screen positions (CSS px / plane-norm) to visual degrees using the
+ * confirmed physical display — not the simulator’s fixed layout (Task 05.3 / 05.3a).
+ *
+ * Gaze samples and key centres share {@link planeNormToDegrees}.
  */
 
 import {
@@ -43,21 +45,68 @@ export function planeNormToPx(
   };
 }
 
-function makeFullscreenCtx(
+export function resolveAngularCtx(
   physical: PhysicalDisplayConfig,
   plane: PlaneBounds,
+  ctx: AngularGeometryContext,
 ): AngularGeometryContext {
-  return {
-    quality: "ray_based",
-    mmPerPxX: physical.widthMm / Math.max(1, plane.width),
-    mmPerPxY: physical.heightMm / Math.max(1, plane.height),
-    eyeMm: {
-      x: physical.widthMm / 2,
-      y: physical.heightMm / 2,
-      z: physical.viewingDistanceMm,
-    },
-    note: "Fullscreen physical display mapping for keyboard key centres.",
-  };
+  if (
+    ctx.quality === "unsupported" ||
+    ctx.mmPerPxX == null ||
+    ctx.eyeMm == null
+  ) {
+    return {
+      quality: "ray_based",
+      mmPerPxX: physical.widthMm / Math.max(1, plane.width),
+      mmPerPxY: physical.heightMm / Math.max(1, plane.height),
+      eyeMm: {
+        x: physical.widthMm / 2,
+        y: physical.heightMm / 2,
+        z: physical.viewingDistanceMm,
+      },
+      note: "Fullscreen physical display mapping for keyboard degrees.",
+    };
+  }
+  return ctx;
+}
+
+/**
+ * Plane-normalized point → signed visual degrees from screen centre.
+ * Same path for key centres and live gaze samples.
+ */
+export function planeNormToDegrees(
+  norm: { x: number; y: number },
+  plane: PlaneBounds,
+  ctx: AngularGeometryContext,
+): { x_deg: number; y_deg: number } {
+  const ref = { x: 0.5, y: 0.5 };
+  const x_deg =
+    signedAxisVisualAngleDegrees({
+      fromNorm: ref,
+      toNorm: { x: norm.x, y: ref.y },
+      axis: "x",
+      plane,
+      ctx,
+    }) ?? 0;
+  const y_deg =
+    signedAxisVisualAngleDegrees({
+      fromNorm: ref,
+      toNorm: { x: ref.x, y: norm.y },
+      axis: "y",
+      plane,
+      ctx,
+    }) ?? 0;
+  return { x_deg, y_deg };
+}
+
+/** CSS px on the plane → degrees (via plane-norm). */
+export function pxToDegrees(
+  xPx: number,
+  yPx: number,
+  plane: PlaneBounds,
+  ctx: AngularGeometryContext,
+): { x_deg: number; y_deg: number } {
+  return planeNormToDegrees(pxToPlaneNorm(xPx, yPx, plane), plane, ctx);
 }
 
 /**
@@ -70,34 +119,13 @@ export function letterKeyCentresFromGeometry(options: {
   physical: PhysicalDisplayConfig;
 }): Record<string, KeyCentreDegrees> {
   const { letters, plane, physical } = options;
-  const ctx =
-    options.ctx.quality === "unsupported" ||
-    options.ctx.mmPerPxX == null ||
-    options.ctx.eyeMm == null
-      ? makeFullscreenCtx(physical, plane)
-      : options.ctx;
+  const ctx = resolveAngularCtx(physical, plane, options.ctx);
 
   const out: Record<string, KeyCentreDegrees> = {};
-  const ref = { x: 0.5, y: 0.5 };
   for (const k of letters) {
     if (k.kind !== "letter") continue;
     const norm = pxToPlaneNorm(k.cx, k.cy, plane);
-    const x_deg =
-      signedAxisVisualAngleDegrees({
-        fromNorm: ref,
-        toNorm: { x: norm.x, y: ref.y },
-        axis: "x",
-        plane,
-        ctx,
-      }) ?? 0;
-    const y_deg =
-      signedAxisVisualAngleDegrees({
-        fromNorm: ref,
-        toNorm: { x: ref.x, y: norm.y },
-        axis: "y",
-        plane,
-        ctx,
-      }) ?? 0;
+    const { x_deg, y_deg } = planeNormToDegrees(norm, plane, ctx);
     out[k.id] = {
       letter: k.id,
       x_deg,

@@ -4,7 +4,13 @@ import {
   computeKeyboardGeometryPx,
   hitTestKey,
 } from "./keyboardLayout";
-import { letterKeyCentresFromGeometry, pxToPlaneNorm } from "./pxToDegrees";
+import {
+  letterKeyCentresFromGeometry,
+  planeNormToDegrees,
+  pxToDegrees,
+  pxToPlaneNorm,
+  resolveAngularCtx,
+} from "./pxToDegrees";
 import type { PhysicalDisplayConfig } from "../gaze/physicalDisplayGeometry";
 
 describe("keyboardLayout", () => {
@@ -61,5 +67,43 @@ describe("pxToDegrees", () => {
     const norm = pxToPlaneNorm(geo.letters[0]!.cx, geo.letters[0]!.cy, plane);
     expect(norm.x).toBeGreaterThan(0);
     expect(norm.x).toBeLessThan(1);
+  });
+
+  it("gaze-sample and key-centre conversion agree for the same pixel", () => {
+    const geo = computeKeyboardGeometryPx(1440, 900);
+    const plane = { left: 0, top: 0, width: 1440, height: 900 };
+    const physical: PhysicalDisplayConfig = {
+      widthMm: 345,
+      heightMm: 215,
+      viewingDistanceMm: 550,
+      confirmed: true,
+    };
+    const rawCtx = {
+      quality: "unsupported" as const,
+      mmPerPxX: null,
+      mmPerPxY: null,
+      eyeMm: null,
+      note: "test",
+    };
+    const ctx = resolveAngularCtx(physical, plane, rawCtx);
+    const keys = letterKeyCentresFromGeometry({
+      letters: geo.letters,
+      plane,
+      physical,
+      ctx: rawCtx,
+    });
+    for (const letter of ["a", "m", "p"] as const) {
+      const key = keys[letter]!;
+      const fromPx = pxToDegrees(key.cx_px, key.cy_px, plane, ctx);
+      const fromNorm = planeNormToDegrees(
+        { x: key.norm_x, y: key.norm_y },
+        plane,
+        ctx,
+      );
+      expect(fromPx.x_deg).toBeCloseTo(key.x_deg, 10);
+      expect(fromPx.y_deg).toBeCloseTo(key.y_deg, 10);
+      expect(fromNorm.x_deg).toBeCloseTo(key.x_deg, 10);
+      expect(fromNorm.y_deg).toBeCloseTo(key.y_deg, 10);
+    }
   });
 });

@@ -348,13 +348,11 @@ export function CalibrationPanel({
   const gazeEngineRef = useRef<GazeEngine | null>(null);
   const quickCheckActiveRef = useRef(false);
   const eyeswipeAfterCalibRef = useRef<EyeSwipeMode | null>(null);
+  const eyeswipeSessionRef = useRef<import("../keyboard/eyeSwipeSession").EyeSwipeSession | null>(
+    null,
+  );
   const [eyeswipeMode, setEyeswipeMode] = useState<EyeSwipeMode | null>(null);
   const [showGazeDot, setShowGazeDot] = useState(true);
-  const [eyeswipeGaze, setEyeswipeGaze] = useState<{
-    tMs: number;
-    planeNorm: { x: number; y: number };
-    facePresent: boolean;
-  } | null>(null);
   const fullscreenTransitionRef = useRef<FullscreenTransitionController | null>(
     null,
   );
@@ -776,7 +774,8 @@ export function CalibrationPanel({
     const { stop } = engine.startVideoPump(video, (point) => {
       if (cancelled || !point) return;
       if (eyeswipe) {
-        setEyeswipeGaze({
+        // Push straight into the session — do not bounce through React state.
+        eyeswipeSessionRef.current?.pushGazePoint({
           tMs: point.frameTimestampMs,
           planeNorm: point.planeNormRefit ?? point.planeNorm,
           facePresent: point.gazeState !== "no_face",
@@ -2061,12 +2060,12 @@ export function CalibrationPanel({
           })}
           physical={physicalDisplay}
           appGitSha={import.meta.env.VITE_GIT_SHA ?? "unknown"}
-          gaze={eyeswipeGaze}
+          sessionRef={eyeswipeSessionRef}
           showGazeDot={showGazeDot}
           onToggleGazeDot={() => setShowGazeDot((v) => !v)}
           onExit={() => {
             setEyeswipeMode(null);
-            setEyeswipeGaze(null);
+            eyeswipeSessionRef.current = null;
             setRunMode("calibration");
             quickCheckActiveRef.current = false;
             trackingApi?.setLandmarkerPaused(false);

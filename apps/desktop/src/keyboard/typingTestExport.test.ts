@@ -39,6 +39,8 @@ function sampleBundle(): TypingTestBundle {
       correctionsTotal: 3,
       accidentalStartOrEnd: 1,
       decodeLatencyMs: { median: 40, p95: 90 },
+      gazeEnginePointsEmitted: 900,
+      samplesProcessed: 900,
     },
   };
 }

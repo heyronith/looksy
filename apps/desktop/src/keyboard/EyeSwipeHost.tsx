@@ -1,10 +1,15 @@
 /**
- * Host for eye-swipe keyboard / typing-test after C4 calibration (Task 05.3).
+ * Host for eye-swipe keyboard / typing-test after C4 calibration (Task 05.3a).
+ * Gaze is pushed from the video pump via session ref — not React state.
  */
 
 import { useEffect, useRef, useState } from "react";
 import { EyeSwipeKeyboard } from "./EyeSwipeKeyboard";
-import { EyeSwipeSession, type EyeSwipeMode } from "./eyeSwipeSession";
+import {
+  EyeSwipeSession,
+  type EyeSwipeMode,
+  type EyeSwipeUiState,
+} from "./eyeSwipeSession";
 import {
   buildTypingTestExport,
   typingTestExportJson,
@@ -24,18 +29,24 @@ type Props = {
   ctx: AngularGeometryContext;
   physical: PhysicalDisplayConfig;
   appGitSha: string;
-  /** wet_refit plane-norm gaze stream */
-  gaze:
-    | {
-        tMs: number;
-        planeNorm: { x: number; y: number };
-        facePresent: boolean;
-      }
-    | null;
+  /** Parent holds this ref and pushes GazeEngine points into the session. */
+  sessionRef: React.MutableRefObject<EyeSwipeSession | null>;
   showGazeDot: boolean;
   onToggleGazeDot: () => void;
   onExit: () => void;
   onExportTypingTest?: (json: string) => Promise<void>;
+};
+
+const EMPTY_UI: EyeSwipeUiState = {
+  text: "",
+  candidates: [],
+  prompt: null,
+  pad: null,
+  dwellTargetId: null,
+  dwellProgress: 0,
+  gazePx: null,
+  statusLine: "Loading decoder…",
+  phase: "keyboard",
 };
 
 export function EyeSwipeHost({
@@ -46,24 +57,15 @@ export function EyeSwipeHost({
   ctx,
   physical,
   appGitSha,
-  gaze,
+  sessionRef,
   showGazeDot,
   onToggleGazeDot,
   onExit,
   onExportTypingTest,
 }: Props) {
-  const sessionRef = useRef<EyeSwipeSession | null>(null);
-  const [ui, setUi] = useState({
-    text: "",
-    candidates: [] as string[],
-    prompt: null as string | null,
-    pad: null as import("./keyboardLayout").KeyRectPx | null,
-    dwellTargetId: null as string | null,
-    dwellProgress: 0,
-    gazePx: null as { x: number; y: number } | null,
-    statusLine: "Loading decoder…" as string | null,
-    phase: "keyboard" as "keyboard" | "complete",
-  });
+  const localSession = useRef<EyeSwipeSession | null>(null);
+  const dirtyRef = useRef(false);
+  const [ui, setUi] = useState<EyeSwipeUiState>(EMPTY_UI);
   const [ready, setReady] = useState(false);
   const [exportNote, setExportNote] = useState<string | null>(null);
 
@@ -77,29 +79,37 @@ export function EyeSwipeHost({
       mode,
       appGitSha,
     });
+    localSession.current = session;
     sessionRef.current = session;
+    session.setUiDirtyCallback(() => {
+      dirtyRef.current = true;
+    });
     let cancelled = false;
     void (async () => {
       try {
         await session.initDecoder();
         if (!cancelled) {
           setReady(true);
-          setUi(session.getUiState());
+          dirtyRef.current = true;
         }
       } catch (err) {
         if (!cancelled) {
           setUi((u) => ({
             ...u,
             statusLine:
-              err instanceof Error ? err.message.slice(0, 160) : "decoder init failed",
+              err instanceof Error
+                ? err.message.slice(0, 160)
+                : "decoder init failed",
           }));
         }
       }
     })();
     return () => {
       cancelled = true;
+      session.setUiDirtyCallback(null);
       session.dispose();
-      sessionRef.current = null;
+      if (sessionRef.current === session) sessionRef.current = null;
+      localSession.current = null;
     };
   }, [
     viewportWidth,
@@ -109,15 +119,26 @@ export function EyeSwipeHost({
     physical,
     mode,
     appGitSha,
+    sessionRef,
   ]);
 
+  // UI at most once per animation frame.
   useEffect(() => {
-    if (!ready || !gaze || !sessionRef.current) return;
-    void sessionRef.current.onGaze(gaze).then(setUi);
-  }, [gaze, ready]);
+    if (!ready) return;
+    let raf = 0;
+    const tick = () => {
+      raf = requestAnimationFrame(tick);
+      if (!dirtyRef.current) return;
+      dirtyRef.current = false;
+      const s = localSession.current;
+      if (s) setUi(s.getUiState());
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, [ready]);
 
   async function onExport() {
-    const bundle = sessionRef.current?.buildTypingTestBundle();
+    const bundle = localSession.current?.buildTypingTestBundle();
     if (!bundle || !onExportTypingTest) return;
     const payload = buildTypingTestExport({ bundle });
     const json = typingTestExportJson(payload);
@@ -158,7 +179,11 @@ export function EyeSwipeHost({
           Gaze dot {showGazeDot ? "on" : "off"}
         </button>
         {mode === "typing_test" && ui.phase === "complete" ? (
-          <button type="button" className="ghost-btn" onClick={() => void onExport()}>
+          <button
+            type="button"
+            className="ghost-btn"
+            onClick={() => void onExport()}
+          >
             Export test
           </button>
         ) : null}

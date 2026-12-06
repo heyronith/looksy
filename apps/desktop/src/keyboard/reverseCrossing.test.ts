@@ -119,6 +119,63 @@ describe("ReverseCrossingMachine", () => {
     expect(m.getSnapshot().pad).toBeNull();
   });
 
+  it("word_end trace excludes every sample from pad entry onward", () => {
+    const g = geo();
+    const start = g.letters.find((k) => k.id === "t")!;
+    const end = g.letters.find((k) => k.id === "e")!;
+    const m = new ReverseCrossingMachine();
+    let t = 0;
+    const dwellAndCross = (key: typeof start) => {
+      for (let i = 0; i < 12; i += 1) {
+        t += 30;
+        m.step(g, sample(t, key.cx, key.cy));
+      }
+      const pad = m.getSnapshot().pad!;
+      t += 20;
+      m.step(g, sample(t, pad.cx, pad.cy));
+      const padEntryT = t;
+      t += 40;
+      const evs = m.step(g, sample(t, key.cx, key.cy));
+      return { evs, padEntryT, pad };
+    };
+    expect(dwellAndCross(start).evs.some((e) => e.type === "word_start")).toBe(
+      true,
+    );
+    const swipeMarkers: number[] = [];
+    for (let i = 0; i < 5; i += 1) {
+      t += 33;
+      swipeMarkers.push(t);
+      m.step(g, sample(t, start.cx + i * 10, start.cy));
+    }
+    // Dwell on end key (still recorded), then enter pad, then return.
+    for (let i = 0; i < 12; i += 1) {
+      t += 30;
+      m.step(g, sample(t, end.cx, end.cy));
+    }
+    const pad = m.getSnapshot().pad!;
+    const lastBeforePad = t;
+    t += 20;
+    const padEntryT = t;
+    m.step(g, sample(t, pad.cx, pad.cy));
+    t += 15;
+    m.step(g, sample(t, pad.cx, pad.cy)); // still on pad
+    t += 40;
+    const returnT = t;
+    const endEvents = m.step(g, sample(t, end.cx, end.cy));
+    const endEv = endEvents.find((e) => e.type === "word_end");
+    expect(endEv).toBeDefined();
+    if (endEv?.type === "word_end") {
+      const times = endEv.trace.map((s) => s.tMs);
+      expect(times.every((x) => x <= lastBeforePad)).toBe(true);
+      expect(times).not.toContain(padEntryT);
+      expect(times).not.toContain(returnT);
+      expect(Math.max(...times)).toBe(lastBeforePad);
+      for (const marker of swipeMarkers) {
+        expect(times).toContain(marker);
+      }
+    }
+  });
+
   it("cancels swipe on face-loss beyond threshold", () => {
     const g = geo();
     const key = g.letters.find((k) => k.id === "s")!;

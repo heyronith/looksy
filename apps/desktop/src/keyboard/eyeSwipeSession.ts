@@ -1,5 +1,9 @@
 /**
- * Eye-swipe keyboard session state (post-calibration) — Task 05.3.
+ * Eye-swipe keyboard session state (post-calibration) — Task 05.3 / 05.3a.
+ *
+ * Gaze samples are pushed from the video pump (not React state). `pushGazePoint`
+ * enqueues; `drainQueue` processes them strictly in order, one at a time.
+ * Decode runs asynchronously without blocking further sample intake.
  */
 
 import { DecoderClient } from "../decoder/decoderClient";
@@ -21,7 +25,9 @@ import {
 } from "./keyboardLayout";
 import {
   letterKeyCentresFromGeometry,
+  planeNormToDegrees,
   planeNormToPx,
+  resolveAngularCtx,
 } from "./pxToDegrees";
 import {
   ReverseCrossingMachine,
@@ -49,6 +55,12 @@ import type {
 
 export type EyeSwipeMode = "free" | "typing_test";
 
+export type GazePointIn = {
+  tMs: number;
+  planeNorm: { x: number; y: number };
+  facePresent: boolean;
+};
+
 export type EyeSwipeUiState = {
   text: string;
   candidates: string[];
@@ -69,6 +81,7 @@ export class EyeSwipeSession {
   private decoder = new DecoderClient();
   private geo: KeyboardGeometryPx;
   private plane: PlaneBounds;
+  private angularCtx: AngularGeometryContext;
   private keysDeg: Record<
     string,
     { letter: string; x_deg: number; y_deg: number; norm_x: number; norm_y: number }
@@ -94,6 +107,23 @@ export class EyeSwipeSession {
   private phase: "keyboard" | "complete" = "keyboard";
   private appGitSha: string;
 
+  /** Points handed to the session from the GazeEngine pump. */
+  private gazeEnginePointsEmitted = 0;
+  /** Samples fully processed by the ordered queue. */
+  private samplesProcessed = 0;
+
+  private queue: GazePointIn[] = [];
+  private draining = false;
+  private decodeInFlight = false;
+  private uiDirtyCallback: (() => void) | null = null;
+  private sampleProcessedHook: ((tMs: number) => void) | null = null;
+
+  /** Test / harness hooks. */
+  private decodeImpl: (
+    trace: { t_ms: number[]; x_deg: number[]; y_deg: number[] },
+  ) => Promise<{ candidates: DecoderV2Candidate[]; latencyMs: number }> =
+    (trace) => this.decoder.decode(trace);
+
   constructor(options: {
     viewportWidth: number;
     viewportHeight: number;
@@ -108,6 +138,11 @@ export class EyeSwipeSession {
       options.viewportHeight,
     );
     this.plane = options.plane;
+    this.angularCtx = resolveAngularCtx(
+      options.physical,
+      options.plane,
+      options.ctx,
+    );
     this.mode = options.mode;
     this.appGitSha = options.appGitSha ?? "unknown";
     this.keysDeg = letterKeyCentresFromGeometry({
@@ -122,11 +157,34 @@ export class EyeSwipeSession {
     }
   }
 
+  /** Override decoder for tests (e.g. slow mock). */
+  setDecodeImpl(
+    fn: (
+      trace: { t_ms: number[]; x_deg: number[]; y_deg: number[] },
+    ) => Promise<{ candidates: DecoderV2Candidate[]; latencyMs: number }>,
+  ): void {
+    this.decodeImpl = fn;
+  }
+
+  setUiDirtyCallback(cb: (() => void) | null): void {
+    this.uiDirtyCallback = cb;
+  }
+
+  /** Test hook: called once per sample after ordered processing. */
+  setSampleProcessedHook(cb: ((tMs: number) => void) | null): void {
+    this.sampleProcessedHook = cb;
+  }
+
+  private markUiDirty(): void {
+    this.uiDirtyCallback?.();
+  }
+
   async initDecoder(): Promise<void> {
     await this.decoder.init({ keys: this.keysDeg });
   }
 
   dispose(): void {
+    this.queue = [];
     this.decoder.dispose();
   }
 
@@ -150,6 +208,89 @@ export class EyeSwipeSession {
 
   getGeometry(): KeyboardGeometryPx {
     return this.geo;
+  }
+
+  getGazeCounters(): {
+    gazeEnginePointsEmitted: number;
+    samplesProcessed: number;
+  } {
+    return {
+      gazeEnginePointsEmitted: this.gazeEnginePointsEmitted,
+      samplesProcessed: this.samplesProcessed,
+    };
+  }
+
+  isDecodeInFlight(): boolean {
+    return this.decodeInFlight;
+  }
+
+  /**
+   * Push a GazeEngine point from the video pump. Non-blocking; samples are
+   * processed strictly in order by a synchronous drain loop.
+   */
+  pushGazePoint(point: GazePointIn): void {
+    this.gazeEnginePointsEmitted += 1;
+    this.queue.push(point);
+    this.drainQueue();
+  }
+
+  private drainQueue(): void {
+    if (this.draining) return;
+    this.draining = true;
+    try {
+      while (this.queue.length > 0) {
+        const point = this.queue.shift()!;
+        this.processSample(point);
+      }
+    } finally {
+      this.draining = false;
+    }
+  }
+
+  private processSample(options: GazePointIn): void {
+    if (this.phase !== "keyboard") {
+      this.samplesProcessed += 1;
+      return;
+    }
+    const px = planeNormToPx(options.planeNorm, this.plane);
+    this.gazePx = px;
+    const deg = planeNormToDegrees(
+      options.planeNorm,
+      this.plane,
+      this.angularCtx,
+    );
+    const sample: GazeSampleIn = {
+      tMs: options.tMs,
+      xPx: px.x,
+      yPx: px.y,
+      xDeg: deg.x_deg,
+      yDeg: deg.y_deg,
+      facePresent: options.facePresent,
+    };
+
+    for (const e of this.candidateMachine.step({
+      tMs: options.tMs,
+      xPx: px.x,
+      yPx: px.y,
+      slots: this.candidateSlots().filter((s) => s.word),
+    })) {
+      if (e.type === "replace") {
+        this.text = replaceLastInsertedWord(this.text, e.word);
+        this.corrections += 1;
+        this.candidates = [
+          e.word,
+          ...this.candidates.filter((w) => w !== e.word),
+        ].slice(0, 3);
+      }
+    }
+
+    const events = this.reverse.step(this.geo, sample);
+    for (const e of events) {
+      this.handleEvent(e, options.tMs);
+    }
+    this.samplesProcessed += 1;
+    this.sampleProcessedHook?.(options.tMs);
+    this.markUiDirty();
   }
 
   private armPhrase(): void {
@@ -180,56 +321,7 @@ export class EyeSwipeSession {
     }));
   }
 
-  async onGaze(options: {
-    tMs: number;
-    planeNorm: { x: number; y: number };
-    facePresent: boolean;
-  }): Promise<EyeSwipeUiState> {
-    if (this.phase !== "keyboard") return this.getUiState();
-    const px = planeNormToPx(options.planeNorm, this.plane);
-    this.gazePx = px;
-    const sample: GazeSampleIn = {
-      tMs: options.tMs,
-      xPx: px.x,
-      yPx: px.y,
-      xDeg: 0,
-      yDeg: 0,
-      facePresent: options.facePresent,
-    };
-    // Degrees for swipe trace: convert via key-space using plane centre offsets
-    // stored at init — use wet_refit plane as degrees via keysDeg span heuristic.
-    // Prefer mapping through letter centres scale: use plane-norm → deg via keys.
-    const deg = planeNormToApproxDeg(options.planeNorm, this.keysDeg);
-    sample.xDeg = deg.x;
-    sample.yDeg = deg.y;
-
-    for (const e of this.candidateMachine.step({
-      tMs: options.tMs,
-      xPx: px.x,
-      yPx: px.y,
-      slots: this.candidateSlots().filter((s) => s.word),
-    })) {
-      if (e.type === "replace") {
-        this.text = replaceLastInsertedWord(this.text, e.word);
-        this.corrections += 1;
-        this.candidates = [
-          e.word,
-          ...this.candidates.filter((w) => w !== e.word),
-        ].slice(0, 3);
-      }
-    }
-
-    const events = this.reverse.step(this.geo, sample);
-    for (const e of events) {
-      await this.handleEvent(e, options.tMs);
-    }
-    return this.getUiState();
-  }
-
-  private async handleEvent(
-    e: ReverseCrossingEvent,
-    tMs: number,
-  ): Promise<void> {
+  private handleEvent(e: ReverseCrossingEvent, tMs: number): void {
     if (e.type === "word_start") {
       if (this.firstStartAtMs == null) this.firstStartAtMs = tMs;
       if (this.phraseStartedAtMs == null) this.phraseStartedAtMs = tMs;
@@ -258,14 +350,8 @@ export class EyeSwipeSession {
         x_deg: e.trace.map((s) => s.xDeg),
         y_deg: e.trace.map((s) => s.yDeg),
       };
-      try {
-        const { candidates, latencyMs } = await this.decoder.decode(trace);
-        this.decodeLatencies.push(latencyMs);
-        this.applyDecode(candidates, e.trace);
-      } catch (err) {
-        this.statusLine =
-          err instanceof Error ? err.message.slice(0, 120) : "decode failed";
-      }
+      // Do not await — keep draining samples while the worker decodes.
+      void this.runDecode(trace, e.trace);
       return;
     }
     if (e.type === "special_fire") {
@@ -277,6 +363,25 @@ export class EyeSwipeSession {
       } else if (e.keyId === "enter") {
         if (this.mode === "typing_test") this.submitPhrase(tMs);
       }
+    }
+  }
+
+  private async runDecode(
+    trace: { t_ms: number[]; x_deg: number[]; y_deg: number[] },
+    samples: GazeSampleIn[],
+  ): Promise<void> {
+    this.decodeInFlight = true;
+    this.markUiDirty();
+    try {
+      const { candidates, latencyMs } = await this.decodeImpl(trace);
+      this.decodeLatencies.push(latencyMs);
+      this.applyDecode(candidates, samples);
+    } catch (err) {
+      this.statusLine =
+        err instanceof Error ? err.message.slice(0, 120) : "decode failed";
+    } finally {
+      this.decodeInFlight = false;
+      this.markUiDirty();
     }
   }
 
@@ -379,6 +484,8 @@ export class EyeSwipeSession {
           median: median(sortedLat),
           p95: percentile(sortedLat, 0.95),
         },
+        gazeEnginePointsEmitted: this.gazeEnginePointsEmitted,
+        samplesProcessed: this.samplesProcessed,
       },
     };
   }
@@ -386,38 +493,4 @@ export class EyeSwipeSession {
 
 function viewportCandidateY(geo: KeyboardGeometryPx): number {
   return Math.max(36, geo.viewportHeight * 0.06) + 24;
-}
-
-/**
- * Map plane-normalized gaze to degrees by interpolating against known key
- * centres (norm → deg) via a least-squares affine fit on letter keys.
- */
-function planeNormToApproxDeg(
-  norm: { x: number; y: number },
-  keys: Record<
-    string,
-    { x_deg: number; y_deg: number; norm_x: number; norm_y: number }
-  >,
-): { x: number; y: number } {
-  const vals = Object.values(keys);
-  if (vals.length < 3) return { x: 0, y: 0 };
-  // Use screen-centre relative linear scale from min/max norms.
-  const nxs = vals.map((k) => k.norm_x);
-  const nys = vals.map((k) => k.norm_y);
-  const xs = vals.map((k) => k.x_deg);
-  const ys = vals.map((k) => k.y_deg);
-  const minNx = Math.min(...nxs);
-  const maxNx = Math.max(...nxs);
-  const minNy = Math.min(...nys);
-  const maxNy = Math.max(...nys);
-  const minX = Math.min(...xs);
-  const maxX = Math.max(...xs);
-  const minY = Math.min(...ys);
-  const maxY = Math.max(...ys);
-  const tx = maxNx > minNx ? (norm.x - minNx) / (maxNx - minNx) : 0.5;
-  const ty = maxNy > minNy ? (norm.y - minNy) / (maxNy - minNy) : 0.5;
-  return {
-    x: minX + tx * (maxX - minX),
-    y: minY + ty * (maxY - minY),
-  };
 }

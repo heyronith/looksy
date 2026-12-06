@@ -39,6 +39,10 @@ export type TypingTestBundle = {
     correctionsTotal: number;
     accidentalStartOrEnd: number;
     decodeLatencyMs: { median: number | null; p95: number | null };
+    /** GazeEngine video-pump points handed to the session. */
+    gazeEnginePointsEmitted: number;
+    /** Samples fully processed by the ordered session queue. */
+    samplesProcessed: number;
   };
 };
 
