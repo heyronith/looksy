@@ -132,7 +132,10 @@ export function GlanceLabHost({
     // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed by sessionKey
   }, [sessionKey]);
 
-  const lastHighlightRef = useRef<string | null>(null);
+  // Paint detection keys off stepIndex (trial id), not highlightKey — repeated
+  // letters (o→o) must still get a distinct paint timestamp (Task 05.5b).
+  const lastStepIndexRef = useRef<number | null>(null);
+  const paintArmRef = useRef(0);
 
   useEffect(() => {
     if (sessionEpoch === 0) return;
@@ -144,18 +147,39 @@ export function GlanceLabHost({
       const s = localSession.current;
       if (!s) return;
       const next = s.getUiState();
-      setUi(next);
-      // First animation frame after the highlight key changes → paint time
-      // on the gaze clock (performance.now, same as GazeEngine RVFC).
-      if (next.highlightKey !== lastHighlightRef.current) {
-        lastHighlightRef.current = next.highlightKey;
-        if (next.highlightKey != null) {
-          // First RAF after the highlight change — same clock as gaze samples.
+      const stepChanged =
+        next.phase === "running" &&
+        next.highlightKey != null &&
+        next.stepIndex !== lastStepIndexRef.current;
+
+      if (!stepChanged) {
+        setUi(next);
+        return;
+      }
+
+      lastStepIndexRef.current = next.stepIndex;
+      const arm = ++paintArmRef.current;
+
+      if (next.repeatLetter) {
+        // One blank frame so the ring visibly restarts on double letters.
+        setUi({ ...next, highlightKey: null });
+        requestAnimationFrame(() => {
+          if (paintArmRef.current !== arm) return;
+          const painted = localSession.current?.getUiState() ?? next;
+          setUi(painted);
           requestAnimationFrame(() => {
+            if (paintArmRef.current !== arm) return;
             localSession.current?.noteHighlightPainted(performance.now());
           });
-        }
+        });
+        return;
       }
+
+      setUi(next);
+      requestAnimationFrame(() => {
+        if (paintArmRef.current !== arm) return;
+        localSession.current?.noteHighlightPainted(performance.now());
+      });
     };
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
@@ -215,6 +239,7 @@ export function GlanceLabHost({
         planeTop={plane.top}
         geometry={ui.geometry}
         highlightKey={ui.highlightKey}
+        highlightEpoch={ui.stepIndex}
         promptWord={ui.promptWord}
         statusLine={ui.statusLine}
         progressLabel={ui.progressLabel}
@@ -257,9 +282,14 @@ export function GlanceLabHost({
           diag.medianRenderDelayMs != null
             ? `render Δ ${diag.medianRenderDelayMs.toFixed(0)} ms`
             : "render Δ —",
+          diag.paintFallbacks > 0
+            ? `paint fb ${diag.paintFallbacks}`
+            : null,
           `glances ${diag.glanceCount}`,
           diag.lastError ? `err ${diag.lastError}` : "err —",
-        ].join(" · ")}
+        ]
+          .filter(Boolean)
+          .join(" · ")}
       </pre>
       <div
         style={{

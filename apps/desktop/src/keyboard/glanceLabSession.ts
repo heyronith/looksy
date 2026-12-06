@@ -1,6 +1,7 @@
 /**
- * Glance-lab session (Task 05.5 / 05.5a): per-glance landing error with
- * paint-timed windows, iris distance from per-frame width, and arrival curves.
+ * Glance-lab session (Task 05.5 / 05.5a / 05.5b): per-glance landing error with
+ * paint-timed windows (step-id based), iris distance from per-frame width,
+ * arrival curves, and a paint-fallback so repeated letters never stall.
  */
 
 import type {
@@ -61,7 +62,14 @@ export type GlanceLabUiState = {
   phase: GlanceLabPhase;
   widthMode: GlanceLabWidthMode;
   block: GlanceLabBlock;
+  /** Monotonic trial id — changes every step even when the letter repeats. */
+  stepIndex: number;
   highlightKey: string | null;
+  /**
+   * True when this step reuses the previous letter; Host blanks the ring for
+   * one frame so the user sees a restart.
+   */
+  repeatLetter: boolean;
   promptWord: string | null;
   statusLine: string | null;
   progressLabel: string;
@@ -78,6 +86,7 @@ export type GlanceLabUiState = {
     cameraHeightPx: number;
     glanceCount: number;
     medianRenderDelayMs: number | null;
+    paintFallbacks: number;
     lastError: string | null;
   };
 };
@@ -100,11 +109,16 @@ type Step = {
   letterIndex?: number;
 };
 
-function buildSchedule(): Step[] {
-  const words = glanceLabTypingWords();
-  const stares = glanceLabStareLetters();
+export function buildGlanceLabSchedule(options?: {
+  typingWords?: readonly string[];
+  stareLetters?: readonly string[];
+  widthModes?: readonly GlanceLabWidthMode[];
+}): Step[] {
+  const words = options?.typingWords ?? glanceLabTypingWords();
+  const stares = options?.stareLetters ?? glanceLabStareLetters();
+  const widthModes = options?.widthModes ?? (["full", "pct60"] as const);
   const steps: Step[] = [];
-  for (const widthMode of ["full", "pct60"] as const) {
+  for (const widthMode of widthModes) {
     for (const word of words) {
       [...word].forEach((key, letterIndex) => {
         steps.push({
@@ -171,6 +185,9 @@ export class GlanceLabSession {
   private glances: GlanceRecord[] = [];
   private arrivalPerGlance: ArrivalBin[][] = [];
   private renderDelaysMs: number[] = [];
+  private paintOnsetsMs: number[] = [];
+  private paintFallbacks = 0;
+  private repeatLetter = false;
   private distanceMmLog: number[] = [];
   private showGazeDot = false;
   private gazePx: { x: number; y: number } | null = null;
@@ -181,6 +198,7 @@ export class GlanceLabSession {
   private disposed = false;
   private uiDirtyCallback: (() => void) | null = null;
   private readonly hitMedian = new MovingMedian2D();
+  private readonly skipDistanceSanity: boolean;
 
   constructor(options: {
     plane: PlaneBounds;
@@ -194,6 +212,11 @@ export class GlanceLabSession {
     irisPxCal?: number | null;
     windowGeo?: WindowGeometrySnapshot | null;
     skipFullscreenGate?: boolean;
+    /** Test override: typing words / stare letters / width modes. */
+    typingWords?: readonly string[];
+    stareLetters?: readonly string[];
+    widthModes?: readonly GlanceLabWidthMode[];
+    skipDistanceSanity?: boolean;
   }) {
     this.localPlane = {
       left: 0,
@@ -207,11 +230,16 @@ export class GlanceLabSession {
     this.cameraWidthPx = options.cameraWidthPx;
     this.cameraHeightPx = options.cameraHeightPx;
     this.validationMedianDeg = options.calibrationValidationMedianDeg ?? null;
+    this.skipDistanceSanity = options.skipDistanceSanity === true;
     this.distance = new IrisDistanceTracker(options.physical.viewingDistanceMm);
     if (options.irisPxCal != null && options.irisPxCal > 0) {
       this.distance.setCalibrationIrisPx(options.irisPxCal);
     }
-    this.schedule = buildSchedule();
+    this.schedule = buildGlanceLabSchedule({
+      typingWords: options.typingWords,
+      stareLetters: options.stareLetters,
+      widthModes: options.widthModes,
+    });
     this.geo = computeGlanceLabGeometryPx(
       this.localPlane.width,
       this.localPlane.height,
@@ -270,15 +298,32 @@ export class GlanceLabSession {
   }
 
   /**
-   * Host calls this on the first animation frame after the highlight changes,
+   * Host calls this on the first animation frame after a new stepIndex paints,
    * using the same gaze clock (`performance.now` / frameTimestampMs).
    */
   noteHighlightPainted(gazeClockMs: number): void {
     if (!this.awaitingPaint || this.stepScheduledAtMs == null) return;
+    this.recordPaint(gazeClockMs, false);
+  }
+
+  private recordPaint(gazeClockMs: number, fallback: boolean): void {
+    if (!this.awaitingPaint || this.stepScheduledAtMs == null) return;
     this.stepOnsetMs = gazeClockMs;
     this.awaitingPaint = false;
     this.renderDelaysMs.push(gazeClockMs - this.stepScheduledAtMs);
+    this.paintOnsetsMs.push(gazeClockMs);
+    if (fallback) this.paintFallbacks += 1;
     this.markDirty();
+  }
+
+  /** If RAF never arrives, use the scheduled time so the lab cannot stall. */
+  private maybePaintFallback(tMs: number): void {
+    if (!this.awaitingPaint || this.stepScheduledAtMs == null) return;
+    if (this.stepOnsetMs != null) return;
+    if (tMs - this.stepScheduledAtMs < GLANCE_LAB_TIMING.paintFallbackMs) {
+      return;
+    }
+    this.recordPaint(this.stepScheduledAtMs, true);
   }
 
   pushGazePoint(point: GlanceLabGazeIn): void {
@@ -342,7 +387,10 @@ export class GlanceLabSession {
       return;
     }
 
-    // Wait until the highlight has painted before counting duration.
+    // Wait until the highlight has painted (or fallback) before counting duration.
+    if (this.stepOnsetMs == null) {
+      this.maybePaintFallback(point.tMs);
+    }
     if (this.stepOnsetMs == null) {
       this.markDirty();
       return;
@@ -371,6 +419,7 @@ export class GlanceLabSession {
   }
 
   private maybeRunDistanceSanity(tMs: number): void {
+    if (this.skipDistanceSanity) return;
     if (this.sanityChecked || this.labStartedAtMs == null) return;
     if (tMs - this.labStartedAtMs < GLANCE_LAB_TIMING.distanceSanityMs) return;
     this.sanityChecked = true;
@@ -401,6 +450,9 @@ export class GlanceLabSession {
       );
       this.keysDeg = this.recomputeKeys();
     }
+    const prev =
+      this.stepIndex > 0 ? this.schedule[this.stepIndex - 1] : null;
+    this.repeatLetter = Boolean(prev && prev.key === step.key);
     this.stepScheduledAtMs = tMs;
     this.stepOnsetMs = null;
     this.awaitingPaint = true;
@@ -473,8 +525,10 @@ export class GlanceLabSession {
       phase: this.phase,
       widthMode: step?.widthMode ?? this.geo.widthMode,
       block: step?.block ?? "typing",
+      stepIndex: this.stepIndex,
       highlightKey:
         this.phase === "running" && step ? step.key : null,
+      repeatLetter: this.repeatLetter,
       promptWord: step?.block === "typing" ? (step.word ?? null) : null,
       statusLine: this.statusLine,
       progressLabel: `${Math.min(this.stepIndex + 1, this.schedule.length)}/${this.schedule.length}`,
@@ -491,6 +545,7 @@ export class GlanceLabSession {
         cameraHeightPx: this.cameraHeightPx,
         glanceCount: this.glances.length,
         medianRenderDelayMs: median(this.renderDelaysMs),
+        paintFallbacks: this.paintFallbacks,
         lastError: this.lastError,
       },
     };
@@ -510,6 +565,7 @@ export class GlanceLabSession {
       },
       calibrationValidationMedianDeg: this.validationMedianDeg,
       medianRenderDelayMs: median(this.renderDelaysMs),
+      paintFallbacks: this.paintFallbacks,
       arrivalCurve: aggregateArrivalCurve(this.arrivalPerGlance),
       distance: {
         dCalMm: distSnap.dCalMm,
@@ -527,6 +583,15 @@ export class GlanceLabSession {
   /** Test helper: expose aggregate arrival curve. */
   getArrivalCurve(): ArrivalCurveAggregate[] {
     return aggregateArrivalCurve(this.arrivalPerGlance);
+  }
+
+  /** Test helper: gaze-clock paint onsets (one per completed paint/fallback). */
+  getPaintOnsetsMs(): readonly number[] {
+    return this.paintOnsetsMs;
+  }
+
+  scheduleLength(): number {
+    return this.schedule.length;
   }
 
   dispose(): void {

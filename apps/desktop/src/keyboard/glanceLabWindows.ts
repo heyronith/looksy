@@ -18,6 +18,11 @@ export const GLANCE_LAB_TIMING = {
   /** First 3 s of the lab: distance must stay within ±10% of d_cal. */
   distanceSanityMs: 3_000,
   distanceSanityTol: 0.1,
+  /**
+   * If no RAF paint is recorded within this many ms of scheduling a step,
+   * fall back to the scheduled time so the lab never stalls (05.5b).
+   */
+  paintFallbackMs: 250,
 } as const;
 
 export type GlanceLabBlock = "typing" | "stare";

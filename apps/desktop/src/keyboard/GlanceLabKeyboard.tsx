@@ -1,6 +1,7 @@
 /**
- * Glance-lab Mac-style keyboard UI (Task 05.5).
+ * Glance-lab Mac-style keyboard UI (Task 05.5 / 05.5b).
  * Letters only — no regions drawn. Highlighted key gets a ring.
+ * `highlightEpoch` remounts the ring so repeated letters replay the entry animation.
  */
 
 import type { GlanceLabGeometryPx } from "./glanceLabLayout";
@@ -10,6 +11,8 @@ type Props = {
   planeTop: number;
   geometry: GlanceLabGeometryPx;
   highlightKey: string | null;
+  /** Changes every step (stepIndex) so CSS entry animation restarts. */
+  highlightEpoch: number;
   promptWord: string | null;
   statusLine: string | null;
   progressLabel: string;
@@ -23,6 +26,7 @@ export function GlanceLabKeyboard({
   planeTop,
   geometry,
   highlightKey,
+  highlightEpoch,
   promptWord,
   statusLine,
   progressLabel,
@@ -76,6 +80,12 @@ export function GlanceLabKeyboard({
         userSelect: "none",
       }}
     >
+      <style>{`
+        @keyframes glance-ring-in {
+          from { opacity: 0; transform: scale(0.82); }
+          to { opacity: 1; transform: scale(1); }
+        }
+      `}</style>
       <div
         style={{
           position: "absolute",
@@ -124,6 +134,7 @@ export function GlanceLabKeyboard({
 
       {hl ? (
         <div
+          key={highlightEpoch}
           data-highlight-ring
           style={{
             position: "absolute",
@@ -135,6 +146,8 @@ export function GlanceLabKeyboard({
             border: "3px solid #7eb8ff",
             boxShadow: "0 0 0 6px rgba(126,184,255,0.18)",
             pointerEvents: "none",
+            transformOrigin: "50% 50%",
+            animation: "glance-ring-in 180ms ease-out",
           }}
         />
       ) : null}

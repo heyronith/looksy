@@ -16,6 +16,7 @@ function sampleBundle(withGlances: boolean): GlanceLabBundle {
     camera: { widthPx: 1920, heightPx: 1080 },
     calibrationValidationMedianDeg: 1.1,
     medianRenderDelayMs: 12,
+    paintFallbacks: 0,
     arrivalCurve: [
       {
         binStartMs: 0,

@@ -117,6 +117,7 @@ export { MAD_TO_SIGMA, computeGlanceBlockStats } from "./glanceLabStats";
 export {
   GlanceLabSession,
   glanceLabFullscreenGate,
+  buildGlanceLabSchedule,
 } from "./glanceLabSession";
 export { GlanceLabHost } from "./GlanceLabHost";
 export { GlanceLabKeyboard } from "./GlanceLabKeyboard";

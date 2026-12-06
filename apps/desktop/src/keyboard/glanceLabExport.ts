@@ -25,6 +25,8 @@ export type GlanceLabBundle = {
   calibrationValidationMedianDeg: number | null;
   /** Median (paint − schedule) on the gaze clock. */
   medianRenderDelayMs: number | null;
+  /** Steps that used the scheduled time because no RAF paint arrived (05.5b). */
+  paintFallbacks: number;
   /** Aggregate typing arrival curve (100 ms bins). */
   arrivalCurve: ArrivalCurveAggregate[];
   distance: {
