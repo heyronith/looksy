@@ -99,6 +99,7 @@ export {
 } from "./swipeLabV2Decode";
 export {
   buildSwipeLabV2Export,
+  swipeLabV2ExportIsAllowed,
   swipeLabV2ExportJson,
   swipeLabV2PassesAggregateGuard,
   swipeLabV2TraceFieldsAreAllowed,

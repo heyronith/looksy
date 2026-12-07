@@ -2,13 +2,13 @@ import { describe, expect, it } from "vitest";
 import {
   buildSwipeLabV2Export,
   computeSwipeLabV2Totals,
+  swipeLabV2ExportIsAllowed,
   swipeLabV2ExportJson,
-  swipeLabV2PassesAggregateGuard,
   swipeLabV2TraceFieldsAreAllowed,
   type SwipeLabV2Bundle,
 } from "./swipeLabV2Export";
 import { computeGlanceCheckStats } from "./swipeLabV2Noise";
-import { sessionQualityExportIsNumbersOnly } from "./sessionQuality";
+import { SESSION_QUALITY } from "./sessionQuality";
 
 function sampleBundle(withTraces: boolean): SwipeLabV2Bundle {
   const words = [
@@ -113,13 +113,7 @@ function sampleBundle(withTraces: boolean): SwipeLabV2Bundle {
           },
           warning: null,
           warningMessage: null,
-          thresholds: {
-            distanceChangeFrac: 0.06,
-            faceCentreMoveFrac: 0.04,
-            yawPitchChangeDeg: 5,
-            eyeBrightnessMin: 45,
-            eyeContrastMin: 12,
-          },
+          thresholds: { ...SESSION_QUALITY },
         },
       },
     ],
@@ -141,45 +135,144 @@ function sampleBundle(withTraces: boolean): SwipeLabV2Bundle {
   };
 }
 
-describe("swipe lab v2 export (05.6b / 05.6c)", () => {
-  it("aggregate export passes the guard and omits traces when off", () => {
+describe("swipe lab v2 export guard (05.6d)", () => {
+  it("allows guesses that are dictionary banned-words (image/patch/pixel)", () => {
+    const words = [
+      {
+        target: "image",
+        length: 5,
+        frequencyRank: 10,
+        practice: false,
+        valid: true,
+        durationMs: 700,
+        fixationCount: 3,
+        heatMapOn: false,
+        measured: {
+          variant: "v2_measured" as const,
+          top1: "image",
+          top3: ["image", "patch", "pixel"],
+          targetRank: 1,
+          decodeLatencyMs: 4,
+          scoreMargin: 0.3,
+        },
+        default: {
+          variant: "v2_default" as const,
+          top1: "patch",
+          top3: ["patch", "pixel", "image"],
+          targetRank: 3,
+          decodeLatencyMs: 4,
+          scoreMargin: 0.1,
+        },
+      },
+    ];
+    const bundle: SwipeLabV2Bundle = {
+      ...sampleBundle(false),
+      words,
+      totals: computeSwipeLabV2Totals(words),
+      traces: [
+        {
+          target: "image",
+          points: [{ tMs: 0, xDeg: 0, yDeg: 0 }],
+        },
+      ],
+    };
+    const withoutTraces = buildSwipeLabV2Export({
+      bundle,
+      includeTraces: false,
+    });
+    expect(swipeLabV2ExportIsAllowed(withoutTraces)).toEqual({ ok: true });
+    const withTraces = buildSwipeLabV2Export({
+      bundle,
+      includeTraces: true,
+    });
+    expect(swipeLabV2ExportIsAllowed(withTraces)).toEqual({ ok: true });
+    expect(swipeLabV2ExportJson(withTraces)).toMatch(/"image"/);
+    expect(swipeLabV2ExportJson(withTraces)).toMatch(/"patch"/);
+    expect(swipeLabV2ExportJson(withTraces)).toMatch(/"pixel"/);
+  });
+
+  it("blocks unknown fields, eyePatch, typed arrays, and overlong targets", () => {
+    const base = buildSwipeLabV2Export({
+      bundle: sampleBundle(false),
+      includeTraces: false,
+    });
+
+    const withLandmarks = structuredClone(base) as Record<string, unknown>;
+    (withLandmarks.experiment as Record<string, unknown>).faceLandmarks = [];
+    expect(swipeLabV2ExportIsAllowed(withLandmarks)).toEqual({
+      ok: false,
+      path: "experiment.faceLandmarks",
+    });
+
+    const withFoo = structuredClone(base) as {
+      experiment: { words: Array<Record<string, unknown>> };
+    };
+    withFoo.experiment.words[0]!.foo = 1;
+    expect(swipeLabV2ExportIsAllowed(withFoo)).toEqual({
+      ok: false,
+      path: "experiment.words[0].foo",
+    });
+
+    const withEyePatch = structuredClone(base) as {
+      experiment: {
+        gateAttempts: Array<{ quality: Record<string, unknown> | null }>;
+      };
+    };
+    withEyePatch.experiment.gateAttempts[0]!.quality!.eyePatch = {
+      width: 1,
+      height: 1,
+      data: new Uint8ClampedArray(4),
+    };
+    expect(swipeLabV2ExportIsAllowed(withEyePatch)).toEqual({
+      ok: false,
+      path: "experiment.gateAttempts[0].quality.eyePatch",
+    });
+
+    const withTyped = structuredClone(base) as {
+      experiment: { words: Array<Record<string, unknown>> };
+    };
+    withTyped.experiment.words[0]!.measured = {
+      ...(withTyped.experiment.words[0]!.measured as object),
+      scoreMargin: new Float32Array([0.1]),
+    };
+    expect(swipeLabV2ExportIsAllowed(withTyped)).toEqual({
+      ok: false,
+      path: "experiment.words[0].measured.scoreMargin",
+    });
+
+    const withLongTarget = structuredClone(base) as {
+      experiment: { words: Array<{ target: string }> };
+    };
+    withLongTarget.experiment.words[0]!.target = "x".repeat(40);
+    expect(swipeLabV2ExportIsAllowed(withLongTarget)).toEqual({
+      ok: false,
+      path: "experiment.words[0].target",
+    });
+  });
+
+  it("passes a real session export including session-quality", () => {
+    const payload = buildSwipeLabV2Export({
+      bundle: sampleBundle(true),
+      includeTraces: true,
+    });
+    expect(swipeLabV2ExportIsAllowed(payload)).toEqual({ ok: true });
+    expect(payload.experiment.gateAttempts[0]!.quality).not.toBeNull();
+    expect(
+      swipeLabV2TraceFieldsAreAllowed(payload.experiment.traces),
+    ).toBe(true);
+  });
+
+  it("aggregate export omits traces when off", () => {
     const payload = buildSwipeLabV2Export({
       bundle: sampleBundle(true),
       includeTraces: false,
     });
     expect(payload.experiment.traces).toBeUndefined();
-    expect(payload.experiment.gateAttempts).toHaveLength(1);
-    expect(
-      sessionQualityExportIsNumbersOnly(
-        payload.experiment.gateAttempts[0]!.quality,
-      ),
-    ).toBe(true);
-    const json = swipeLabV2ExportJson(payload);
-    expect(swipeLabV2PassesAggregateGuard(json)).toBe(true);
-    expect(json).not.toMatch(/"points"/);
-    expect(json).toMatch(/"eyeBrightness"/);
+    expect(swipeLabV2ExportIsAllowed(payload)).toEqual({ ok: true });
+    expect(swipeLabV2ExportJson(payload)).not.toMatch(/"points"/);
   });
 
-  it("opt-in export succeeds and contains only allowed trace fields", () => {
-    const payload = buildSwipeLabV2Export({
-      bundle: sampleBundle(true),
-      includeTraces: true,
-    });
-    expect(
-      swipeLabV2TraceFieldsAreAllowed(payload.experiment.traces),
-    ).toBe(true);
-    const json = swipeLabV2ExportJson(payload);
-    // widthPx / containsPerFrameSeries must not trip the guard (word boundaries).
-    expect(json).toMatch(/widthPx/);
-    expect(json).toMatch(/containsPerFrameSeries/);
-    expect(swipeLabV2PassesAggregateGuard(json)).toBe(true);
-    expect(json).toMatch(/"tMs"/);
-    expect(json).toMatch(/"xDeg"/);
-    expect(json).toMatch(/"yDeg"/);
-    expect(json).toMatch(/"target"/);
-  });
-
-  it("rejects an injected forbidden field while allowing clean traces", () => {
+  it("rejects an injected forbidden trace field", () => {
     expect(
       swipeLabV2TraceFieldsAreAllowed([
         {
@@ -187,19 +280,6 @@ describe("swipe lab v2 export (05.6b / 05.6c)", () => {
           points: [{ tMs: 0, xDeg: 1, yDeg: 2, landmark: true } as never],
         },
       ]),
-    ).toBe(false);
-    expect(
-      swipeLabV2PassesAggregateGuard(
-        JSON.stringify({ landmark: true, experiment: sampleBundle(false) }),
-      ),
-    ).toBe(false);
-    expect(
-      swipeLabV2PassesAggregateGuard(
-        JSON.stringify({
-          left_iris: [],
-          experiment: sampleBundle(true),
-        }),
-      ),
     ).toBe(false);
   });
 });

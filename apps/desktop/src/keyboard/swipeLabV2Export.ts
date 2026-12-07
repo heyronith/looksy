@@ -1,8 +1,7 @@
 /**
- * Aggregate swipe-lab v2 export (Task 05.6 / 05.6b).
+ * Aggregate swipe-lab v2 export (Task 05.6 / 05.6b / 05.6d).
  */
 
-import { TYPING_TEST_BANNED_TERM_SOURCE } from "./typingTestExport";
 import type {
   GateAttemptRecord,
   GlanceCheckStats,
@@ -181,15 +180,590 @@ export function swipeLabV2ExportJson(payload: SwipeLabV2ExportV1): string {
   return `${JSON.stringify(payload)}\n`;
 }
 
+/** Max length for any string value in the export (Task 05.6d). */
+export const SWIPE_LAB_V2_EXPORT_MAX_STRING = 200;
+
+/** Dictionary word / guess fields: target, top1, top3 entries. */
+export const SWIPE_LAB_V2_WORD_FIELD_RE = /^[a-z']{1,32}$/;
+
+const BY_LENGTH_KEYS = new Set(["1-3", "4-5", "6-8"]);
+
+export type SwipeLabV2ExportGuardResult =
+  | { ok: true }
+  | { ok: false; path: string };
+
+const KEYS = {
+  root: ["schemaVersion", "exportedAtMs", "privacy", "experiment"] as const,
+  privacy: [
+    "containsRawBiometric",
+    "containsPerFrameSeries",
+    "note",
+  ] as const,
+  experiment: [
+    "schemaVersion",
+    "task",
+    "createdAtMs",
+    "appGitSha",
+    "camera",
+    "glanceCheck",
+    "gateAttempts",
+    "practiceWordCount",
+    "scoredWordCount",
+    "words",
+    "totals",
+    "traces",
+  ] as const,
+  camera: ["widthPx", "heightPx"] as const,
+  glanceCheck: [
+    "n",
+    "medianErrDeg",
+    "biasDxDeg",
+    "biasDyDeg",
+    "sigmaXDeg",
+    "sigmaYDeg",
+    "alignSigmaDeg",
+    "gatePass",
+    "samplesPerLetter",
+  ] as const,
+  gateAttempt: [
+    "atMs",
+    "stats",
+    "distanceLiveMm",
+    "distanceBaselineMm",
+    "outcome",
+    "quality",
+  ] as const,
+  quality: [
+    "baseline",
+    "live",
+    "drift",
+    "warning",
+    "warningMessage",
+    "thresholds",
+  ] as const,
+  qualitySnapshot: [
+    "faceCentreNormX",
+    "faceCentreNormY",
+    "distanceMm",
+    "yawDeg",
+    "pitchDeg",
+    "eyeBrightness",
+    "eyeContrast",
+  ] as const,
+  qualityDrift: [
+    "distanceChangeFrac",
+    "faceCentreMoveFrac",
+    "yawChangeDeg",
+    "pitchChangeDeg",
+    "eyeBrightness",
+    "eyeContrast",
+  ] as const,
+  qualityThresholds: [
+    "distanceChangeFrac",
+    "faceCentreMoveFrac",
+    "yawPitchChangeDeg",
+    "eyeBrightnessMin",
+    "eyeContrastMin",
+  ] as const,
+  wordRow: [
+    "target",
+    "length",
+    "frequencyRank",
+    "practice",
+    "valid",
+    "durationMs",
+    "fixationCount",
+    "heatMapOn",
+    "measured",
+    "default",
+  ] as const,
+  variantResult: [
+    "variant",
+    "top1",
+    "top3",
+    "targetRank",
+    "decodeLatencyMs",
+    "scoreMargin",
+  ] as const,
+  totals: ["measured", "default", "heatMapOff", "heatMapOn"] as const,
+  variantTotals: [
+    "top1Rate",
+    "top3Rate",
+    "byLength",
+    "meanDurationMs",
+    "meanFixationCount",
+  ] as const,
+  byLengthBucket: ["n", "top1Rate", "top3Rate"] as const,
+  traceRow: SWIPE_LAB_V2_TRACE_ROW_KEYS,
+  tracePoint: SWIPE_LAB_V2_TRACE_POINT_KEYS,
+} as const;
+
+function fail(path: string): SwipeLabV2ExportGuardResult {
+  return { ok: false, path };
+}
+
+function isTypedArrayOrImageData(value: unknown): boolean {
+  if (value == null || typeof value !== "object") return false;
+  if (ArrayBuffer.isView(value)) return true;
+  if (typeof ImageData !== "undefined" && value instanceof ImageData) {
+    return true;
+  }
+  // Duck-type ImageData (Node test envs may lack the constructor).
+  if (
+    "data" in value &&
+    "width" in value &&
+    "height" in value &&
+    ArrayBuffer.isView((value as { data: unknown }).data)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    !Array.isArray(value) &&
+    !isTypedArrayOrImageData(value)
+  );
+}
+
+function checkKeys(
+  obj: Record<string, unknown>,
+  allowed: readonly string[],
+  path: string,
+): SwipeLabV2ExportGuardResult | null {
+  const allow = new Set(allowed);
+  for (const k of Object.keys(obj)) {
+    if (!allow.has(k)) return fail(path ? `${path}.${k}` : k);
+  }
+  return null;
+}
+
+function checkScalar(
+  value: unknown,
+  path: string,
+  options?: { word?: boolean },
+): SwipeLabV2ExportGuardResult | null {
+  if (value === null) return null;
+  if (typeof value === "number" || typeof value === "boolean") return null;
+  if (typeof value === "string") {
+    if (value.length > SWIPE_LAB_V2_EXPORT_MAX_STRING) return fail(path);
+    if (options?.word && !SWIPE_LAB_V2_WORD_FIELD_RE.test(value)) {
+      return fail(path);
+    }
+    return null;
+  }
+  return fail(path);
+}
+
+function checkNumberArray(
+  value: unknown,
+  path: string,
+): SwipeLabV2ExportGuardResult | null {
+  if (!Array.isArray(value)) return fail(path);
+  for (let i = 0; i < value.length; i += 1) {
+    const bad = checkScalar(value[i], `${path}[${i}]`);
+    if (bad) return bad;
+    if (typeof value[i] !== "number") return fail(`${path}[${i}]`);
+  }
+  return null;
+}
+
+function checkWordStringArray(
+  value: unknown,
+  path: string,
+): SwipeLabV2ExportGuardResult | null {
+  if (!Array.isArray(value)) return fail(path);
+  for (let i = 0; i < value.length; i += 1) {
+    const bad = checkScalar(value[i], `${path}[${i}]`, { word: true });
+    if (bad) return bad;
+    if (typeof value[i] !== "string") return fail(`${path}[${i}]`);
+  }
+  return null;
+}
+
+function checkGlanceCheck(
+  value: unknown,
+  path: string,
+): SwipeLabV2ExportGuardResult | null {
+  if (!isPlainObject(value)) return fail(path);
+  const keys = checkKeys(value, KEYS.glanceCheck, path);
+  if (keys) return keys;
+  for (const k of KEYS.glanceCheck) {
+    if (!(k in value)) continue;
+    if (k === "samplesPerLetter") {
+      const bad = checkNumberArray(value[k], `${path}.${k}`);
+      if (bad) return bad;
+      continue;
+    }
+    const bad = checkScalar(value[k], `${path}.${k}`);
+    if (bad) return bad;
+  }
+  return null;
+}
+
+function checkQualitySnapshot(
+  value: unknown,
+  path: string,
+): SwipeLabV2ExportGuardResult | null {
+  if (!isPlainObject(value)) return fail(path);
+  const keys = checkKeys(value, KEYS.qualitySnapshot, path);
+  if (keys) return keys;
+  for (const k of KEYS.qualitySnapshot) {
+    if (!(k in value)) continue;
+    const bad = checkScalar(value[k], `${path}.${k}`);
+    if (bad) return bad;
+  }
+  return null;
+}
+
+function checkQualityDrift(
+  value: unknown,
+  path: string,
+): SwipeLabV2ExportGuardResult | null {
+  if (!isPlainObject(value)) return fail(path);
+  const keys = checkKeys(value, KEYS.qualityDrift, path);
+  if (keys) return keys;
+  for (const k of KEYS.qualityDrift) {
+    if (!(k in value)) continue;
+    const bad = checkScalar(value[k], `${path}.${k}`);
+    if (bad) return bad;
+  }
+  return null;
+}
+
+function checkQualityThresholds(
+  value: unknown,
+  path: string,
+): SwipeLabV2ExportGuardResult | null {
+  if (!isPlainObject(value)) return fail(path);
+  const keys = checkKeys(value, KEYS.qualityThresholds, path);
+  if (keys) return keys;
+  for (const k of KEYS.qualityThresholds) {
+    if (!(k in value)) continue;
+    const bad = checkScalar(value[k], `${path}.${k}`);
+    if (bad) return bad;
+  }
+  return null;
+}
+
+function checkQuality(
+  value: unknown,
+  path: string,
+): SwipeLabV2ExportGuardResult | null {
+  if (value === null) return null;
+  if (!isPlainObject(value)) return fail(path);
+  const keys = checkKeys(value, KEYS.quality, path);
+  if (keys) return keys;
+  for (const k of ["baseline", "live"] as const) {
+    if (!(k in value)) continue;
+    const bad = checkQualitySnapshot(value[k], `${path}.${k}`);
+    if (bad) return bad;
+  }
+  if ("drift" in value) {
+    const bad = checkQualityDrift(value.drift, `${path}.drift`);
+    if (bad) return bad;
+  }
+  if ("thresholds" in value) {
+    const bad = checkQualityThresholds(value.thresholds, `${path}.thresholds`);
+    if (bad) return bad;
+  }
+  for (const k of ["warning", "warningMessage"] as const) {
+    if (!(k in value)) continue;
+    const bad = checkScalar(value[k], `${path}.${k}`);
+    if (bad) return bad;
+  }
+  return null;
+}
+
+function checkGateAttempt(
+  value: unknown,
+  path: string,
+): SwipeLabV2ExportGuardResult | null {
+  if (!isPlainObject(value)) return fail(path);
+  const keys = checkKeys(value, KEYS.gateAttempt, path);
+  if (keys) return keys;
+  if ("stats" in value) {
+    const bad = checkGlanceCheck(value.stats, `${path}.stats`);
+    if (bad) return bad;
+  }
+  if ("quality" in value) {
+    const bad = checkQuality(value.quality, `${path}.quality`);
+    if (bad) return bad;
+  }
+  for (const k of [
+    "atMs",
+    "distanceLiveMm",
+    "distanceBaselineMm",
+    "outcome",
+  ] as const) {
+    if (!(k in value)) continue;
+    const bad = checkScalar(value[k], `${path}.${k}`);
+    if (bad) return bad;
+  }
+  return null;
+}
+
+function checkVariantResult(
+  value: unknown,
+  path: string,
+): SwipeLabV2ExportGuardResult | null {
+  if (value === null) return null;
+  if (!isPlainObject(value)) return fail(path);
+  const keys = checkKeys(value, KEYS.variantResult, path);
+  if (keys) return keys;
+  if ("variant" in value) {
+    const bad = checkScalar(value.variant, `${path}.variant`);
+    if (bad) return bad;
+  }
+  if ("top1" in value) {
+    if (value.top1 !== null) {
+      const bad = checkScalar(value.top1, `${path}.top1`, { word: true });
+      if (bad) return bad;
+    }
+  }
+  if ("top3" in value) {
+    const bad = checkWordStringArray(value.top3, `${path}.top3`);
+    if (bad) return bad;
+  }
+  for (const k of ["targetRank", "decodeLatencyMs", "scoreMargin"] as const) {
+    if (!(k in value)) continue;
+    const bad = checkScalar(value[k], `${path}.${k}`);
+    if (bad) return bad;
+  }
+  return null;
+}
+
+function checkWordRow(
+  value: unknown,
+  path: string,
+): SwipeLabV2ExportGuardResult | null {
+  if (!isPlainObject(value)) return fail(path);
+  const keys = checkKeys(value, KEYS.wordRow, path);
+  if (keys) return keys;
+  if ("target" in value) {
+    const bad = checkScalar(value.target, `${path}.target`, { word: true });
+    if (bad) return bad;
+  }
+  for (const k of [
+    "length",
+    "frequencyRank",
+    "practice",
+    "valid",
+    "durationMs",
+    "fixationCount",
+    "heatMapOn",
+  ] as const) {
+    if (!(k in value)) continue;
+    const bad = checkScalar(value[k], `${path}.${k}`);
+    if (bad) return bad;
+  }
+  for (const k of ["measured", "default"] as const) {
+    if (!(k in value)) continue;
+    const bad = checkVariantResult(value[k], `${path}.${k}`);
+    if (bad) return bad;
+  }
+  return null;
+}
+
+function checkByLength(
+  value: unknown,
+  path: string,
+): SwipeLabV2ExportGuardResult | null {
+  if (!isPlainObject(value)) return fail(path);
+  for (const k of Object.keys(value)) {
+    if (!BY_LENGTH_KEYS.has(k)) return fail(`${path}.${k}`);
+    const bucket = value[k];
+    if (!isPlainObject(bucket)) return fail(`${path}.${k}`);
+    const keys = checkKeys(bucket, KEYS.byLengthBucket, `${path}.${k}`);
+    if (keys) return keys;
+    for (const bk of KEYS.byLengthBucket) {
+      if (!(bk in bucket)) continue;
+      const bad = checkScalar(bucket[bk], `${path}.${k}.${bk}`);
+      if (bad) return bad;
+    }
+  }
+  return null;
+}
+
+function checkVariantTotals(
+  value: unknown,
+  path: string,
+): SwipeLabV2ExportGuardResult | null {
+  if (!isPlainObject(value)) return fail(path);
+  const keys = checkKeys(value, KEYS.variantTotals, path);
+  if (keys) return keys;
+  if ("byLength" in value) {
+    const bad = checkByLength(value.byLength, `${path}.byLength`);
+    if (bad) return bad;
+  }
+  for (const k of [
+    "top1Rate",
+    "top3Rate",
+    "meanDurationMs",
+    "meanFixationCount",
+  ] as const) {
+    if (!(k in value)) continue;
+    const bad = checkScalar(value[k], `${path}.${k}`);
+    if (bad) return bad;
+  }
+  return null;
+}
+
+function checkTracePoint(
+  value: unknown,
+  path: string,
+): SwipeLabV2ExportGuardResult | null {
+  if (!isPlainObject(value)) return fail(path);
+  const keys = checkKeys(value, KEYS.tracePoint, path);
+  if (keys) return keys;
+  for (const k of KEYS.tracePoint) {
+    if (!(k in value)) continue;
+    const bad = checkScalar(value[k], `${path}.${k}`);
+    if (bad) return bad;
+    if (typeof value[k] !== "number") return fail(`${path}.${k}`);
+  }
+  return null;
+}
+
+function checkTraceRow(
+  value: unknown,
+  path: string,
+): SwipeLabV2ExportGuardResult | null {
+  if (!isPlainObject(value)) return fail(path);
+  const keys = checkKeys(value, KEYS.traceRow, path);
+  if (keys) return keys;
+  if ("target" in value) {
+    const bad = checkScalar(value.target, `${path}.target`, { word: true });
+    if (bad) return bad;
+  }
+  if (!("points" in value) || !Array.isArray(value.points)) {
+    return fail(`${path}.points`);
+  }
+  for (let i = 0; i < value.points.length; i += 1) {
+    const bad = checkTracePoint(value.points[i], `${path}.points[${i}]`);
+    if (bad) return bad;
+  }
+  return null;
+}
+
 /**
- * Aggregate guard (Task 05.6b). Word-boundary match so camera `widthPx` /
- * `containsPerFrameSeries` / similar keys do not trip `pixel` / `frameData`.
- * Opt-in traces are validated separately via {@link swipeLabV2TraceFieldsAreAllowed}.
+ * Structural export guard (Task 05.6d). Walks the payload object — field
+ * names must be on the explicit allow-list; dictionary words in target/top1/
+ * top3 are not banned by substring. Returns the first failing path.
  */
-export function swipeLabV2PassesAggregateGuard(json: string): boolean {
-  const terms = TYPING_TEST_BANNED_TERM_SOURCE.split("|");
-  const re = new RegExp(`\\b(?:${terms.join("|")})\\b`, "i");
-  return !re.test(json);
+export function swipeLabV2ExportIsAllowed(
+  payload: unknown,
+): SwipeLabV2ExportGuardResult {
+  if (!isPlainObject(payload)) return fail("");
+  {
+    const keys = checkKeys(payload, KEYS.root, "");
+    if (keys) return keys;
+  }
+  if ("schemaVersion" in payload) {
+    const bad = checkScalar(payload.schemaVersion, "schemaVersion");
+    if (bad) return bad;
+  }
+  if ("exportedAtMs" in payload) {
+    const bad = checkScalar(payload.exportedAtMs, "exportedAtMs");
+    if (bad) return bad;
+  }
+  if ("privacy" in payload) {
+    if (!isPlainObject(payload.privacy)) return fail("privacy");
+    const keys = checkKeys(payload.privacy, KEYS.privacy, "privacy");
+    if (keys) return keys;
+    for (const k of KEYS.privacy) {
+      if (!(k in payload.privacy)) continue;
+      const bad = checkScalar(payload.privacy[k], `privacy.${k}`);
+      if (bad) return bad;
+    }
+  }
+  if (!("experiment" in payload) || !isPlainObject(payload.experiment)) {
+    return fail("experiment");
+  }
+  const exp = payload.experiment;
+  {
+    const keys = checkKeys(exp, KEYS.experiment, "experiment");
+    if (keys) return keys;
+  }
+  for (const k of [
+    "schemaVersion",
+    "task",
+    "createdAtMs",
+    "appGitSha",
+    "practiceWordCount",
+    "scoredWordCount",
+  ] as const) {
+    if (!(k in exp)) continue;
+    const bad = checkScalar(exp[k], `experiment.${k}`);
+    if (bad) return bad;
+  }
+  if ("camera" in exp) {
+    if (!isPlainObject(exp.camera)) return fail("experiment.camera");
+    const keys = checkKeys(exp.camera, KEYS.camera, "experiment.camera");
+    if (keys) return keys;
+    for (const k of KEYS.camera) {
+      if (!(k in exp.camera)) continue;
+      const bad = checkScalar(exp.camera[k], `experiment.camera.${k}`);
+      if (bad) return bad;
+    }
+  }
+  if ("glanceCheck" in exp) {
+    const bad = checkGlanceCheck(exp.glanceCheck, "experiment.glanceCheck");
+    if (bad) return bad;
+  }
+  if ("gateAttempts" in exp) {
+    if (!Array.isArray(exp.gateAttempts)) {
+      return fail("experiment.gateAttempts");
+    }
+    for (let i = 0; i < exp.gateAttempts.length; i += 1) {
+      const bad = checkGateAttempt(
+        exp.gateAttempts[i],
+        `experiment.gateAttempts[${i}]`,
+      );
+      if (bad) return bad;
+    }
+  }
+  if ("words" in exp) {
+    if (!Array.isArray(exp.words)) return fail("experiment.words");
+    for (let i = 0; i < exp.words.length; i += 1) {
+      const bad = checkWordRow(exp.words[i], `experiment.words[${i}]`);
+      if (bad) return bad;
+    }
+  }
+  if ("totals" in exp) {
+    if (!isPlainObject(exp.totals)) return fail("experiment.totals");
+    const keys = checkKeys(exp.totals, KEYS.totals, "experiment.totals");
+    if (keys) return keys;
+    for (const k of KEYS.totals) {
+      if (!(k in exp.totals)) continue;
+      const bad = checkVariantTotals(
+        exp.totals[k],
+        `experiment.totals.${k}`,
+      );
+      if (bad) return bad;
+    }
+  }
+  if ("traces" in exp) {
+    if (exp.traces === undefined) {
+      // omit is fine; explicit undefined shouldn't appear after JSON round-trip
+    } else if (!Array.isArray(exp.traces)) {
+      return fail("experiment.traces");
+    } else {
+      for (let i = 0; i < exp.traces.length; i += 1) {
+        const bad = checkTraceRow(
+          exp.traces[i],
+          `experiment.traces[${i}]`,
+        );
+        if (bad) return bad;
+      }
+    }
+  }
+  // Reject typed arrays / ImageData anywhere under a deep walk of leftover
+  // values already covered by per-field checks above.
+  return { ok: true };
 }
 
 /** Opt-in traces may only contain target + tMs/xDeg/yDeg points. */
@@ -197,20 +771,23 @@ export function swipeLabV2TraceFieldsAreAllowed(
   traces: SwipeLabV2Bundle["traces"],
 ): boolean {
   if (!traces) return true;
-  const rowAllowed = new Set<string>(SWIPE_LAB_V2_TRACE_ROW_KEYS);
-  const pointAllowed = new Set<string>(SWIPE_LAB_V2_TRACE_POINT_KEYS);
-  for (const row of traces) {
-    for (const k of Object.keys(row)) {
-      if (!rowAllowed.has(k)) return false;
-    }
-    if (!Array.isArray(row.points)) return false;
-    for (const p of row.points) {
-      for (const k of Object.keys(p)) {
-        if (!pointAllowed.has(k)) return false;
-      }
-    }
+  for (let i = 0; i < traces.length; i += 1) {
+    const bad = checkTraceRow(traces[i], `traces[${i}]`);
+    if (bad) return false;
   }
   return true;
+}
+
+/**
+ * @deprecated Task 05.6d — text search false-positives on dictionary words.
+ * Use {@link swipeLabV2ExportIsAllowed} instead.
+ */
+export function swipeLabV2PassesAggregateGuard(json: string): boolean {
+  try {
+    return swipeLabV2ExportIsAllowed(JSON.parse(json)).ok;
+  } catch {
+    return false;
+  }
 }
 
 export function defaultSwipeLabV2Filename(exportedAtMs: number): string {

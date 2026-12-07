@@ -16,9 +16,8 @@ import {
 } from "./swipeLabV2Session";
 import {
   buildSwipeLabV2Export,
+  swipeLabV2ExportIsAllowed,
   swipeLabV2ExportJson,
-  swipeLabV2PassesAggregateGuard,
-  swipeLabV2TraceFieldsAreAllowed,
 } from "./swipeLabV2Export";
 import type { SessionQualitySnapshot } from "./sessionQuality";
 
@@ -186,24 +185,15 @@ export function SwipeLabV2Host({
       bundle,
       includeTraces: wantTraces,
     });
-    if (
-      wantTraces &&
-      !swipeLabV2TraceFieldsAreAllowed(payload.experiment.traces)
-    ) {
+    const guard = swipeLabV2ExportIsAllowed(payload);
+    if (!guard.ok) {
       setExportFailed(true);
       setExportNote(
-        "Export blocked: unexpected trace fields. Session kept — retry or export aggregate only.",
+        `Export blocked: unexpected field "${guard.path}". Session kept — retry or export aggregate only.`,
       );
       return;
     }
     const json = swipeLabV2ExportJson(payload);
-    if (!swipeLabV2PassesAggregateGuard(json)) {
-      setExportFailed(true);
-      setExportNote(
-        "Export blocked by aggregate guard. Session kept — retry or export aggregate only.",
-      );
-      return;
-    }
     try {
       await onExport(json);
       setExportFailed(false);
