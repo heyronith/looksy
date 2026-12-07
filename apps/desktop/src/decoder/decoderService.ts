@@ -32,6 +32,8 @@ export type HostToDecoder =
       /** Task 05.6: override DP σ / fixed fixation bias for measured noise. */
       alignSigmaDeg?: number;
       fixationBiasDeg?: [number, number];
+      /** Task 05.6e: override fixation I-DT dispersion (swipe-lab v2). */
+      dispersionDeg?: number;
     };
 
 export type DecoderToHost =
@@ -95,6 +97,7 @@ export class DecoderService {
           const candidates = this.decoder.decodeTrace(msg.trace, {
             alignSigmaDeg: msg.alignSigmaDeg,
             fixationBiasDeg: msg.fixationBiasDeg,
+            dispersionDeg: msg.dispersionDeg,
           });
           return {
             type: "decode_result",

@@ -37,6 +37,8 @@ function sampleBundle(withTraces: boolean): SwipeLabV2Bundle {
         decodeLatencyMs: 5,
         scoreMargin: 0.1,
       },
+      medianSampleIntervalMs: 33,
+      invalidReason: null,
     },
     {
       target: "to",
@@ -63,6 +65,8 @@ function sampleBundle(withTraces: boolean): SwipeLabV2Bundle {
         decodeLatencyMs: 4,
         scoreMargin: 0.2,
       },
+      medianSampleIntervalMs: 35,
+      invalidReason: null,
     },
   ];
   return {
@@ -75,6 +79,7 @@ function sampleBundle(withTraces: boolean): SwipeLabV2Bundle {
       { dxDeg: 0.5, dyDeg: -0.2, windowSampleCount: 8 },
       { dxDeg: 0.4, dyDeg: -0.1, windowSampleCount: 9 },
     ]),
+    medianSampleIntervalMs: 34,
     gateAttempts: [
       {
         atMs: 1,
@@ -163,12 +168,15 @@ describe("swipe lab v2 export guard (05.6d)", () => {
           decodeLatencyMs: 4,
           scoreMargin: 0.1,
         },
+        medianSampleIntervalMs: 33,
+        invalidReason: null,
       },
     ];
     const bundle: SwipeLabV2Bundle = {
       ...sampleBundle(false),
       words,
       totals: computeSwipeLabV2Totals(words),
+      medianSampleIntervalMs: 33,
       traces: [
         {
           target: "image",
@@ -250,13 +258,16 @@ describe("swipe lab v2 export guard (05.6d)", () => {
     });
   });
 
-  it("passes a real session export including session-quality", () => {
+  it("passes a real session export including session-quality and rate fields", () => {
     const payload = buildSwipeLabV2Export({
       bundle: sampleBundle(true),
       includeTraces: true,
     });
     expect(swipeLabV2ExportIsAllowed(payload)).toEqual({ ok: true });
     expect(payload.experiment.gateAttempts[0]!.quality).not.toBeNull();
+    expect(payload.experiment.medianSampleIntervalMs).toBe(34);
+    expect(payload.experiment.words[0]!.medianSampleIntervalMs).toBe(33);
+    expect(payload.experiment.words[0]!.invalidReason).toBeNull();
     expect(
       swipeLabV2TraceFieldsAreAllowed(payload.experiment.traces),
     ).toBe(true);

@@ -43,6 +43,7 @@ export type DecodeWithOptionsFn = (
   options?: {
     alignSigmaDeg?: number;
     fixationBiasDeg?: [number, number];
+    dispersionDeg?: number;
   },
 ) => Promise<{ candidates: DecoderV2Candidate[]; latencyMs: number }>;
 
@@ -78,10 +79,11 @@ export function estimateBiasFromLabeledTrace(options: {
   labelWord: string;
   keys: KeyCentreMap;
   alignSigmaDeg: number;
+  dispersionDeg?: number;
 }): { dxDeg: number; dyDeg: number } | null {
   const fixations = detectFixationsFromTrace(options.trace, {
     minDurationMs: V2_30_PARAMS.min_duration_ms,
-    dispersionDeg: V2_30_PARAMS.dispersion_deg,
+    dispersionDeg: options.dispersionDeg ?? V2_30_PARAMS.dispersion_deg,
     smoothSamples: V2_30_PARAMS.smooth_samples,
   });
   if (!fixations.length) return null;
@@ -101,6 +103,8 @@ export async function decodeSwipeLabV2Dual(options: {
   selfcal: SelfcalBiasState;
   decode: DecodeWithOptionsFn;
   confidenceMargin?: number;
+  /** Key-relative I-DT dispersion (Task 05.6e). */
+  dispersionDeg?: number;
 }): Promise<{
   measured: SwipeLabV2VariantResult;
   default: SwipeLabV2VariantResult;
@@ -112,10 +116,12 @@ export async function decodeSwipeLabV2Dual(options: {
     options.glance.biasDxDeg + options.selfcal.biasDxDeg,
     options.glance.biasDyDeg + options.selfcal.biasDyDeg,
   ];
+  const dispersionDeg = options.dispersionDeg;
 
   const measuredRes = await options.decode(options.trace, {
     alignSigmaDeg: options.glance.alignSigmaDeg,
     fixationBiasDeg: checkBias,
+    dispersionDeg,
   });
   const measured = pack(
     "v2_measured",
@@ -124,7 +130,9 @@ export async function decodeSwipeLabV2Dual(options: {
     measuredRes.latencyMs,
   );
 
-  const defaultRes = await options.decode(options.trace);
+  const defaultRes = await options.decode(options.trace, {
+    dispersionDeg,
+  });
   const def = pack(
     "v2_default",
     options.target,
@@ -143,6 +151,7 @@ export async function decodeSwipeLabV2Dual(options: {
       labelWord: measured.top1,
       keys: options.keys,
       alignSigmaDeg: options.glance.alignSigmaDeg,
+      dispersionDeg,
     });
     if (est) {
       const alpha = 1 / (nextSelfcal.nUpdates + 2);

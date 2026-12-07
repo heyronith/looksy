@@ -58,6 +58,8 @@ export class DecoderV2 {
     options?: {
       alignSigmaDeg?: number;
       fixationBiasDeg?: readonly [number, number];
+      /** Override fixation I-DT dispersion (Task 05.6e swipe-lab v2). */
+      dispersionDeg?: number;
     },
   ): DecoderV2Candidate[] {
     const p = this.params;
@@ -66,7 +68,7 @@ export class DecoderV2 {
     if (!v1.length) return [];
     const rawFixations = detectFixationsFromTrace(trace, {
       minDurationMs: p.min_duration_ms,
-      dispersionDeg: p.dispersion_deg,
+      dispersionDeg: options?.dispersionDeg ?? p.dispersion_deg,
       smoothSamples: p.smooth_samples,
     });
     const fixedBias = options?.fixationBiasDeg;

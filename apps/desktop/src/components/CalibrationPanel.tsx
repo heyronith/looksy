@@ -396,6 +396,8 @@ export function CalibrationPanel({
   const glanceLabSessionRef = useRef<GlanceLabSession | null>(null);
   const glanceIrisPxSamplesRef = useRef<number[]>([]);
   const glanceQualitySamplesRef = useRef<SessionQualitySnapshot[]>([]);
+  /** Throttle eye-crop lighting scans (Task 05.6e) — pose still every frame. */
+  const qualityLightingAtMsRef = useRef(0);
   const [glanceIrisPxCal, setGlanceIrisPxCal] = useState<number | null>(null);
   const [sessionQualityBaseline, setSessionQualityBaseline] =
     useState<SessionQualitySnapshot | null>(null);
@@ -961,13 +963,22 @@ export function CalibrationPanel({
           frameWidthPx,
         });
         // Aggregates only — eye crop is never retained past this callback.
-        const quality = swipeLabV2SessionRef.current
-          ? snapshotFromFeatures({
-              features: point.features ?? null,
-              distanceMm: null,
-              eyePatch: point.wet?.eyePatch ?? null,
-            })
-          : null;
+        // Lighting (pixel scan) at ≤2 Hz; pose/centre every frame (Task 05.6e).
+        let quality: ReturnType<typeof snapshotFromFeatures> | null = null;
+        if (swipeLabV2SessionRef.current) {
+          const tMs = point.frameTimestampMs;
+          const scanLighting =
+            tMs - qualityLightingAtMsRef.current >= 500 ||
+            qualityLightingAtMsRef.current === 0;
+          if (scanLighting) qualityLightingAtMsRef.current = tMs;
+          quality = snapshotFromFeatures({
+            features: point.features ?? null,
+            distanceMm: null,
+            eyePatch: scanLighting
+              ? (point.wet?.eyePatch ?? null)
+              : null,
+          });
+        }
         swipeLabV2SessionRef.current?.pushGazePoint({
           ...gazeIn,
           features: point.features ?? null,
@@ -1692,7 +1703,16 @@ export function CalibrationPanel({
 
         if (protocolKind === "quick" || protocolKind === "eyeswipe") {
           const named = QUICK_CHECK_ENGINE_CONFIGS[0] ?? ENGINE_BENCHMARK_SUITE[0]!;
-          const engine = new GazeEngine({ config: named.config });
+          // Full-frame getImageData at 1080p starves the pump to ~17 Hz.
+          // Swipe-lab v2 uses crop-only readback so typing can hold ≥27 Hz (05.6e).
+          const config = {
+            ...named.config,
+            cropReadback:
+              eyeswipeAfterCalibRef.current === "swipe_lab_v2"
+                ? true
+                : named.config.cropReadback,
+          };
+          const engine = new GazeEngine({ config });
           const status = await engine.init();
           gazeEngineRef.current = engine;
           quickCheckActiveRef.current = true;
@@ -1702,11 +1722,11 @@ export function CalibrationPanel({
           wetSpikeRef.current.setEngineFactory(async () =>
             makeGazeEngineWetBridge(engine),
           );
-          wetSpikeRef.current.setEngineConfigMeta(named.id, named.config);
+          wetSpikeRef.current.setEngineConfigMeta(named.id, config);
           setSaveNote(
             `${protocolKind === "eyeswipe" ? "Eye-swipe calib" : "Quick check"} on ${named.id} (delegate=${status.delegateUsed}` +
               `${status.workerActive ? ", wet-worker" : ""}` +
-              `${named.config.cropReadback ? ", crop" : ""})`,
+              `${config.cropReadback ? ", crop" : ""})`,
           );
         } else {
           trackingApi?.setCaptureMode(true);

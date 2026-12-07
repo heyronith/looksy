@@ -40,9 +40,15 @@ import {
 import {
   computeSwipeLabV2Totals,
   type SwipeLabV2Bundle,
+  type SwipeLabV2InvalidReason,
   type SwipeLabV2TracePoint,
   type SwipeLabV2WordRow,
 } from "./swipeLabV2Export";
+import {
+  glanceLabKeyPitchDeg,
+  medianSampleIntervalMs,
+  swipeLabV2DispersionDeg,
+} from "./swipeLabV2Fixation";
 import {
   HeatmapSmoother,
   heatMapScheduledOn,
@@ -185,6 +191,9 @@ export class SwipeLabV2Session {
   private decoderReady = false;
   private decodeInFlight = false;
   private sampleTimesMs: number[] = [];
+  /** All lab-phase sample timestamps for session median interval (05.6e). */
+  private labSampleTimesMs: number[] = [];
+  private lastAppliedDistanceMm: number | null = null;
   private selfcal: SelfcalBiasState = identitySelfcalBias();
   private wordRows: SwipeLabV2WordRow[] = [];
   private traces: Array<{ target: string; points: SwipeLabV2TracePoint[] }> =
@@ -201,6 +210,7 @@ export class SwipeLabV2Session {
     options?: {
       alignSigmaDeg?: number;
       fixationBiasDeg?: [number, number];
+      dispersionDeg?: number;
     },
   ) => Promise<{
     candidates: import("../decoder/types").DecoderV2Candidate[];
@@ -214,6 +224,10 @@ export class SwipeLabV2Session {
       },
       options,
     );
+
+  private fixationDispersionDeg(): number {
+    return swipeLabV2DispersionDeg(glanceLabKeyPitchDeg(this.keysDeg));
+  }
 
   constructor(options: {
     plane: PlaneBounds;
@@ -315,6 +329,15 @@ export class SwipeLabV2Session {
 
   private applyLiveDistance(d: number | null): void {
     if (d == null || !(d > 0)) return;
+    // Skip key-map rebuild for sub-1% distance jitter (Task 05.6e rate).
+    if (
+      this.lastAppliedDistanceMm != null &&
+      Math.abs(d - this.lastAppliedDistanceMm) / this.lastAppliedDistanceMm <
+        0.01
+    ) {
+      return;
+    }
+    this.lastAppliedDistanceMm = d;
     if (this.ctx.eyeMm) {
       this.ctx = {
         ...this.ctx,
@@ -416,6 +439,7 @@ export class SwipeLabV2Session {
       options?: {
         alignSigmaDeg?: number;
         fixationBiasDeg?: [number, number];
+        dispersionDeg?: number;
       },
     ) => Promise<{
       candidates: import("../decoder/types").DecoderV2Candidate[];
@@ -488,8 +512,15 @@ export class SwipeLabV2Session {
     }
 
     if (point.quality) {
+      // Keep prior lighting when this frame skipped the eye-crop scan.
       this.liveQuality = {
         ...point.quality,
+        eyeBrightness:
+          point.quality.eyeBrightness ??
+          this.liveQuality?.eyeBrightness ??
+          null,
+        eyeContrast:
+          point.quality.eyeContrast ?? this.liveQuality?.eyeContrast ?? null,
         distanceMm:
           this.distance.getSnapshot().lastDistanceMm ??
           point.quality.distanceMm,
@@ -548,6 +579,7 @@ export class SwipeLabV2Session {
       facePresent: point.facePresent,
     };
     this.buffer.push(sample);
+    this.labSampleTimesMs.push(point.tMs);
     this.updateHeatmap(point.tMs, sample);
 
     for (const ev of this.regions.step(this.regionGeo, sample)) {
@@ -644,6 +676,11 @@ export class SwipeLabV2Session {
 
   private updateHeatmap(tMs: number, sample: SwipeLabRegionSample): void {
     const enabled = this.heatMapEnabledForCurrentWord();
+    // Skip posterior work entirely when heat-map is off (Task 05.6e rate).
+    if (!enabled) {
+      if (this.heatMapGlows.length) this.heatMapGlows = [];
+      return;
+    }
     const noise = this.glanceStats ?? {
       sigmaXDeg: 1.5,
       sigmaYDeg: 1.5,
@@ -676,7 +713,7 @@ export class SwipeLabV2Session {
     );
     const dur = trail[trail.length - 1]!.tMs - trail[0]!.tMs;
     const inFix =
-      disp <= V2_30_PARAMS.dispersion_deg &&
+      disp <= this.fixationDispersionDeg() &&
       dur >= GLANCE_LAB_TIMING.medianWindow * 16;
     const targets = heatmapTargetOpacities({
       fixation: inFix
@@ -689,7 +726,7 @@ export class SwipeLabV2Session {
         biasDxDeg: noise.biasDxDeg + this.selfcal.biasDxDeg,
         biasDyDeg: noise.biasDyDeg + this.selfcal.biasDyDeg,
       },
-      enabled,
+      enabled: true,
     });
     this.heatMapGlows = this.heatmap.step(
       tMs,
@@ -709,13 +746,17 @@ export class SwipeLabV2Session {
       x_deg: slice.map((s) => s.xDeg),
       y_deg: slice.map((s) => s.yDeg),
     };
+    const intervalMs = medianSampleIntervalMs(
+      slice.map((s) => s.tMs),
+    );
+    const dispersionDeg = this.fixationDispersionDeg();
     const fixations = detectFixationsFromTrace(trace, {
       minDurationMs: V2_30_PARAMS.min_duration_ms,
-      dispersionDeg: V2_30_PARAMS.dispersion_deg,
+      dispersionDeg,
       smoothSamples: V2_30_PARAMS.smooth_samples,
     });
     if (fixations.length < INTERACTION.swipeLabMinFixations) {
-      await this.handleInvalid("too_few_fixations");
+      await this.handleInvalid("too_few_fixations", intervalMs);
       return;
     }
 
@@ -729,6 +770,7 @@ export class SwipeLabV2Session {
         glance: this.glanceStats,
         selfcal: this.selfcal,
         decode: this.decodeImpl,
+        dispersionDeg,
       });
       this.selfcal = dual.selfcal;
       const durationMs =
@@ -747,6 +789,8 @@ export class SwipeLabV2Session {
         heatMapOn,
         measured: dual.measured,
         default: dual.default,
+        medianSampleIntervalMs: intervalMs,
+        invalidReason: null,
       });
       this.traces.push({
         target: word.word,
@@ -776,8 +820,12 @@ export class SwipeLabV2Session {
   }
 
   private async handleInvalid(
-    reason: "too_few_fixations" | "too_long",
+    reason: SwipeLabV2InvalidReason,
+    intervalMs?: number | null,
   ): Promise<void> {
+    const sampleInterval =
+      intervalMs ??
+      medianSampleIntervalMs(this.buffer.map((s) => s.tMs));
     this.regions.reset();
     this.buffer = [];
     this.heatmap.reset();
@@ -803,6 +851,8 @@ export class SwipeLabV2Session {
         heatMapOn: this.heatMapEnabledForCurrentWord(),
         measured: null,
         default: null,
+        medianSampleIntervalMs: sampleInterval,
+        invalidReason: reason,
       });
     }
     this.advanceWord();
@@ -920,6 +970,7 @@ export class SwipeLabV2Session {
       gateAttempts: structuredClone(this.gateAttempts),
       practiceWordCount: SWIPE_LAB_V2_PRACTICE_COUNT,
       scoredWordCount: SWIPE_LAB_V2_SCORED_COUNT,
+      medianSampleIntervalMs: medianSampleIntervalMs(this.labSampleTimesMs),
       words: structuredClone(this.wordRows),
       totals: computeSwipeLabV2Totals(this.wordRows),
       traces: structuredClone(this.traces),

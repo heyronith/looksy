@@ -75,6 +75,7 @@ export class DecoderClient {
     options?: {
       alignSigmaDeg?: number;
       fixationBiasDeg?: [number, number];
+      dispersionDeg?: number;
     },
   ): Promise<DecodeResult> {
     if (!this.ready) throw new Error("decoder not ready");
@@ -84,6 +85,7 @@ export class DecoderClient {
       trace,
       alignSigmaDeg: options?.alignSigmaDeg,
       fixationBiasDeg: options?.fixationBiasDeg,
+      dispersionDeg: options?.dispersionDeg,
     });
     if (res.type !== "decode_result") {
       throw new Error(`unexpected decoder response: ${res.type}`);

@@ -14,6 +14,10 @@ export type SwipeLabV2TracePoint = {
   yDeg: number;
 };
 
+export type SwipeLabV2InvalidReason =
+  | "too_few_fixations"
+  | "too_long";
+
 export type SwipeLabV2WordRow = {
   target: string;
   length: number;
@@ -25,6 +29,10 @@ export type SwipeLabV2WordRow = {
   heatMapOn: boolean;
   measured: SwipeLabV2VariantResult | null;
   default: SwipeLabV2VariantResult | null;
+  /** Median inter-sample interval during the swipe (Task 05.6e). */
+  medianSampleIntervalMs: number | null;
+  /** Set when the word was recorded as invalid after retry. */
+  invalidReason: SwipeLabV2InvalidReason | null;
 };
 
 export type SwipeLabV2VariantTotals = {
@@ -49,6 +57,8 @@ export type SwipeLabV2Bundle = {
   gateAttempts: GateAttemptRecord[];
   practiceWordCount: number;
   scoredWordCount: number;
+  /** Session-wide median inter-sample interval during typing (Task 05.6e). */
+  medianSampleIntervalMs: number | null;
   words: SwipeLabV2WordRow[];
   totals: {
     measured: SwipeLabV2VariantTotals;
@@ -209,6 +219,7 @@ const KEYS = {
     "gateAttempts",
     "practiceWordCount",
     "scoredWordCount",
+    "medianSampleIntervalMs",
     "words",
     "totals",
     "traces",
@@ -276,6 +287,8 @@ const KEYS = {
     "heatMapOn",
     "measured",
     "default",
+    "medianSampleIntervalMs",
+    "invalidReason",
   ] as const,
   variantResult: [
     "variant",
@@ -555,6 +568,8 @@ function checkWordRow(
     "durationMs",
     "fixationCount",
     "heatMapOn",
+    "medianSampleIntervalMs",
+    "invalidReason",
   ] as const) {
     if (!(k in value)) continue;
     const bad = checkScalar(value[k], `${path}.${k}`);
@@ -695,6 +710,7 @@ export function swipeLabV2ExportIsAllowed(
     "appGitSha",
     "practiceWordCount",
     "scoredWordCount",
+    "medianSampleIntervalMs",
   ] as const) {
     if (!(k in exp)) continue;
     const bad = checkScalar(exp[k], `experiment.${k}`);
