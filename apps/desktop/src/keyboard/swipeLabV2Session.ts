@@ -50,6 +50,14 @@ import {
   type HeatmapKeyGlow,
 } from "./swipeLabV2Heatmap";
 import {
+  buildSessionQualityExport,
+  computeSessionQualityDrift,
+  evaluateSessionQualityWarnings,
+  logSessionQualityThresholds,
+  type SessionQualitySnapshot,
+  type SessionQualityWarning,
+} from "./sessionQuality";
+import {
   computeGlanceCheckStats,
   type GateAttemptRecord,
   type GlanceCheckSample,
@@ -75,6 +83,8 @@ export type SwipeLabV2GazeIn = {
   facePresent: boolean;
   features?: FaceFeaturesV1 | null;
   frameWidthPx?: number;
+  /** Aggregate-only lighting/pose snapshot (no crops). */
+  quality?: SessionQualitySnapshot | null;
 };
 
 export type SwipeLabV2Phase =
@@ -104,12 +114,14 @@ export type SwipeLabV2UiState = {
     distanceLiveMm: number | null;
     distanceBaselineMm: number;
     samplesPerLetter: number[];
+    qualityWarning: string | null;
   } | null;
   heatMapOn: boolean;
   heatMapGlows: HeatmapKeyGlow[];
   gazePx: { x: number; y: number } | null;
   showGazeDot: boolean;
   geometry: GlanceLabGeometryPx;
+  qualityWarning: SessionQualityWarning | null;
   diagnostics: {
     decoderReady: boolean;
     decodeInFlight: boolean;
@@ -121,6 +133,12 @@ export type SwipeLabV2UiState = {
     glanceCheck: GlanceCheckStats | null;
     regionPhase: string;
     lastError: string | null;
+    qualityWarning: string | null;
+    eyeBrightness: number | null;
+    eyeContrast: number | null;
+    faceDriftFrac: number | null;
+    yawDriftDeg: number | null;
+    pitchDriftDeg: number | null;
   };
 };
 
@@ -141,6 +159,9 @@ export class SwipeLabV2Session {
   private readonly cameraHeightPx: number;
   private readonly fullscreenOk: boolean;
   private readonly irisPxCal: number | null;
+  private readonly qualityBaseline: SessionQualitySnapshot;
+  private liveQuality: SessionQualitySnapshot | null = null;
+  private qualityWarning: SessionQualityWarning | null = null;
 
   private phase: SwipeLabV2Phase = "glance_check";
   private glanceCheckIndex = 0;
@@ -202,6 +223,7 @@ export class SwipeLabV2Session {
     cameraWidthPx: number;
     cameraHeightPx: number;
     irisPxCal?: number | null;
+    qualityBaseline?: SessionQualitySnapshot | null;
     windowGeo?: WindowGeometrySnapshot | null;
     skipFullscreenGate?: boolean;
     skipGlanceCheck?: boolean;
@@ -222,6 +244,17 @@ export class SwipeLabV2Session {
     this.cameraWidthPx = options.cameraWidthPx;
     this.cameraHeightPx = options.cameraHeightPx;
     this.irisPxCal = options.irisPxCal ?? null;
+    const qb = options.qualityBaseline;
+    this.qualityBaseline = {
+      faceCentreNormX: qb?.faceCentreNormX ?? null,
+      faceCentreNormY: qb?.faceCentreNormY ?? null,
+      distanceMm: qb?.distanceMm ?? options.physical.viewingDistanceMm,
+      yawDeg: qb?.yawDeg ?? null,
+      pitchDeg: qb?.pitchDeg ?? null,
+      eyeBrightness: qb?.eyeBrightness ?? null,
+      eyeContrast: qb?.eyeContrast ?? null,
+    };
+    logSessionQualityThresholds();
     this.distance = new IrisDistanceTracker(
       options.physical.viewingDistanceMm,
     );
@@ -328,17 +361,47 @@ export class SwipeLabV2Session {
     this.markDirty();
   }
 
+  private currentQualityExport(): ReturnType<
+    typeof buildSessionQualityExport
+  > | null {
+    const live = this.liveQualityWithDistance();
+    if (!live) return null;
+    return buildSessionQualityExport(this.qualityBaseline, live);
+  }
+
+  private liveQualityWithDistance(): SessionQualitySnapshot | null {
+    if (!this.liveQuality) return null;
+    return {
+      ...this.liveQuality,
+      distanceMm:
+        this.distance.getSnapshot().lastDistanceMm ??
+        this.liveQuality.distanceMm,
+    };
+  }
+
+  private refreshQualityWarning(): void {
+    const live = this.liveQualityWithDistance();
+    if (!live) {
+      this.qualityWarning = null;
+      return;
+    }
+    const drift = computeSessionQualityDrift(this.qualityBaseline, live);
+    this.qualityWarning = evaluateSessionQualityWarnings(drift);
+  }
+
   private recordGateAttempt(
     outcome: GateAttemptRecord["outcome"],
   ): void {
     const stats = this.glanceStats ?? this.pendingGateFail;
     if (!stats) return;
+    this.refreshQualityWarning();
     this.gateAttempts.push({
       atMs: Date.now(),
       stats: structuredClone(stats),
       distanceLiveMm: this.distance.getSnapshot().lastDistanceMm,
       distanceBaselineMm: this.physical.viewingDistanceMm,
       outcome,
+      quality: this.currentQualityExport(),
     });
     this.pendingGateFail = null;
   }
@@ -422,6 +485,16 @@ export class SwipeLabV2Session {
     if (irisPx != null) {
       const d = this.distance.pushIrisPx(irisPx);
       this.applyLiveDistance(d);
+    }
+
+    if (point.quality) {
+      this.liveQuality = {
+        ...point.quality,
+        distanceMm:
+          this.distance.getSnapshot().lastDistanceMm ??
+          point.quality.distanceMm,
+      };
+      this.refreshQualityWarning();
     }
 
     const localPx = planeNormToPx(point.planeNorm, {
@@ -769,6 +842,11 @@ export class SwipeLabV2Session {
       this.glanceCheckIndex < letters.length
         ? letters[this.glanceCheckIndex]!
         : null;
+    const live = this.liveQualityWithDistance();
+    const drift = live
+      ? computeSessionQualityDrift(this.qualityBaseline, live)
+      : null;
+    const qualityMsg = this.qualityWarning?.message ?? null;
     return {
       phase: this.phase,
       promptWord:
@@ -796,6 +874,7 @@ export class SwipeLabV2Session {
               distanceLiveMm: this.distance.getSnapshot().lastDistanceMm,
               distanceBaselineMm: this.physical.viewingDistanceMm,
               samplesPerLetter: this.glanceStats.samplesPerLetter,
+              qualityWarning: qualityMsg,
             }
           : null,
       heatMapOn: this.heatMapEnabledForCurrentWord(),
@@ -803,6 +882,7 @@ export class SwipeLabV2Session {
       gazePx: this.gazePx,
       showGazeDot: this.showGazeDot,
       geometry: this.geo,
+      qualityWarning: this.qualityWarning,
       diagnostics: {
         decoderReady: this.decoderReady,
         decodeInFlight: this.decodeInFlight,
@@ -814,6 +894,12 @@ export class SwipeLabV2Session {
         glanceCheck: this.glanceStats,
         regionPhase: this.regions.getSnapshot().phase,
         lastError: this.lastError,
+        qualityWarning: qualityMsg,
+        eyeBrightness: live?.eyeBrightness ?? null,
+        eyeContrast: live?.eyeContrast ?? null,
+        faceDriftFrac: drift?.faceCentreMoveFrac ?? null,
+        yawDriftDeg: drift?.yawChangeDeg ?? null,
+        pitchDriftDeg: drift?.pitchChangeDeg ?? null,
       },
     };
   }

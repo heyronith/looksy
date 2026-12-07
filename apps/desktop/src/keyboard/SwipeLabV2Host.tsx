@@ -20,6 +20,7 @@ import {
   swipeLabV2PassesAggregateGuard,
   swipeLabV2TraceFieldsAreAllowed,
 } from "./swipeLabV2Export";
+import type { SessionQualitySnapshot } from "./sessionQuality";
 
 type Props = {
   plane: PlaneBounds;
@@ -30,6 +31,7 @@ type Props = {
   cameraWidthPx: number;
   cameraHeightPx: number;
   irisPxCal?: number | null;
+  qualityBaseline?: SessionQualitySnapshot | null;
   windowGeo?: WindowGeometrySnapshot | null;
   skipFullscreenGate?: boolean;
   onExit: () => void;
@@ -46,6 +48,7 @@ export function SwipeLabV2Host({
   cameraWidthPx,
   cameraHeightPx,
   irisPxCal = null,
+  qualityBaseline = null,
   windowGeo = null,
   skipFullscreenGate = false,
   onExit,
@@ -75,6 +78,13 @@ export function SwipeLabV2Host({
         cameraWidthPx,
         cameraHeightPx,
         irisPxCal,
+        qualityBaseline?.faceCentreNormX,
+        qualityBaseline?.faceCentreNormY,
+        qualityBaseline?.distanceMm,
+        qualityBaseline?.yawDeg,
+        qualityBaseline?.pitchDeg,
+        qualityBaseline?.eyeBrightness,
+        qualityBaseline?.eyeContrast,
       ].join("|"),
     [
       plane.left,
@@ -88,6 +98,7 @@ export function SwipeLabV2Host({
       cameraWidthPx,
       cameraHeightPx,
       irisPxCal,
+      qualityBaseline,
     ],
   );
 
@@ -105,6 +116,7 @@ export function SwipeLabV2Host({
       cameraWidthPx,
       cameraHeightPx,
       irisPxCal,
+      qualityBaseline,
       windowGeo,
       skipFullscreenGate,
     });
@@ -271,6 +283,15 @@ export function SwipeLabV2Host({
           diag.glanceCheck
             ? `σ ${diag.glanceCheck.sigmaXDeg.toFixed(1)}/${diag.glanceCheck.sigmaYDeg.toFixed(1)}`
             : "σ —",
+          diag.eyeBrightness != null
+            ? `bright ${diag.eyeBrightness.toFixed(0)}`
+            : "bright —",
+          diag.eyeContrast != null
+            ? `contrast ${diag.eyeContrast.toFixed(0)}`
+            : "contrast —",
+          diag.qualityWarning
+            ? `warn ${diag.qualityWarning}`
+            : "warn —",
           diag.lastError ? `err ${diag.lastError}` : "err —",
         ].join(" · ")}
       </pre>

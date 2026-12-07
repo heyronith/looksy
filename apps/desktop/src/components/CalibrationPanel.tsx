@@ -26,6 +26,11 @@ import {
 import { defaultSwipeLabV2Filename } from "../keyboard/swipeLabV2Export";
 import { defaultGlanceLabFilename } from "../keyboard/glanceLabExport";
 import { irisDiameterPx, median as irisMedian } from "../keyboard/glanceLabDistance";
+import {
+  medianSessionQuality,
+  snapshotFromFeatures,
+  type SessionQualitySnapshot,
+} from "../keyboard/sessionQuality";
 import { preferCameraResolution } from "../tracking/cameraResolution";
 import { invoke } from "@tauri-apps/api/core";
 import {
@@ -390,7 +395,10 @@ export function CalibrationPanel({
   const swipeLabV2SessionRef = useRef<SwipeLabV2Session | null>(null);
   const glanceLabSessionRef = useRef<GlanceLabSession | null>(null);
   const glanceIrisPxSamplesRef = useRef<number[]>([]);
+  const glanceQualitySamplesRef = useRef<SessionQualitySnapshot[]>([]);
   const [glanceIrisPxCal, setGlanceIrisPxCal] = useState<number | null>(null);
+  const [sessionQualityBaseline, setSessionQualityBaseline] =
+    useState<SessionQualitySnapshot | null>(null);
   const [glanceCameraSize, setGlanceCameraSize] = useState<{
     width: number;
     height: number;
@@ -925,6 +933,18 @@ export function CalibrationPanel({
       ) {
         const px = irisDiameterPx(point.features, frameWidthPx);
         if (px != null) glanceIrisPxSamplesRef.current.push(px);
+        // Calib-only baseline samples for lighting / head pose (Task 05.6c).
+        if (quick && irisMode === "swipe_lab_v2") {
+          const qBuf = glanceQualitySamplesRef.current;
+          qBuf.push(
+            snapshotFromFeatures({
+              features: point.features,
+              distanceMm: null,
+              eyePatch: point.wet?.eyePatch ?? null,
+            }),
+          );
+          if (qBuf.length > 300) qBuf.shift();
+        }
       }
       if (eyeswipe) {
         // Push straight into the session — do not bounce through React state.
@@ -940,10 +960,19 @@ export function CalibrationPanel({
           features: point.features ?? null,
           frameWidthPx,
         });
+        // Aggregates only — eye crop is never retained past this callback.
+        const quality = swipeLabV2SessionRef.current
+          ? snapshotFromFeatures({
+              features: point.features ?? null,
+              distanceMm: null,
+              eyePatch: point.wet?.eyePatch ?? null,
+            })
+          : null;
         swipeLabV2SessionRef.current?.pushGazePoint({
           ...gazeIn,
           features: point.features ?? null,
           frameWidthPx,
+          quality,
         });
         return;
       }
@@ -1368,6 +1397,27 @@ export function CalibrationPanel({
       const med = irisMedian(glanceIrisPxSamplesRef.current);
       setGlanceIrisPxCal(med);
     }
+    if (options.mode === "swipe_lab_v2") {
+      const medQ = medianSessionQuality(glanceQualitySamplesRef.current);
+      setSessionQualityBaseline(
+        medQ
+          ? {
+              ...medQ,
+              distanceMm: physicalDisplay.viewingDistanceMm,
+            }
+          : {
+              faceCentreNormX: null,
+              faceCentreNormY: null,
+              distanceMm: physicalDisplay.viewingDistanceMm,
+              yawDeg: null,
+              pitchDeg: null,
+              eyeBrightness: null,
+              eyeContrast: null,
+            },
+      );
+    } else {
+      setSessionQualityBaseline(null);
+    }
 
     setEyeswipeMode(options.mode);
     setRunMode("eyeswipe");
@@ -1588,7 +1638,9 @@ export function CalibrationPanel({
           eyeswipeAfterCalibRef.current === "swipe_lab_v2"
         ) {
           glanceIrisPxSamplesRef.current = [];
+          glanceQualitySamplesRef.current = [];
           setGlanceIrisPxCal(null);
+          setSessionQualityBaseline(null);
           const track =
             trackingVideoEl?.srcObject instanceof MediaStream
               ? trackingVideoEl.srcObject.getVideoTracks()[0]
@@ -2677,6 +2729,7 @@ export function CalibrationPanel({
             glanceCameraSize?.height || metrics.cameraHeight || 720
           }
           irisPxCal={glanceIrisPxCal}
+          qualityBaseline={sessionQualityBaseline}
           windowGeo={eyeswipeFrozenWindow}
           onRecalibrate={() => {
             setEyeswipeMode(null);

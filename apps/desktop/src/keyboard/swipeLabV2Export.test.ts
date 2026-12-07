@@ -8,6 +8,7 @@ import {
   type SwipeLabV2Bundle,
 } from "./swipeLabV2Export";
 import { computeGlanceCheckStats } from "./swipeLabV2Noise";
+import { sessionQualityExportIsNumbersOnly } from "./sessionQuality";
 
 function sampleBundle(withTraces: boolean): SwipeLabV2Bundle {
   const words = [
@@ -83,6 +84,43 @@ function sampleBundle(withTraces: boolean): SwipeLabV2Bundle {
         distanceLiveMm: 548,
         distanceBaselineMm: 550,
         outcome: "pass",
+        quality: {
+          baseline: {
+            faceCentreNormX: 0.5,
+            faceCentreNormY: 0.5,
+            distanceMm: 550,
+            yawDeg: 0,
+            pitchDeg: 0,
+            eyeBrightness: 90,
+            eyeContrast: 25,
+          },
+          live: {
+            faceCentreNormX: 0.51,
+            faceCentreNormY: 0.5,
+            distanceMm: 548,
+            yawDeg: 0.5,
+            pitchDeg: -0.2,
+            eyeBrightness: 88,
+            eyeContrast: 24,
+          },
+          drift: {
+            distanceChangeFrac: 2 / 550,
+            faceCentreMoveFrac: 0.01,
+            yawChangeDeg: 0.5,
+            pitchChangeDeg: 0.2,
+            eyeBrightness: 88,
+            eyeContrast: 24,
+          },
+          warning: null,
+          warningMessage: null,
+          thresholds: {
+            distanceChangeFrac: 0.06,
+            faceCentreMoveFrac: 0.04,
+            yawPitchChangeDeg: 5,
+            eyeBrightnessMin: 45,
+            eyeContrastMin: 12,
+          },
+        },
       },
     ],
     practiceWordCount: 3,
@@ -103,7 +141,7 @@ function sampleBundle(withTraces: boolean): SwipeLabV2Bundle {
   };
 }
 
-describe("swipe lab v2 export (05.6b)", () => {
+describe("swipe lab v2 export (05.6b / 05.6c)", () => {
   it("aggregate export passes the guard and omits traces when off", () => {
     const payload = buildSwipeLabV2Export({
       bundle: sampleBundle(true),
@@ -111,9 +149,15 @@ describe("swipe lab v2 export (05.6b)", () => {
     });
     expect(payload.experiment.traces).toBeUndefined();
     expect(payload.experiment.gateAttempts).toHaveLength(1);
+    expect(
+      sessionQualityExportIsNumbersOnly(
+        payload.experiment.gateAttempts[0]!.quality,
+      ),
+    ).toBe(true);
     const json = swipeLabV2ExportJson(payload);
     expect(swipeLabV2PassesAggregateGuard(json)).toBe(true);
     expect(json).not.toMatch(/"points"/);
+    expect(json).toMatch(/"eyeBrightness"/);
   });
 
   it("opt-in export succeeds and contains only allowed trace fields", () => {

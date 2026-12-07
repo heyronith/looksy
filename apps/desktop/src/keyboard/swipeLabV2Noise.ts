@@ -5,6 +5,7 @@
  */
 
 import { computeDxDyNoiseStats } from "./glanceLabStats";
+import type { SessionQualityExport } from "./sessionQuality";
 
 /** Gate fails when median Euclidean glance error exceeds this. */
 export const SWIPE_LAB_V2_GATE_MEDIAN_DEG = 2.6;
@@ -46,6 +47,8 @@ export type GateAttemptRecord = {
   distanceLiveMm: number | null;
   distanceBaselineMm: number;
   outcome: GateAttemptOutcome;
+  /** Lighting + head-drift aggregates only (Task 05.6c). */
+  quality: SessionQualityExport | null;
 };
 
 /** Aggregate 12-letter glance-check samples into σ / bias / gate. */

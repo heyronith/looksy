@@ -170,8 +170,8 @@ export function buildSwipeLabV2Export(options: {
         options.includeTraces && experiment.traces?.length,
       ),
       note: options.includeTraces
-        ? "Swipe-lab v2 aggregate metrics plus opt-in keyboard-degree swipe traces (tMs/xDeg/yDeg + target). No camera frames, face mesh, eye crops, or head pose."
-        : "Aggregate-only swipe-lab v2 metrics (Task 05.6).",
+        ? "Swipe-lab v2 aggregate metrics plus opt-in keyboard-degree swipe traces (tMs/xDeg/yDeg + target). Session-quality lighting/drift are scalar aggregates only. No camera frames, face mesh, or eye crops."
+        : "Aggregate-only swipe-lab v2 metrics (Task 05.6 / 05.6c).",
     },
     experiment,
   };

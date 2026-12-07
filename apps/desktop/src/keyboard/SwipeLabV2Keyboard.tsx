@@ -27,6 +27,7 @@ type Props = {
     distanceLiveMm: number | null;
     distanceBaselineMm: number;
     samplesPerLetter: number[];
+    qualityWarning: string | null;
   } | null;
   heatMapGlows: HeatmapKeyGlow[];
   showGazeDot: boolean;
@@ -122,7 +123,12 @@ export function SwipeLabV2Keyboard({
               `bias dx/dy    ${gateDetails.biasDxDeg.toFixed(2)}° / ${gateDetails.biasDyDeg.toFixed(2)}°`,
               `distance      live ${gateDetails.distanceLiveMm != null ? `${gateDetails.distanceLiveMm.toFixed(0)} mm` : "—"} · baseline ${gateDetails.distanceBaselineMm.toFixed(0)} mm`,
               `samples/letter ${gateDetails.samplesPerLetter.join(", ") || "—"}`,
-            ].join("\n")}
+              gateDetails.qualityWarning
+                ? `quality      ${gateDetails.qualityWarning}`
+                : null,
+            ]
+              .filter(Boolean)
+              .join("\n")}
           </pre>
         ) : null}
         <div style={{ display: "flex", gap: 12 }}>
