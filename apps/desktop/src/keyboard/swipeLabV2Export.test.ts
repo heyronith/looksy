@@ -76,6 +76,8 @@ function sampleBundle(withTraces: boolean): SwipeLabV2Bundle {
     appGitSha: "test",
     camera: { widthPx: 1920, heightPx: 1080, frameRate: 30 },
     cropReadback: true,
+    keyboardWidthMode: "pct60",
+    keyPitchDeg: 2.16,
     glanceCheck: computeGlanceCheckStats([
       { dxDeg: 0.5, dyDeg: -0.2, windowSampleCount: 8 },
       { dxDeg: 0.4, dyDeg: -0.1, windowSampleCount: 9 },
@@ -274,6 +276,8 @@ describe("swipe lab v2 export guard (05.6d)", () => {
     expect(payload.experiment.gateAttempts[0]!.quality).not.toBeNull();
     expect(payload.experiment.gateAttempts[0]!.statsGeometric).not.toBeNull();
     expect(payload.experiment.cropReadback).toBe(true);
+    expect(payload.experiment.keyboardWidthMode).toBe("pct60");
+    expect(payload.experiment.keyPitchDeg).toBeCloseTo(2.16, 5);
     expect(payload.experiment.camera.frameRate).toBe(30);
     expect(payload.experiment.glanceCheckGeometric?.medianErrDeg).not.toBeNull();
     expect(payload.experiment.medianSampleIntervalMs).toBe(34);

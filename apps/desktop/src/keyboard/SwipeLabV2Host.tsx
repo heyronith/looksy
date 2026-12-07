@@ -20,6 +20,7 @@ import {
   swipeLabV2ExportJson,
 } from "./swipeLabV2Export";
 import type { SessionQualitySnapshot } from "./sessionQuality";
+import type { GlanceLabWidthMode } from "./glanceLabLayout";
 
 type Props = {
   plane: PlaneBounds;
@@ -34,6 +35,8 @@ type Props = {
   cropReadback?: boolean;
   cameraFrameRate?: number | null;
   geometricRefitMatrix?: number[] | null;
+  /** Glance-lab keyboard width; default `pct60` (Task 05.6g). */
+  keyboardWidthMode?: GlanceLabWidthMode;
   windowGeo?: WindowGeometrySnapshot | null;
   skipFullscreenGate?: boolean;
   onExit: () => void;
@@ -54,6 +57,7 @@ export function SwipeLabV2Host({
   cropReadback = true,
   cameraFrameRate = null,
   geometricRefitMatrix = null,
+  keyboardWidthMode = "pct60",
   windowGeo = null,
   skipFullscreenGate = false,
   onExit,
@@ -86,6 +90,7 @@ export function SwipeLabV2Host({
         cropReadback,
         cameraFrameRate,
         geometricRefitMatrix?.join(","),
+        keyboardWidthMode,
         qualityBaseline?.faceCentreNormX,
         qualityBaseline?.faceCentreNormY,
         qualityBaseline?.distanceMm,
@@ -109,6 +114,7 @@ export function SwipeLabV2Host({
       cropReadback,
       cameraFrameRate,
       geometricRefitMatrix,
+      keyboardWidthMode,
       qualityBaseline,
     ],
   );
@@ -131,6 +137,7 @@ export function SwipeLabV2Host({
       cropReadback,
       cameraFrameRate,
       geometricRefitMatrix,
+      keyboardWidthMode,
       windowGeo,
       skipFullscreenGate,
     });

@@ -59,6 +59,10 @@ export type SwipeLabV2Bundle = {
   };
   /** Crop-only eye-region readback A/B choice (Task 05.6f). */
   cropReadback: boolean;
+  /** Glance-lab keyboard width mode (Task 05.6g): `pct60` or `full`. */
+  keyboardWidthMode: "full" | "pct60";
+  /** Mean adjacent-letter key pitch in degrees for the chosen geometry. */
+  keyPitchDeg: number;
   glanceCheck: GlanceCheckStats;
   /** Parallel geometric-gaze gate aggregates (Task 05.6f); not used for typing. */
   glanceCheckGeometric: GlanceCheckStats | null;
@@ -225,6 +229,8 @@ const KEYS = {
     "appGitSha",
     "camera",
     "cropReadback",
+    "keyboardWidthMode",
+    "keyPitchDeg",
     "glanceCheck",
     "glanceCheckGeometric",
     "gateAttempts",
@@ -731,10 +737,20 @@ export function swipeLabV2ExportIsAllowed(
     "scoredWordCount",
     "medianSampleIntervalMs",
     "cropReadback",
+    "keyboardWidthMode",
+    "keyPitchDeg",
   ] as const) {
     if (!(k in exp)) continue;
     const bad = checkScalar(exp[k], `experiment.${k}`);
     if (bad) return bad;
+  }
+  if ("keyboardWidthMode" in exp && exp.keyboardWidthMode != null) {
+    if (
+      exp.keyboardWidthMode !== "pct60" &&
+      exp.keyboardWidthMode !== "full"
+    ) {
+      return fail("experiment.keyboardWidthMode");
+    }
   }
   if ("camera" in exp) {
     if (!isPlainObject(exp.camera)) return fail("experiment.camera");

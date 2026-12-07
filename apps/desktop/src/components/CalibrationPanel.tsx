@@ -20,6 +20,7 @@ import { swipeLabFullscreenGate } from "../keyboard/swipeLabSession";
 import type { SwipeLabV2Session } from "../keyboard/swipeLabV2Session";
 import type { GlanceLabSession } from "../keyboard/glanceLabSession";
 import { glanceLabFullscreenGate } from "../keyboard/glanceLabSession";
+import type { GlanceLabWidthMode } from "../keyboard/glanceLabLayout";
 import {
   defaultSwipeLabFilename,
 } from "../keyboard/swipeLabExport";
@@ -404,6 +405,9 @@ export function CalibrationPanel({
   /** Swipe-lab v2 crop-readback A/B (Task 05.6f); default on. */
   const [swipeLabV2CropReadback, setSwipeLabV2CropReadback] = useState(true);
   const swipeLabV2CropReadbackRef = useRef(true);
+  /** Swipe-lab v2 keyboard width (Task 05.6g); default 60%. */
+  const [swipeLabV2KeyboardWidthMode, setSwipeLabV2KeyboardWidthMode] =
+    useState<GlanceLabWidthMode>("pct60");
   const [cameraTrackFrameRate, setCameraTrackFrameRate] = useState<
     number | null
   >(null);
@@ -2462,6 +2466,30 @@ export function CalibrationPanel({
           />
           Crop readback (on/off)
         </label>
+        <label
+          style={{
+            display: "inline-flex",
+            alignItems: "center",
+            gap: 6,
+            fontSize: 12,
+            opacity: 0.85,
+          }}
+        >
+          Keyboard width:
+          <select
+            value={swipeLabV2KeyboardWidthMode}
+            disabled={active || engineBenchRunning}
+            onChange={(e) => {
+              const mode =
+                e.target.value === "full" ? "full" : "pct60";
+              setSwipeLabV2KeyboardWidthMode(mode);
+            }}
+            aria-label="Keyboard width: 60% / full"
+          >
+            <option value="pct60">60%</option>
+            <option value="full">full</option>
+          </select>
+        </label>
         <button
           type="button"
           className="ghost-btn"
@@ -2786,6 +2814,7 @@ export function CalibrationPanel({
           geometricRefitMatrix={
             wetSpikeSession.bundle?.geometricRefitMatrix ?? null
           }
+          keyboardWidthMode={swipeLabV2KeyboardWidthMode}
           windowGeo={eyeswipeFrozenWindow}
           onRecalibrate={() => {
             setEyeswipeMode(null);

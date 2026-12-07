@@ -1,6 +1,6 @@
 /**
- * Swipe lab v2 session (Task 05.6): Mac 60% glance layout, 12-letter glance
- * gate, measured-noise dual decode, optional heat-map A/B.
+ * Swipe lab v2 session (Task 05.6): Mac glance layout (60% or full width),
+ * 12-letter glance gate, measured-noise dual decode, optional heat-map A/B.
  */
 
 import { DecoderClient } from "../decoder/decoderClient";
@@ -20,6 +20,7 @@ import {
   glanceLabGeometryForSwipeRegions,
   glanceLabKeyCentresDeg,
   type GlanceLabGeometryPx,
+  type GlanceLabWidthMode,
 } from "./glanceLabLayout";
 import {
   GLANCE_LAB_TIMING,
@@ -181,6 +182,8 @@ export class SwipeLabV2Session {
   private readonly cropReadback: boolean;
   private readonly cameraFrameRate: number | null;
   private readonly geometricRefitMatrix: number[] | null;
+  /** Glance-lab width mode (Task 05.6g); default 60%. */
+  private readonly keyboardWidthMode: GlanceLabWidthMode;
   private readonly qualityBaseline: SessionQualitySnapshot;
   private liveQuality: SessionQualitySnapshot | null = null;
   private qualityWarning: SessionQualityWarning | null = null;
@@ -262,6 +265,8 @@ export class SwipeLabV2Session {
     cropReadback?: boolean;
     cameraFrameRate?: number | null;
     geometricRefitMatrix?: number[] | null;
+    /** Keyboard width: glance-lab `pct60` (default) or `full`. */
+    keyboardWidthMode?: GlanceLabWidthMode;
     windowGeo?: WindowGeometrySnapshot | null;
     skipFullscreenGate?: boolean;
     skipGlanceCheck?: boolean;
@@ -285,13 +290,14 @@ export class SwipeLabV2Session {
     this.cropReadback = options.cropReadback ?? true;
     this.cameraFrameRate = options.cameraFrameRate ?? null;
     this.geometricRefitMatrix = options.geometricRefitMatrix ?? null;
+    this.keyboardWidthMode = options.keyboardWidthMode ?? "pct60";
     if (this.cameraFrameRate != null) {
       console.info(
-        `[swipe-lab-v2] camera track frameRate=${this.cameraFrameRate} · cropReadback=${this.cropReadback}`,
+        `[swipe-lab-v2] camera track frameRate=${this.cameraFrameRate} · cropReadback=${this.cropReadback} · keyboardWidth=${this.keyboardWidthMode}`,
       );
     } else {
       console.info(
-        `[swipe-lab-v2] camera track frameRate=(unreported) · cropReadback=${this.cropReadback}`,
+        `[swipe-lab-v2] camera track frameRate=(unreported) · cropReadback=${this.cropReadback} · keyboardWidth=${this.keyboardWidthMode}`,
       );
     }
     const qb = options.qualityBaseline;
@@ -314,7 +320,7 @@ export class SwipeLabV2Session {
     this.geo = computeGlanceLabGeometryPx(
       this.localPlane.width,
       this.localPlane.height,
-      "pct60",
+      this.keyboardWidthMode,
     );
     this.regionGeo = glanceLabGeometryForSwipeRegions(
       this.geo,
@@ -1115,6 +1121,8 @@ export class SwipeLabV2Session {
         frameRate: this.cameraFrameRate,
       },
       cropReadback: this.cropReadback,
+      keyboardWidthMode: this.keyboardWidthMode,
+      keyPitchDeg: glanceLabKeyPitchDeg(this.keysDeg),
       glanceCheck:
         this.glanceStats ??
         computeGlanceCheckStats([]),
