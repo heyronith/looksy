@@ -57,5 +57,9 @@ export default defineConfig({
   test: {
     environment: "node",
     include: ["src/**/*.test.ts"],
+    // React Host identity tests use happy-dom via file pragma.
+    environmentMatchGlobs: [
+      ["**/EyeSwipeHost*.test.ts", "happy-dom"],
+    ],
   },
 });

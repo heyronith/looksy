@@ -160,6 +160,7 @@ function fixtureBundle(): WebEyeTrackSpikeBundle {
     lastErrorMessage: null,
     wetAffineMatrix: [1, 0, 0.01, 0, 1, -0.02],
     wetRefitMatrix: [1, 0, 0, 0, 1, 0],
+    geometricRefitMatrix: [1, 0, 0, 0, 1, 0],
     wetRefitDroppedIds: [],
     refitMethod: "ls_all",
     memory: {
