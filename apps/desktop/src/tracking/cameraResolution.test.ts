@@ -28,12 +28,17 @@ describe("glance lab camera resolution (05.5)", () => {
     expect(applyConstraints.mock.calls[0]![0]).toEqual({
       width: { ideal: GLANCE_LAB_CAMERA_PRIMARY.width },
       height: { ideal: GLANCE_LAB_CAMERA_PRIMARY.height },
+      frameRate: { ideal: 30, min: 24 },
     });
     expect(applyConstraints.mock.calls[1]![0]).toEqual({
       width: { ideal: GLANCE_LAB_CAMERA_FALLBACK.width },
       height: { ideal: GLANCE_LAB_CAMERA_FALLBACK.height },
+      frameRate: { ideal: 30, min: 24 },
     });
-    expect(res).toEqual(GLANCE_LAB_CAMERA_FALLBACK);
+    expect(res).toEqual({
+      ...GLANCE_LAB_CAMERA_FALLBACK,
+      frameRate: null,
+    });
     expect(logs.some((l) => l.includes("1280×720"))).toBe(true);
     expect(logs.some((l) => l.includes("camera resolution"))).toBe(true);
   });

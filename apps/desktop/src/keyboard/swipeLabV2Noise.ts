@@ -44,6 +44,8 @@ export type GateAttemptOutcome =
 export type GateAttemptRecord = {
   atMs: number;
   stats: GlanceCheckStats;
+  /** Parallel geometric method aggregates (Task 05.6f). */
+  statsGeometric: GlanceCheckStats | null;
   distanceLiveMm: number | null;
   distanceBaselineMm: number;
   outcome: GateAttemptOutcome;

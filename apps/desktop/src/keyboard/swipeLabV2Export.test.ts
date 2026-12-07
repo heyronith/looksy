@@ -74,10 +74,14 @@ function sampleBundle(withTraces: boolean): SwipeLabV2Bundle {
     task: "05.6",
     createdAtMs: 1,
     appGitSha: "test",
-    camera: { widthPx: 1920, heightPx: 1080 },
+    camera: { widthPx: 1920, heightPx: 1080, frameRate: 30 },
+    cropReadback: true,
     glanceCheck: computeGlanceCheckStats([
       { dxDeg: 0.5, dyDeg: -0.2, windowSampleCount: 8 },
       { dxDeg: 0.4, dyDeg: -0.1, windowSampleCount: 9 },
+    ]),
+    glanceCheckGeometric: computeGlanceCheckStats([
+      { dxDeg: 1.2, dyDeg: -0.8, windowSampleCount: 7 },
     ]),
     medianSampleIntervalMs: 34,
     gateAttempts: [
@@ -85,6 +89,9 @@ function sampleBundle(withTraces: boolean): SwipeLabV2Bundle {
         atMs: 1,
         stats: computeGlanceCheckStats([
           { dxDeg: 0.5, dyDeg: -0.2, windowSampleCount: 8 },
+        ]),
+        statsGeometric: computeGlanceCheckStats([
+          { dxDeg: 1.2, dyDeg: -0.8, windowSampleCount: 7 },
         ]),
         distanceLiveMm: 548,
         distanceBaselineMm: 550,
@@ -258,13 +265,17 @@ describe("swipe lab v2 export guard (05.6d)", () => {
     });
   });
 
-  it("passes a real session export including session-quality and rate fields", () => {
+  it("passes a real session export including session-quality, rate, crop, and geometric gate", () => {
     const payload = buildSwipeLabV2Export({
       bundle: sampleBundle(true),
       includeTraces: true,
     });
     expect(swipeLabV2ExportIsAllowed(payload)).toEqual({ ok: true });
     expect(payload.experiment.gateAttempts[0]!.quality).not.toBeNull();
+    expect(payload.experiment.gateAttempts[0]!.statsGeometric).not.toBeNull();
+    expect(payload.experiment.cropReadback).toBe(true);
+    expect(payload.experiment.camera.frameRate).toBe(30);
+    expect(payload.experiment.glanceCheckGeometric?.medianErrDeg).not.toBeNull();
     expect(payload.experiment.medianSampleIntervalMs).toBe(34);
     expect(payload.experiment.words[0]!.medianSampleIntervalMs).toBe(33);
     expect(payload.experiment.words[0]!.invalidReason).toBeNull();

@@ -51,8 +51,17 @@ export type SwipeLabV2Bundle = {
   task: "05.6";
   createdAtMs: number;
   appGitSha: string;
-  camera: { widthPx: number; heightPx: number };
+  camera: {
+    widthPx: number;
+    heightPx: number;
+    /** Track-reported frameRate when known (Task 05.6f). */
+    frameRate: number | null;
+  };
+  /** Crop-only eye-region readback A/B choice (Task 05.6f). */
+  cropReadback: boolean;
   glanceCheck: GlanceCheckStats;
+  /** Parallel geometric-gaze gate aggregates (Task 05.6f); not used for typing. */
+  glanceCheckGeometric: GlanceCheckStats | null;
   /** Every gate attempt (pass / fail + user choice). */
   gateAttempts: GateAttemptRecord[];
   practiceWordCount: number;
@@ -215,7 +224,9 @@ const KEYS = {
     "createdAtMs",
     "appGitSha",
     "camera",
+    "cropReadback",
     "glanceCheck",
+    "glanceCheckGeometric",
     "gateAttempts",
     "practiceWordCount",
     "scoredWordCount",
@@ -224,7 +235,7 @@ const KEYS = {
     "totals",
     "traces",
   ] as const,
-  camera: ["widthPx", "heightPx"] as const,
+  camera: ["widthPx", "heightPx", "frameRate"] as const,
   glanceCheck: [
     "n",
     "medianErrDeg",
@@ -239,6 +250,7 @@ const KEYS = {
   gateAttempt: [
     "atMs",
     "stats",
+    "statsGeometric",
     "distanceLiveMm",
     "distanceBaselineMm",
     "outcome",
@@ -502,6 +514,13 @@ function checkGateAttempt(
     const bad = checkGlanceCheck(value.stats, `${path}.stats`);
     if (bad) return bad;
   }
+  if ("statsGeometric" in value && value.statsGeometric != null) {
+    const bad = checkGlanceCheck(
+      value.statsGeometric,
+      `${path}.statsGeometric`,
+    );
+    if (bad) return bad;
+  }
   if ("quality" in value) {
     const bad = checkQuality(value.quality, `${path}.quality`);
     if (bad) return bad;
@@ -711,6 +730,7 @@ export function swipeLabV2ExportIsAllowed(
     "practiceWordCount",
     "scoredWordCount",
     "medianSampleIntervalMs",
+    "cropReadback",
   ] as const) {
     if (!(k in exp)) continue;
     const bad = checkScalar(exp[k], `experiment.${k}`);
@@ -728,6 +748,13 @@ export function swipeLabV2ExportIsAllowed(
   }
   if ("glanceCheck" in exp) {
     const bad = checkGlanceCheck(exp.glanceCheck, "experiment.glanceCheck");
+    if (bad) return bad;
+  }
+  if ("glanceCheckGeometric" in exp && exp.glanceCheckGeometric != null) {
+    const bad = checkGlanceCheck(
+      exp.glanceCheckGeometric,
+      "experiment.glanceCheckGeometric",
+    );
     if (bad) return bad;
   }
   if ("gateAttempts" in exp) {

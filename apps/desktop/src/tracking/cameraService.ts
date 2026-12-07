@@ -12,6 +12,11 @@ export type CameraStartOptions = {
   width?: number;
   height?: number;
   /**
+   * Preferred capture rate (Task 05.6f). Default ideal 30 / min 24.
+   * Pass `false` to omit the constraint.
+   */
+  frameRate?: { ideal: number; min: number } | false;
+  /**
    * Optional generation token from TrackingController.
    * If the token is stale when getUserMedia resolves, the stream is stopped immediately.
    */
@@ -22,6 +27,12 @@ export type CameraStartOptions = {
    */
   onTrackEnded?: CameraTrackEndedHandler;
 };
+
+/** Default webcam rate request (Task 05.6f). */
+export const CAMERA_FRAME_RATE_CONSTRAINT = {
+  ideal: 30,
+  min: 24,
+} as const;
 
 function stopStream(stream: MediaStream | null | undefined): void {
   if (!stream) return;
@@ -86,12 +97,19 @@ export class CameraService {
     const stillCurrent = () =>
       this.startEpoch === epoch && (options.isCurrent ? options.isCurrent() : true);
 
+    const frameRate =
+      options.frameRate === false
+        ? undefined
+        : (options.frameRate ?? CAMERA_FRAME_RATE_CONSTRAINT);
     const constraints: MediaStreamConstraints = {
       audio: false,
       video: {
         deviceId: options.deviceId ? { exact: options.deviceId } : undefined,
         width: { ideal: options.width ?? 1280 },
         height: { ideal: options.height ?? 720 },
+        ...(frameRate
+          ? { frameRate: { ideal: frameRate.ideal, min: frameRate.min } }
+          : {}),
         facingMode: options.deviceId ? undefined : "user",
       },
     };
@@ -164,8 +182,19 @@ export class CameraService {
 
     this.attachTrackEnded(videoTrack, epoch, options.onTrackEnded ?? null);
 
-    const width = video.videoWidth || videoTrack.getSettings().width || 0;
-    const height = video.videoHeight || videoTrack.getSettings().height || 0;
+    const settings = videoTrack.getSettings();
+    const width = video.videoWidth || settings.width || 0;
+    const height = video.videoHeight || settings.height || 0;
+    const reportedFps = settings.frameRate;
+    if (reportedFps != null && Number.isFinite(reportedFps)) {
+      console.info(
+        `[camera] track settings frameRate=${reportedFps} (${width}×${height})`,
+      );
+    } else {
+      console.info(
+        `[camera] track settings frameRate=(unreported) (${width}×${height})`,
+      );
+    }
     return { width, height, epoch };
   }
 

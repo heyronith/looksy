@@ -28,6 +28,11 @@ type Props = {
     distanceBaselineMm: number;
     samplesPerLetter: number[];
     qualityWarning: string | null;
+    geometricMedianErrDeg: number | null;
+    geometricSigmaXDeg: number | null;
+    geometricSigmaYDeg: number | null;
+    geometricBiasDxDeg: number | null;
+    geometricBiasDyDeg: number | null;
   } | null;
   heatMapGlows: HeatmapKeyGlow[];
   showGazeDot: boolean;
@@ -123,6 +128,9 @@ export function SwipeLabV2Keyboard({
               `bias dx/dy    ${gateDetails.biasDxDeg.toFixed(2)}° / ${gateDetails.biasDyDeg.toFixed(2)}°`,
               `distance      live ${gateDetails.distanceLiveMm != null ? `${gateDetails.distanceLiveMm.toFixed(0)} mm` : "—"} · baseline ${gateDetails.distanceBaselineMm.toFixed(0)} mm`,
               `samples/letter ${gateDetails.samplesPerLetter.join(", ") || "—"}`,
+              gateDetails.geometricMedianErrDeg != null
+                ? `geometric    median ${gateDetails.geometricMedianErrDeg.toFixed(2)}° · σ ${gateDetails.geometricSigmaXDeg?.toFixed(2) ?? "—"}/${gateDetails.geometricSigmaYDeg?.toFixed(2) ?? "—"} · bias ${gateDetails.geometricBiasDxDeg?.toFixed(2) ?? "—"}/${gateDetails.geometricBiasDyDeg?.toFixed(2) ?? "—"}`
+                : null,
               gateDetails.qualityWarning
                 ? `quality      ${gateDetails.qualityWarning}`
                 : null,

@@ -33,6 +33,10 @@ import {
   resolveAngularCtx,
 } from "./pxToDegrees";
 import {
+  applyGeometricRefit,
+  estimateGeometricPlaneNorm,
+} from "./geometricGaze";
+import {
   decodeSwipeLabV2Dual,
   identitySelfcalBias,
   type SelfcalBiasState,
@@ -89,6 +93,8 @@ export type SwipeLabV2GazeIn = {
   facePresent: boolean;
   features?: FaceFeaturesV1 | null;
   frameWidthPx?: number;
+  /** Unique camera frames in the last ~1 s (Task 05.6f). */
+  cameraFps?: number | null;
   /** Aggregate-only lighting/pose snapshot (no crops). */
   quality?: SessionQualitySnapshot | null;
 };
@@ -121,6 +127,11 @@ export type SwipeLabV2UiState = {
     distanceBaselineMm: number;
     samplesPerLetter: number[];
     qualityWarning: string | null;
+    geometricMedianErrDeg: number | null;
+    geometricSigmaXDeg: number | null;
+    geometricSigmaYDeg: number | null;
+    geometricBiasDxDeg: number | null;
+    geometricBiasDyDeg: number | null;
   } | null;
   heatMapOn: boolean;
   heatMapGlows: HeatmapKeyGlow[];
@@ -132,11 +143,13 @@ export type SwipeLabV2UiState = {
     decoderReady: boolean;
     decodeInFlight: boolean;
     samplesPerSecond: number;
+    cameraFps: number | null;
     facePresent: boolean;
     distanceMm: number | null;
     cameraWidthPx: number;
     cameraHeightPx: number;
     glanceCheck: GlanceCheckStats | null;
+    glanceCheckGeometric: GlanceCheckStats | null;
     regionPhase: string;
     lastError: string | null;
     qualityWarning: string | null;
@@ -165,15 +178,21 @@ export class SwipeLabV2Session {
   private readonly cameraHeightPx: number;
   private readonly fullscreenOk: boolean;
   private readonly irisPxCal: number | null;
+  private readonly cropReadback: boolean;
+  private readonly cameraFrameRate: number | null;
+  private readonly geometricRefitMatrix: number[] | null;
   private readonly qualityBaseline: SessionQualitySnapshot;
   private liveQuality: SessionQualitySnapshot | null = null;
   private qualityWarning: SessionQualityWarning | null = null;
+  private lastCameraFps: number | null = null;
 
   private phase: SwipeLabV2Phase = "glance_check";
   private glanceCheckIndex = 0;
   private glanceCheckOnsetMs: number | null = null;
   private glanceSamples: GlanceCheckSample[] = [];
+  private glanceGeoSamples: GlanceCheckSample[] = [];
   private glanceStats: GlanceCheckStats | null = null;
+  private glanceStatsGeometric: GlanceCheckStats | null = null;
   private gateAttempts: GateAttemptRecord[] = [];
   private pendingGateFail: GlanceCheckStats | null = null;
   private wordIndex = 0;
@@ -184,6 +203,8 @@ export class SwipeLabV2Session {
   /** null = follow A/B schedule; boolean = H-key override. */
   private heatMapOverride: boolean | null = null;
   private statusLine: string | null = null;
+  /** Status without trailing cam/gaze rate suffix (Task 05.6f). */
+  private statusCore: string | null = null;
   private gazePx: { x: number; y: number } | null = null;
   private heatMapGlows: HeatmapKeyGlow[] = [];
   private lastFacePresent = false;
@@ -238,6 +259,9 @@ export class SwipeLabV2Session {
     cameraHeightPx: number;
     irisPxCal?: number | null;
     qualityBaseline?: SessionQualitySnapshot | null;
+    cropReadback?: boolean;
+    cameraFrameRate?: number | null;
+    geometricRefitMatrix?: number[] | null;
     windowGeo?: WindowGeometrySnapshot | null;
     skipFullscreenGate?: boolean;
     skipGlanceCheck?: boolean;
@@ -258,6 +282,18 @@ export class SwipeLabV2Session {
     this.cameraWidthPx = options.cameraWidthPx;
     this.cameraHeightPx = options.cameraHeightPx;
     this.irisPxCal = options.irisPxCal ?? null;
+    this.cropReadback = options.cropReadback ?? true;
+    this.cameraFrameRate = options.cameraFrameRate ?? null;
+    this.geometricRefitMatrix = options.geometricRefitMatrix ?? null;
+    if (this.cameraFrameRate != null) {
+      console.info(
+        `[swipe-lab-v2] camera track frameRate=${this.cameraFrameRate} · cropReadback=${this.cropReadback}`,
+      );
+    } else {
+      console.info(
+        `[swipe-lab-v2] camera track frameRate=(unreported) · cropReadback=${this.cropReadback}`,
+      );
+    }
     const qb = options.qualityBaseline;
     this.qualityBaseline = {
       faceCentreNormX: qb?.faceCentreNormX ?? null,
@@ -421,6 +457,9 @@ export class SwipeLabV2Session {
     this.gateAttempts.push({
       atMs: Date.now(),
       stats: structuredClone(stats),
+      statsGeometric: this.glanceStatsGeometric
+        ? structuredClone(this.glanceStatsGeometric)
+        : null,
       distanceLiveMm: this.distance.getSnapshot().lastDistanceMm,
       distanceBaselineMm: this.physical.viewingDistanceMm,
       outcome,
@@ -500,6 +539,9 @@ export class SwipeLabV2Session {
     this.sampleTimesMs.push(point.tMs);
     if (this.sampleTimesMs.length > 120) this.sampleTimesMs.shift();
     this.lastFacePresent = point.facePresent;
+    if (point.cameraFps != null && Number.isFinite(point.cameraFps)) {
+      this.lastCameraFps = point.cameraFps;
+    }
 
     const frameW =
       point.frameWidthPx != null && point.frameWidthPx > 0
@@ -542,7 +584,7 @@ export class SwipeLabV2Session {
     );
 
     if (this.phase === "glance_check") {
-      this.processGlanceCheck(point.tMs, deg.x_deg, deg.y_deg);
+      this.processGlanceCheck(point.tMs, deg.x_deg, deg.y_deg, point);
       this.markDirty();
       return;
     }
@@ -599,6 +641,7 @@ export class SwipeLabV2Session {
     tMs: number,
     xDeg: number,
     yDeg: number,
+    point: SwipeLabV2GazeIn,
   ): void {
     const letters = SWIPE_LAB_V2_GLANCE_CHECK_LETTERS;
     if (this.glanceCheckIndex >= letters.length) {
@@ -607,13 +650,29 @@ export class SwipeLabV2Session {
     }
     if (this.glanceCheckOnsetMs == null) {
       this.glanceCheckOnsetMs = tMs;
-      this.statusLine = `Glance check ${this.glanceCheckIndex + 1}/${letters.length}`;
+      this.statusLine = this.rateStatus(
+        `Glance check ${this.glanceCheckIndex + 1}/${letters.length}`,
+      );
       return;
     }
     // Buffer samples for the typing window relative to onset.
     if (!this.glanceSampleBuf) this.glanceSampleBuf = [];
     this.glanceSampleBuf.push({ tMs, xDeg, yDeg });
     if (this.glanceSampleBuf.length > 200) this.glanceSampleBuf.shift();
+
+    // Parallel geometric gaze sample (not used for typing / gate pass).
+    const geoDeg = this.geometricDegrees(point);
+    if (geoDeg) {
+      if (!this.glanceGeoSampleBuf) this.glanceGeoSampleBuf = [];
+      this.glanceGeoSampleBuf.push({
+        tMs,
+        xDeg: geoDeg.x_deg,
+        yDeg: geoDeg.y_deg,
+      });
+      if (this.glanceGeoSampleBuf.length > 200) {
+        this.glanceGeoSampleBuf.shift();
+      }
+    }
 
     if (tMs - this.glanceCheckOnsetMs < GLANCE_LAB_TIMING.typingHighlightMs) {
       return;
@@ -639,9 +698,30 @@ export class SwipeLabV2Session {
         windowSampleCount: inWin.length,
       });
     }
+    if (this.glanceGeoSampleBuf?.length && key) {
+      const geoGlance = medianSmoothedGlance({
+        samples: this.glanceGeoSampleBuf,
+        onsetMs,
+        block: "typing",
+      });
+      const geoInWin = samplesInGlanceWindow({
+        samples: this.glanceGeoSampleBuf,
+        onsetMs,
+        windowStartMs: GLANCE_LAB_TIMING.typingWindowStartMs,
+        windowEndMs: GLANCE_LAB_TIMING.typingWindowEndMs,
+      });
+      if (geoGlance) {
+        this.glanceGeoSamples.push({
+          dxDeg: geoGlance.xDeg - key.x_deg,
+          dyDeg: geoGlance.yDeg - key.y_deg,
+          windowSampleCount: geoInWin.length,
+        });
+      }
+    }
     this.glanceCheckIndex += 1;
     this.glanceCheckOnsetMs = null;
     this.glanceSampleBuf = [];
+    this.glanceGeoSampleBuf = [];
     if (this.glanceCheckIndex >= letters.length) {
       this.finishGlanceCheck();
     }
@@ -649,13 +729,69 @@ export class SwipeLabV2Session {
 
   private glanceSampleBuf: Array<{ tMs: number; xDeg: number; yDeg: number }> =
     [];
+  private glanceGeoSampleBuf: Array<{
+    tMs: number;
+    xDeg: number;
+    yDeg: number;
+  }> = [];
+
+  private geometricDegrees(
+    point: SwipeLabV2GazeIn,
+  ): { x_deg: number; y_deg: number } | null {
+    if (!point.features) return null;
+    const distanceMm =
+      this.distance.getSnapshot().lastDistanceMm ??
+      this.physical.viewingDistanceMm;
+    const raw = estimateGeometricPlaneNorm({
+      features: point.features,
+      distanceMm,
+      physical: this.physical,
+      plane: this.localPlane,
+      ctx: this.ctx,
+    });
+    if (!raw) return null;
+    const corrected = applyGeometricRefit(raw, this.geometricRefitMatrix);
+    return planeNormToDegrees(corrected, this.localPlane, this.ctx);
+  }
+
+  private rateStatus(base: string): string {
+    this.statusCore = base;
+    const cam =
+      this.lastCameraFps != null
+        ? `cam ${this.lastCameraFps.toFixed(0)} fps`
+        : "cam — fps";
+    const gaze = `gaze ${this.samplesPerSecond()} Hz`;
+    console.info(`[swipe-lab-v2] ${cam} · ${gaze}`);
+    return `${base} · ${cam} · ${gaze}`;
+  }
+
+  private liveStatusLine(): string | null {
+    if (this.statusCore == null && this.statusLine == null) return null;
+    const base = this.statusCore ?? this.statusLine!;
+    const cam =
+      this.lastCameraFps != null
+        ? `cam ${this.lastCameraFps.toFixed(0)} fps`
+        : "cam — fps";
+    const gaze = `gaze ${this.samplesPerSecond()} Hz`;
+    return `${base} · ${cam} · ${gaze}`;
+  }
 
   private finishGlanceCheck(): void {
     this.glanceStats = computeGlanceCheckStats(this.glanceSamples);
+    this.glanceStatsGeometric = this.glanceGeoSamples.length
+      ? computeGlanceCheckStats(this.glanceGeoSamples)
+      : null;
+    if (this.glanceStatsGeometric) {
+      console.info(
+        `[swipe-lab-v2] geometric gate median=${this.glanceStatsGeometric.medianErrDeg?.toFixed(2) ?? "—"}° σ=${this.glanceStatsGeometric.sigmaXDeg.toFixed(2)}/${this.glanceStatsGeometric.sigmaYDeg.toFixed(2)} bias=${this.glanceStatsGeometric.biasDxDeg.toFixed(2)}/${this.glanceStatsGeometric.biasDyDeg.toFixed(2)}`,
+      );
+    }
     if (!this.glanceStats.gatePass) {
       this.pendingGateFail = this.glanceStats;
       this.phase = "gate";
-      this.statusLine = "Calibration not good enough — recalibrate";
+      this.statusLine = this.rateStatus(
+        "Calibration not good enough — recalibrate",
+      );
     } else {
       this.recordGateAttempt("pass");
       this.phase = "lab";
@@ -877,11 +1013,12 @@ export class SwipeLabV2Session {
     this.heatmap.reset();
     this.retryingInvalid = false;
     const word = this.words[this.wordIndex];
-    this.statusLine = word
+    const base = word
       ? word.practice
         ? `Practice ${this.wordIndex + 1}/${SWIPE_LAB_V2_PRACTICE_COUNT}`
         : `Word ${this.wordIndex - SWIPE_LAB_V2_PRACTICE_COUNT + 1}/${SWIPE_LAB_V2_SCORED_COUNT}`
       : null;
+    this.statusLine = base != null ? this.rateStatus(base) : null;
   }
 
   getUiState(): SwipeLabV2UiState {
@@ -907,7 +1044,7 @@ export class SwipeLabV2Session {
       wordTotal: this.words.length,
       practice: word?.practice ?? false,
       feedback: this.feedback,
-      statusLine: this.statusLine,
+      statusLine: this.liveStatusLine(),
       highlightKey,
       gateMessage:
         this.phase === "gate"
@@ -925,6 +1062,16 @@ export class SwipeLabV2Session {
               distanceBaselineMm: this.physical.viewingDistanceMm,
               samplesPerLetter: this.glanceStats.samplesPerLetter,
               qualityWarning: qualityMsg,
+              geometricMedianErrDeg:
+                this.glanceStatsGeometric?.medianErrDeg ?? null,
+              geometricSigmaXDeg:
+                this.glanceStatsGeometric?.sigmaXDeg ?? null,
+              geometricSigmaYDeg:
+                this.glanceStatsGeometric?.sigmaYDeg ?? null,
+              geometricBiasDxDeg:
+                this.glanceStatsGeometric?.biasDxDeg ?? null,
+              geometricBiasDyDeg:
+                this.glanceStatsGeometric?.biasDyDeg ?? null,
             }
           : null,
       heatMapOn: this.heatMapEnabledForCurrentWord(),
@@ -937,11 +1084,13 @@ export class SwipeLabV2Session {
         decoderReady: this.decoderReady,
         decodeInFlight: this.decodeInFlight,
         samplesPerSecond: this.samplesPerSecond(),
+        cameraFps: this.lastCameraFps,
         facePresent: this.lastFacePresent,
         distanceMm: this.distance.getSnapshot().lastDistanceMm,
         cameraWidthPx: this.cameraWidthPx,
         cameraHeightPx: this.cameraHeightPx,
         glanceCheck: this.glanceStats,
+        glanceCheckGeometric: this.glanceStatsGeometric,
         regionPhase: this.regions.getSnapshot().phase,
         lastError: this.lastError,
         qualityWarning: qualityMsg,
@@ -963,10 +1112,15 @@ export class SwipeLabV2Session {
       camera: {
         widthPx: this.cameraWidthPx,
         heightPx: this.cameraHeightPx,
+        frameRate: this.cameraFrameRate,
       },
+      cropReadback: this.cropReadback,
       glanceCheck:
         this.glanceStats ??
         computeGlanceCheckStats([]),
+      glanceCheckGeometric: this.glanceStatsGeometric
+        ? structuredClone(this.glanceStatsGeometric)
+        : null,
       gateAttempts: structuredClone(this.gateAttempts),
       practiceWordCount: SWIPE_LAB_V2_PRACTICE_COUNT,
       scoredWordCount: SWIPE_LAB_V2_SCORED_COUNT,

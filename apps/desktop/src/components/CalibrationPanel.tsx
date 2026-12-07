@@ -401,6 +401,12 @@ export function CalibrationPanel({
   const [glanceIrisPxCal, setGlanceIrisPxCal] = useState<number | null>(null);
   const [sessionQualityBaseline, setSessionQualityBaseline] =
     useState<SessionQualitySnapshot | null>(null);
+  /** Swipe-lab v2 crop-readback A/B (Task 05.6f); default on. */
+  const [swipeLabV2CropReadback, setSwipeLabV2CropReadback] = useState(true);
+  const swipeLabV2CropReadbackRef = useRef(true);
+  const [cameraTrackFrameRate, setCameraTrackFrameRate] = useState<
+    number | null
+  >(null);
   const [glanceCameraSize, setGlanceCameraSize] = useState<{
     width: number;
     height: number;
@@ -979,10 +985,13 @@ export function CalibrationPanel({
               : null,
           });
         }
+        const cameraFps =
+          gazeEngineRef.current?.getStatus().timing.cameraFps ?? null;
         swipeLabV2SessionRef.current?.pushGazePoint({
           ...gazeIn,
           features: point.features ?? null,
           frameWidthPx,
+          cameraFps,
           quality,
         });
         return;
@@ -1658,12 +1667,14 @@ export function CalibrationPanel({
               : null;
           const res = await preferCameraResolution(track);
           if (res) {
-            setGlanceCameraSize(res);
+            setGlanceCameraSize({ width: res.width, height: res.height });
+            setCameraTrackFrameRate(res.frameRate ?? null);
           } else {
             setGlanceCameraSize({
               width: metrics.cameraWidth,
               height: metrics.cameraHeight,
             });
+            setCameraTrackFrameRate(null);
           }
         }
 
@@ -1703,13 +1714,12 @@ export function CalibrationPanel({
 
         if (protocolKind === "quick" || protocolKind === "eyeswipe") {
           const named = QUICK_CHECK_ENGINE_CONFIGS[0] ?? ENGINE_BENCHMARK_SUITE[0]!;
-          // Full-frame getImageData at 1080p starves the pump to ~17 Hz.
-          // Swipe-lab v2 uses crop-only readback so typing can hold ≥27 Hz (05.6e).
+          // Swipe-lab v2 crop A/B (Task 05.6f); default on for ≥27 Hz.
           const config = {
             ...named.config,
             cropReadback:
               eyeswipeAfterCalibRef.current === "swipe_lab_v2"
-                ? true
+                ? swipeLabV2CropReadbackRef.current
                 : named.config.cropReadback,
           };
           const engine = new GazeEngine({ config });
@@ -2431,6 +2441,27 @@ export function CalibrationPanel({
         >
           Swipe lab v2
         </button>
+        <label
+          style={{
+            display: "inline-flex",
+            alignItems: "center",
+            gap: 6,
+            fontSize: 12,
+            opacity: 0.85,
+          }}
+        >
+          <input
+            type="checkbox"
+            checked={swipeLabV2CropReadback}
+            disabled={active || engineBenchRunning}
+            onChange={(e) => {
+              const on = e.target.checked;
+              setSwipeLabV2CropReadback(on);
+              swipeLabV2CropReadbackRef.current = on;
+            }}
+          />
+          Crop readback (on/off)
+        </label>
         <button
           type="button"
           className="ghost-btn"
@@ -2750,6 +2781,11 @@ export function CalibrationPanel({
           }
           irisPxCal={glanceIrisPxCal}
           qualityBaseline={sessionQualityBaseline}
+          cropReadback={swipeLabV2CropReadback}
+          cameraFrameRate={cameraTrackFrameRate}
+          geometricRefitMatrix={
+            wetSpikeSession.bundle?.geometricRefitMatrix ?? null
+          }
           windowGeo={eyeswipeFrozenWindow}
           onRecalibrate={() => {
             setEyeswipeMode(null);

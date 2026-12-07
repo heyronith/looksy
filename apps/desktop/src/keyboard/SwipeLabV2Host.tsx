@@ -31,6 +31,9 @@ type Props = {
   cameraHeightPx: number;
   irisPxCal?: number | null;
   qualityBaseline?: SessionQualitySnapshot | null;
+  cropReadback?: boolean;
+  cameraFrameRate?: number | null;
+  geometricRefitMatrix?: number[] | null;
   windowGeo?: WindowGeometrySnapshot | null;
   skipFullscreenGate?: boolean;
   onExit: () => void;
@@ -48,6 +51,9 @@ export function SwipeLabV2Host({
   cameraHeightPx,
   irisPxCal = null,
   qualityBaseline = null,
+  cropReadback = true,
+  cameraFrameRate = null,
+  geometricRefitMatrix = null,
   windowGeo = null,
   skipFullscreenGate = false,
   onExit,
@@ -77,6 +83,9 @@ export function SwipeLabV2Host({
         cameraWidthPx,
         cameraHeightPx,
         irisPxCal,
+        cropReadback,
+        cameraFrameRate,
+        geometricRefitMatrix?.join(","),
         qualityBaseline?.faceCentreNormX,
         qualityBaseline?.faceCentreNormY,
         qualityBaseline?.distanceMm,
@@ -97,6 +106,9 @@ export function SwipeLabV2Host({
       cameraWidthPx,
       cameraHeightPx,
       irisPxCal,
+      cropReadback,
+      cameraFrameRate,
+      geometricRefitMatrix,
       qualityBaseline,
     ],
   );
@@ -116,6 +128,9 @@ export function SwipeLabV2Host({
       cameraHeightPx,
       irisPxCal,
       qualityBaseline,
+      cropReadback,
+      cameraFrameRate,
+      geometricRefitMatrix,
       windowGeo,
       skipFullscreenGate,
     });
@@ -263,9 +278,12 @@ export function SwipeLabV2Host({
         }}
       >
         {[
-          `${diag.samplesPerSecond} Hz`,
+          diag.cameraFps != null
+            ? `cam ${diag.cameraFps.toFixed(0)} fps`
+            : "cam — fps",
+          `gaze ${diag.samplesPerSecond} Hz`,
           `face ${diag.facePresent ? "yes" : "no"}`,
-          `cam ${diag.cameraWidthPx}×${diag.cameraHeightPx}`,
+          `res ${diag.cameraWidthPx}×${diag.cameraHeightPx}`,
           diag.distanceMm != null
             ? `dist ${diag.distanceMm.toFixed(0)} mm`
             : "dist —",
@@ -273,6 +291,9 @@ export function SwipeLabV2Host({
           diag.glanceCheck
             ? `σ ${diag.glanceCheck.sigmaXDeg.toFixed(1)}/${diag.glanceCheck.sigmaYDeg.toFixed(1)}`
             : "σ —",
+          diag.glanceCheckGeometric
+            ? `geoσ ${diag.glanceCheckGeometric.sigmaXDeg.toFixed(1)}/${diag.glanceCheckGeometric.sigmaYDeg.toFixed(1)}`
+            : "geoσ —",
           diag.eyeBrightness != null
             ? `bright ${diag.eyeBrightness.toFixed(0)}`
             : "bright —",
