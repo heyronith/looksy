@@ -72,6 +72,47 @@ jobs:
 
       - name: Production build
         run: npm run build
+
+  collector:
+    name: Collector (lint, typecheck, test, build)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/collector
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/collector/package-lock.json
+
+      - name: Install
+        run: npm ci
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Unit tests + dry-run ZIP path
+        run: COLLECTOR_WRITE_ARTIFACTS=1 npm test
+
+      - name: Production build
+        run: npm run build
+
+      - name: Upload dry-run artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: collector-dry-run
+          path: |
+            apps/collector/docs/dry-run/
+            apps/collector/docs/*.gif
+
   python:
     name: Python (ruff, pytest)
     runs-on: ubuntu-latest

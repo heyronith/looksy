@@ -10,11 +10,13 @@ Third-party datasets, pretrained weights, fonts, icons, and other assets remain 
 |-------|--------|-----------------|
 | Source code (this repo) | Present | Apache-2.0 |
 | Contract fixtures (`fixtures/contracts/v1`) | Synthetic, project-authored | Apache-2.0 |
-| `@mediapipe/tasks-vision` 0.10.21 (JS/WASM) | Bundled under `apps/desktop/public/mediapipe/wasm` | Apache-2.0 ([npm](https://www.npmjs.com/package/@mediapipe/tasks-vision)) |
-| MediaPipe Face Landmarker float16 model (`face_landmarker.task`) | Bundled | Apache-2.0 model card / MediaPipe model distribution ([source](https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task)) |
+| `@mediapipe/tasks-vision` 0.10.21 (JS/WASM) | Bundled under `apps/desktop/public/mediapipe/wasm` and `apps/collector/public/mediapipe/wasm` | Apache-2.0 ([npm](https://www.npmjs.com/package/@mediapipe/tasks-vision)) |
+| MediaPipe Face Landmarker float16 model (`face_landmarker.task`) | Bundled (desktop + collector) | Apache-2.0 model card / MediaPipe model distribution ([source](https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task)) |
+| MacKenzie & Soukoreff (2003) phrase subset (10 phrases) | Embedded in `apps/collector/src/words/phrasesMackenzie.ts` | Paper © ACM; short evaluation phrases redistributed for research text-entry evaluation only — see collector README |
 | SCOWL word lists (lexicon vocabulary) | Used offline to build `ml/data/lexicon_en_v{1,2}.tsv` | See `ml/data/LEXICON_NOTICE.md` (Kevin Atkinson / SCOWL copyrights) |
 | Google Books Ngram English 1-grams (lexicon frequencies) | Used offline: v1=`eng-fiction-all`, v2=`eng-all` (owner-approved) | [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/); see `ml/data/LEXICON_NOTICE.md` |
-| WebEyeTrack TypeScript port (`apps/desktop/src/vendor/webeyetrack`) | Vendored | MIT (upstream WebEyeTrack) |
+| WebEyeTrack TypeScript port (`apps/desktop/src/vendor/webeyetrack`; collector uses TF-free eye-patch subset) | Vendored | MIT (upstream WebEyeTrack) |
+| Looksy collector static app (`apps/collector`) | Present | Apache-2.0 app code; no BlazeGaze weights; no uploads |
 | BlazeGaze weights (`apps/desktop/public/models/blazegaze`) | Bundled | Distributed under MIT by upstream; trained on MPIIFaceGaze / GazeCapture / EyeDiap / EOTT — **commercial status unresolved** (roadmap Task 07.2) |
 | Gaze datasets | Not included | — |
 | GazeSwipeNet-G / ONNX weights | Not included | — |
