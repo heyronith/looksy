@@ -52,8 +52,23 @@ export type FrameJsonlRow = {
 
 export type SessionEvent = {
   tPerfMs: number;
-  type: "pause" | "resume" | "phase" | "rest" | "face_lost" | "distance_drift";
+  type:
+    | "pause"
+    | "resume"
+    | "phase"
+    | "rest"
+    | "face_lost"
+    | "distance_drift"
+    | "backpressure";
   detail?: Record<string, unknown>;
+};
+
+export type StageTimingReportJson = {
+  draw: { medianMs: number | null; p90Ms: number | null; n: number };
+  detect: { medianMs: number | null; p90Ms: number | null; n: number };
+  crop: { medianMs: number | null; p90Ms: number | null; n: number };
+  encode: { medianMs: number | null; p90Ms: number | null; n: number };
+  store: { medianMs: number | null; p90Ms: number | null; n: number };
 };
 
 export type SessionJson = {
@@ -92,6 +107,10 @@ export type SessionJson = {
   keyboard: unknown;
   wordsMeta: unknown;
   phrasesLicense: unknown;
+  mediapipeDelegate?: string | null;
+  stageTimings?: StageTimingReportJson | null;
+  maxQueueDepth?: number;
+  backpressureEvents?: number;
 };
 
 const NEXT_SESSION_PREFIX = "looksy.collector.nextSession.";

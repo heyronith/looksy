@@ -6,6 +6,8 @@ export type JpegCropBundle = {
   eyeLeft: Uint8Array;
   eyeRight: Uint8Array;
   face: Uint8Array;
+  eyeBrightness: number | null;
+  eyeContrast: number | null;
 };
 
 /**
@@ -29,7 +31,9 @@ export class CropEncodeClient {
           { type: "module" },
         );
         this.worker.onmessage = (ev: MessageEvent) => {
-          const data = ev.data as EncodeResponse | { type: "error"; frameIndex: number; message: string };
+          const data = ev.data as
+            | EncodeResponse
+            | { type: "error"; frameIndex: number; message: string };
           if (data.type === "error") {
             this.pending.get(data.frameIndex)?.reject(new Error(data.message));
             this.pending.delete(data.frameIndex);
@@ -44,6 +48,8 @@ export class CropEncodeClient {
             eyeLeft: new Uint8Array(data.eyeLeft),
             eyeRight: new Uint8Array(data.eyeRight),
             face: new Uint8Array(data.face),
+            eyeBrightness: data.eyeBrightness ?? null,
+            eyeContrast: data.eyeContrast ?? null,
           });
         };
       } catch {
@@ -51,6 +57,50 @@ export class CropEncodeClient {
         this.worker = null;
       }
     }
+  }
+
+  /** Zero-copy ImageBitmap path (live capture). */
+  async encodeBitmaps(
+    frameIndex: number,
+    eyeLeft: ImageBitmap,
+    eyeRight: ImageBitmap,
+    face: ImageBitmap,
+    quality = 0.9,
+  ): Promise<JpegCropBundle> {
+    if (this.worker && this.useWorker) {
+      return new Promise((resolve, reject) => {
+        this.pending.set(frameIndex, { resolve, reject });
+        this.worker!.postMessage(
+          {
+            type: "encode_bitmaps",
+            frameIndex,
+            quality,
+            eyeLeft,
+            eyeRight,
+            face,
+          },
+          [eyeLeft, eyeRight, face],
+        );
+      });
+    }
+    // Same-thread fallback (tests / no worker).
+    const { encodeBitmaps } = await import("./encodeWorker");
+    const res = await encodeBitmaps({
+      type: "encode_bitmaps",
+      frameIndex,
+      quality,
+      eyeLeft,
+      eyeRight,
+      face,
+    });
+    return {
+      frameIndex: res.frameIndex,
+      eyeLeft: new Uint8Array(res.eyeLeft),
+      eyeRight: new Uint8Array(res.eyeRight),
+      face: new Uint8Array(res.face),
+      eyeBrightness: res.eyeBrightness,
+      eyeContrast: res.eyeContrast,
+    };
   }
 
   async encode(
@@ -110,6 +160,8 @@ export class CropEncodeClient {
       eyeLeft: new Uint8Array(res.eyeLeft),
       eyeRight: new Uint8Array(res.eyeRight),
       face: new Uint8Array(res.face),
+      eyeBrightness: res.eyeBrightness,
+      eyeContrast: res.eyeContrast,
     };
   }
 

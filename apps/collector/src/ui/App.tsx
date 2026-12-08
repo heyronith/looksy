@@ -196,6 +196,7 @@ export function App() {
   const finishSession = async () => {
     const cap = captureRef.current;
     if (!cap || !geo || pxPerMm == null) return;
+    await cap.flushPipeline();
     const meta = cap.buildSessionMeta({
       pxPerMm,
       keyboard: geo,
@@ -216,6 +217,10 @@ export function App() {
       landmarksBytes: store.landmarksByteLength(),
       zipBytes: pack.sizeBytes,
       peakJsHeapBytes: meta.peakJsHeapBytes,
+      stageTimings: meta.stageTimings ?? null,
+      maxQueueDepth: meta.maxQueueDepth ?? 0,
+      backpressureEvents: meta.backpressureEvents ?? 0,
+      mediapipeDelegate: meta.mediapipeDelegate ?? null,
     };
     (
       window as unknown as { __LOOKSY_REPORT?: typeof report }
@@ -311,7 +316,50 @@ export function App() {
             {liveHz.toFixed(0)} Hz{belowHz ? " (<27)" : ""}
           </span>
         ) : null}
+        {meters?.mediapipeDelegate ? (
+          <span className="hz" data-testid="mp-delegate">
+            {meters.mediapipeDelegate}
+          </span>
+        ) : null}
       </div>
+
+      {meters?.stageTimings ? (
+        <div
+          className="timing-overlay"
+          data-testid="stage-timings"
+          style={{
+            position: "fixed",
+            left: 8,
+            bottom: 8,
+            zIndex: 30,
+            fontFamily: "var(--mono)",
+            fontSize: 11,
+            background: "rgba(0,0,0,0.72)",
+            color: "var(--fg-dim)",
+            padding: "8px 10px",
+            borderRadius: 8,
+            lineHeight: 1.45,
+            pointerEvents: "none",
+          }}
+        >
+          <div>
+            q {meters.queueDepth}/{meters.maxQueueDepth}
+            {meters.backpressureEvents > 0
+              ? ` · bp ${meters.backpressureEvents}`
+              : ""}
+          </div>
+          {(
+            ["draw", "detect", "crop", "encode", "store"] as const
+          ).map((k) => {
+            const s = meters.stageTimings?.[k];
+            return (
+              <div key={k}>
+                {k} {s?.medianMs?.toFixed(1) ?? "—"}/{s?.p90Ms?.toFixed(1) ?? "—"} ms
+              </div>
+            );
+          })}
+        </div>
+      ) : null}
 
       {/* Hidden persistent video for continuous capture */}
       <video
@@ -744,9 +792,8 @@ function PositionScreen(props: {
   const positionReady =
     props.meters?.allGreen ||
     (Boolean(props.verifyShort) &&
-      props.meters?.distanceOk === true &&
-      props.meters?.lighting === "ok" &&
-      props.meters.faceCentreNormX != null);
+      props.meters?.faceCentreNormX != null &&
+      (props.meters.liveHz ?? 0) >= 20);
 
   useEffect(() => {
     if (!positionReady) {
