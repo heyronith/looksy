@@ -6,7 +6,7 @@
 import { FaceLandmarkerService } from "../tracking/faceLandmarkerService";
 import { CameraService } from "../tracking/cameraService";
 import { CropEncodeClient } from "./encodeClient";
-import { computeThreeCropBoxes } from "./cropBoxes";
+import { computeLiveCropBoxes } from "./cropBoxes";
 import { FramePipeline, MAX_PIPELINE_QUEUE } from "./framePipeline";
 import {
   StageTimingTracker,
@@ -162,6 +162,11 @@ export class CaptureController {
     this.video = videoEl;
     this.startedAtIso = new Date().toISOString();
     await this.store.init();
+    const packHandles = this.store.getPackFileHandles();
+    if (packHandles) {
+      await this.encoder.initOpfs(packHandles);
+      this.store.markWorkerOwnsPack();
+    }
     await this.landmarker.init({ delegate: "GPU" });
     this.mediapipeDelegate = this.landmarker.getDelegateUsed();
 
@@ -265,10 +270,7 @@ export class CaptureController {
     if (!(w > 0 && h > 0)) return;
     if (!this.detectCanvas || !this.detectCtx) return;
 
-    if (pipeline.getStats().queueDepth >= MAX_PIPELINE_QUEUE) {
-      pipeline.noteBackpressure();
-      return;
-    }
+    const queueFull = pipeline.getStats().queueDepth >= MAX_PIPELINE_QUEUE;
 
     this.criticalBusy = true;
     const tPerfMs = performance.now();
@@ -290,31 +292,27 @@ export class CaptureController {
       const matrix = facialMatrix4x4(detected.result);
       const pose = features?.head_pose ?? null;
 
-      let eyeLeft: ImageBitmap | null = null;
-      let eyeRight: ImageBitmap | null = null;
+      let eyeRegion: ImageBitmap | null = null;
       let face: ImageBitmap | null = null;
+      let offsetX = 0;
+      let offsetY = 0;
       let transforms: FrameJsonlRow["transforms"] = emptyTransforms(w, h);
       let cropMs = 0;
 
       const tCrop0 = performance.now();
-      if (facePresent) {
-        const boxes = computeThreeCropBoxes(landmarks, w, h);
+      if (facePresent && !queueFull) {
+        const boxes = computeLiveCropBoxes(landmarks, w, h);
         if (boxes) {
           transforms = boxes.transforms as FrameJsonlRow["transforms"];
-          const [el, er, fc] = await Promise.all([
+          offsetX = boxes.eyeRegion.sx;
+          offsetY = boxes.eyeRegion.sy;
+          const [er, fc] = await Promise.all([
             createImageBitmap(
               video,
-              boxes.eyeLeft.sx,
-              boxes.eyeLeft.sy,
-              boxes.eyeLeft.sw,
-              boxes.eyeLeft.sh,
-            ),
-            createImageBitmap(
-              video,
-              boxes.eyeRight.sx,
-              boxes.eyeRight.sy,
-              boxes.eyeRight.sw,
-              boxes.eyeRight.sh,
+              boxes.eyeRegion.sx,
+              boxes.eyeRegion.sy,
+              boxes.eyeRegion.sw,
+              boxes.eyeRegion.sh,
             ),
             createImageBitmap(
               video,
@@ -325,8 +323,7 @@ export class CaptureController {
               { resizeWidth: 224, resizeHeight: 224 },
             ),
           ]);
-          eyeLeft = el;
-          eyeRight = er;
+          eyeRegion = er;
           face = fc;
         }
       }
@@ -351,10 +348,11 @@ export class CaptureController {
             : null,
         expectedDisplayTime: meta.expectedDisplayTime ?? null,
         dropped: Boolean(dropped),
+        cropsMissing: queueFull || !facePresent || eyeRegion == null,
         landmarkIndex: frameIndex,
-        eyeLeftPath: `f${pad}_eye_left.jpg`,
-        eyeRightPath: `f${pad}_eye_right.jpg`,
-        facePath: `f${pad}_face.jpg`,
+        eyeLeftPath: `pack:eye_left:${pad}`,
+        eyeRightPath: `pack:eye_right:${pad}`,
+        facePath: `pack:face:${pad}`,
         transforms,
         facialMatrix4x4: matrix,
         yawDeg: pose?.yaw ?? null,
@@ -380,22 +378,21 @@ export class CaptureController {
         this.tag = { ...this.tag, spaceEvent: false, rEvent: false };
       }
 
-      const accepted = pipeline.tryEnqueue({
+      pipeline.enqueue({
         frameIndex,
         row,
-        landmarks: landmarks.length
-          ? landmarks
-          : blankLandmarks(),
-        eyeLeft,
-        eyeRight,
+        landmarks: landmarks.length ? landmarks : blankLandmarks(),
+        eyeRegion,
         face,
+        offsetX,
+        offsetY,
+        sourceW: w,
+        sourceH: h,
+        cropsMissing: row.cropsMissing,
         drawMs,
         detectMs,
         cropMs,
       });
-      if (!accepted) {
-        // tryEnqueue already logged backpressure and closed bitmaps
-      }
 
       const out: CriticalFrameResult = {
         facePresent,
@@ -655,10 +652,40 @@ export class CaptureController {
       phrasesLicense: options.phrasesLicense,
       mediapipeDelegate: this.mediapipeDelegate,
       stageTimings: this.timings.report(),
+      storeMedianMs: this.timings.report().store.medianMs,
+      storeP90Ms: this.timings.report().store.p90Ms,
       maxQueueDepth: pipe?.maxQueueDepth ?? this.maxQueueDepth,
       backpressureEvents:
         pipe?.backpressureEvents ?? this.backpressureEvents,
+      cropCount: this.store.frameCount * 3,
+      framesWithCropsMissing: this.store.framesWithCropsMissing,
+      packBytes: null,
+      zipBuildMs: null,
+      zipBytes: null,
     };
+  }
+
+  /** Fill pack/ZIP size fields after artifacts are measured. */
+  async finalizeSessionStats(
+    meta: SessionJson,
+    options: { zipBuildMs: number; zipBytes: number },
+  ): Promise<SessionJson> {
+    const packBytes = await this.store.packByteLength();
+    const timings = this.timings.report();
+    const next: SessionJson = {
+      ...meta,
+      storeMedianMs: timings.store.medianMs,
+      storeP90Ms: timings.store.p90Ms,
+      cropCount: this.store.frameCount * 3,
+      framesWithCropsMissing: this.store.framesWithCropsMissing,
+      packBytes,
+      peakJsHeapBytes: this.store.peakJsHeapBytes || meta.peakJsHeapBytes,
+      zipBuildMs: options.zipBuildMs,
+      zipBytes: options.zipBytes,
+      stageTimings: timings,
+    };
+    this.store.setSession(next);
+    return next;
   }
 
   /** Finish in-flight encode/store before reading session stats / ZIP. */

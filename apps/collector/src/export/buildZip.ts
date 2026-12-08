@@ -1,6 +1,7 @@
 import { unzipSync, strFromU8 } from "fflate";
 import type { SessionStore } from "../storage/sessionStore";
 import { BYTES_PER_FRAME } from "../storage/landmarksBin";
+import { decodeAllIndexEntries } from "../storage/cropPack";
 
 export type ZipAssertResult = {
   ok: boolean;
@@ -24,9 +25,15 @@ export function assertCollectorZip(
   const errors: string[] = [];
   const entries = unzipSync(zipBytes);
   const listing = Object.keys(entries).sort();
-  if (!entries["session.json"]) errors.push("missing session.json");
-  if (!entries["frames.jsonl"]) errors.push("missing frames.jsonl");
-  if (!entries["landmarks.f32"]) errors.push("missing landmarks.f32");
+  for (const name of [
+    "session.json",
+    "frames.jsonl",
+    "landmarks.f32",
+    "crops.pack",
+    "crops.index",
+  ]) {
+    if (!entries[name]) errors.push(`missing ${name}`);
+  }
 
   let sessionJson: unknown = null;
   if (entries["session.json"]) {
@@ -59,11 +66,17 @@ export function assertCollectorZip(
     );
   }
 
-  const cropKeys = listing.filter((k) => k.startsWith("crops/"));
-  const expectedCrops = expectedFrames * 3;
-  if (cropKeys.length !== expectedCrops) {
-    errors.push(`crop count ${cropKeys.length} != ${expectedCrops}`);
+  const indexEntries = decodeAllIndexEntries(
+    entries["crops.index"] ?? new Uint8Array(0),
+  );
+  const expectedIndex = expectedFrames * 3;
+  if (indexEntries.length !== expectedIndex) {
+    errors.push(
+      `crops.index records ${indexEntries.length} != ${expectedIndex}`,
+    );
   }
+  const cropCount = indexEntries.filter((e) => !e.missing && e.length > 0)
+    .length;
 
   return {
     ok: errors.length === 0,
@@ -71,7 +84,7 @@ export function assertCollectorZip(
     listing,
     sessionJson,
     frameCount: expectedFrames,
-    cropCount: cropKeys.length,
+    cropCount,
     landmarksBytes,
   };
 }

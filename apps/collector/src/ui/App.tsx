@@ -27,6 +27,7 @@ import {
   SessionStore,
   loadResumePointer,
   clearResumePointer,
+  type SessionJson,
 } from "../storage/sessionStore";
 import { downloadZip } from "../export/buildZip";
 import {
@@ -70,9 +71,19 @@ function isVerifyShort(): boolean {
   }
 }
 
+/** `?long=1` — ~10 min live session for 06.0c verification. */
+function isLongVerify(): boolean {
+  try {
+    return new URLSearchParams(window.location.search).get("long") === "1";
+  } catch {
+    return false;
+  }
+}
+
 export function App() {
   const chromeOk = isChrome();
-  const verifyShort = isVerifyShort();
+  const verifyShort = isVerifyShort() && !isLongVerify();
+  const longVerify = isLongVerify();
   const [phase, setPhase] = useState<Phase>(() =>
     loadResumePointer() ? "consent" : "consent",
   );
@@ -85,6 +96,7 @@ export function App() {
   const [toast, setToast] = useState<string | null>(null);
   const [zipSize, setZipSize] = useState<number | null>(null);
   const [zipReady, setZipReady] = useState(false);
+  const [sessionStats, setSessionStats] = useState<SessionJson | null>(null);
   const [redoWord, setRedoWord] = useState(false);
   const [restLeft, setRestLeft] = useState(20);
   const [guidedSpeedIdx, setGuidedSpeedIdx] = useState(0);
@@ -197,30 +209,43 @@ export function App() {
     const cap = captureRef.current;
     if (!cap || !geo || pxPerMm == null) return;
     await cap.flushPipeline();
-    const meta = cap.buildSessionMeta({
+    let meta = cap.buildSessionMeta({
       pxPerMm,
       keyboard: geo,
-      wordsMeta: { sessionIndex, verifyShort },
+      wordsMeta: { sessionIndex, verifyShort, longVerify },
       phrasesLicense: MACKENZIE_PHRASE_LICENSE,
     });
+    meta.packBytes = await cap.getStore().packByteLength();
     cap.getStore().setSession(meta);
+    const zipT0 = performance.now();
     const pack = await downloadZip(cap.getStore());
+    const zipBuildMs = performance.now() - zipT0;
+    meta = await cap.finalizeSessionStats(meta, {
+      zipBuildMs,
+      zipBytes: pack.sizeBytes,
+    });
     zipBytesRef.current = pack.bytes;
     setZipSize(pack.sizeBytes);
     setZipReady(true);
+    setSessionStats(meta);
     const store = cap.getStore();
     const report = {
       medianFrameHz: meta.medianFrameHz,
       p10FrameHz: meta.p10FrameHz,
       frameCount: meta.frameCount,
-      cropCount: meta.frameCount * 3,
+      cropCount: meta.cropCount ?? meta.frameCount * 3,
+      framesWithCropsMissing: meta.framesWithCropsMissing ?? 0,
       landmarksBytes: store.landmarksByteLength(),
-      zipBytes: pack.sizeBytes,
+      zipBytes: meta.zipBytes ?? pack.sizeBytes,
+      packBytes: meta.packBytes ?? null,
       peakJsHeapBytes: meta.peakJsHeapBytes,
       stageTimings: meta.stageTimings ?? null,
+      storeMedianMs: meta.storeMedianMs ?? null,
+      storeP90Ms: meta.storeP90Ms ?? null,
       maxQueueDepth: meta.maxQueueDepth ?? 0,
       backpressureEvents: meta.backpressureEvents ?? 0,
       mediapipeDelegate: meta.mediapipeDelegate ?? null,
+      zipBuildMs: meta.zipBuildMs ?? zipBuildMs,
     };
     (
       window as unknown as { __LOOKSY_REPORT?: typeof report }
@@ -539,7 +564,7 @@ export function App() {
           onDone={() => {
             if (phase === "dots") {
               setGuidedSpeedIdx(0);
-              setPhase(verifyShort ? "guided" : "guided_demo");
+              setPhase(verifyShort || longVerify ? "guided" : "guided_demo");
             } else {
               void finishSession();
             }
@@ -565,8 +590,9 @@ export function App() {
           redoWord={redoWord}
           clearRedo={() => setRedoWord(false)}
           shortVerify={verifyShort}
+          longVerify={longVerify}
           onSpeedComplete={() => {
-            if (verifyShort) {
+            if (verifyShort || longVerify) {
               setPhase("free");
               return;
             }
@@ -592,6 +618,7 @@ export function App() {
           redoWord={redoWord}
           clearRedo={() => setRedoWord(false)}
           shortVerify={verifyShort}
+          longVerify={longVerify}
           onToast={(m) => {
             setToast(m);
             window.setTimeout(() => setToast(null), 1200);
@@ -625,6 +652,7 @@ export function App() {
         <DoneScreen
           zipSize={zipSize}
           zipReady={zipReady}
+          stats={sessionStats}
           onDownload={() => {
             const bytes = zipBytesRef.current;
             if (!bytes) return;
@@ -643,11 +671,25 @@ export function App() {
             writeNextSession(code, Math.min(6, sessionIndex + 1));
             clearResumePointer();
           }}
+          onDownloadSessionJson={() => {
+            const s = sessionStats;
+            if (!s) return;
+            const blob = new Blob([`${JSON.stringify(s, null, 2)}\n`], {
+              type: "application/json",
+            });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement("a");
+            a.href = url;
+            a.download = `looksy-${code || "demo"}-s${sessionIndex}-session.json`;
+            a.click();
+            URL.revokeObjectURL(url);
+          }}
           onDelete={() => {
             void captureRef.current?.getStore().clear();
             zipBytesRef.current = null;
             setZipReady(false);
             setZipSize(null);
+            setSessionStats(null);
             setToast("Deleted from this browser");
           }}
         />
@@ -996,20 +1038,33 @@ function GuidedScreen(props: {
   clearRedo: () => void;
   onSpeedComplete: () => void;
   shortVerify?: boolean;
+  longVerify?: boolean;
 }) {
   const practice = props.words.slice(0, 5);
   const perSpeed = Math.floor((props.words.length - 5) / 3);
   const scoredStart = 5 + props.speedIdx * perSpeed;
   const scored = props.words.slice(scoredStart, scoredStart + perSpeed);
+  // ~4 min guided: ~120 words at 450ms/letter
+  const longList = props.words.slice(0, Math.min(120, props.words.length));
   const [ready, setReady] = useState(
-    props.shortVerify ? false : props.speedIdx > 0,
+    props.shortVerify || props.longVerify ? false : props.speedIdx > 0,
   );
   const [wordIdx, setWordIdx] = useState(0);
   const [letterIdx, setLetterIdx] = useState(0);
   const [ring, setRing] = useState(1);
-  const list = props.shortVerify ? practice : ready ? scored : practice;
+  const list = props.shortVerify
+    ? practice
+    : props.longVerify
+      ? longList
+      : ready
+        ? scored
+        : practice;
   const word = list[wordIdx];
-  const speed = props.shortVerify ? 300 : (SPEEDS[props.speedIdx] ?? 450);
+  const speed = props.shortVerify
+    ? 300
+    : props.longVerify
+      ? 450
+      : (SPEEDS[props.speedIdx] ?? 450);
 
   useEffect(() => {
     if (!props.redoWord) return;
@@ -1022,10 +1077,10 @@ function GuidedScreen(props: {
 
   useEffect(() => {
     if (!word) {
-      if (props.shortVerify || ready) props.onSpeedComplete();
+      if (props.shortVerify || props.longVerify || ready) props.onSpeedComplete();
       return;
     }
-    const isPractice = props.shortVerify ? true : !ready;
+    const isPractice = props.shortVerify || props.longVerify ? true : !ready;
     props.capture?.setTag({
       phase: "guided",
       wordId: word.id,
@@ -1061,7 +1116,9 @@ function GuidedScreen(props: {
           requestAnimationFrame(step);
         });
       }
-      await new Promise((r) => setTimeout(r, props.shortVerify ? 200 : 1000));
+      await new Promise((r) =>
+        setTimeout(r, props.shortVerify ? 200 : props.longVerify ? 400 : 1000),
+      );
       setWordIdx((w) => w + 1);
       setLetterIdx(0);
     };
@@ -1071,7 +1128,7 @@ function GuidedScreen(props: {
     };
   }, [word, ready, speed, props]);
 
-  if (!ready && !props.shortVerify) {
+  if (!ready && !props.shortVerify && !props.longVerify) {
     return (
       <div className="screen">
         <p className="prompt">{word?.word ?? "…"}</p>
@@ -1119,6 +1176,7 @@ function FreeScreen(props: {
   onToast: (m: string) => void;
   onDone: () => void;
   shortVerify?: boolean;
+  longVerify?: boolean;
 }) {
   const phraseWords = MACKENZIE_PHRASES_10.flatMap((p, pi) =>
     p.split(/\s+/).map((w, wi) => ({
@@ -1134,11 +1192,21 @@ function FreeScreen(props: {
 
   const practice = props.words.slice(0, 5);
   const scored = [...props.words.slice(5, 25), ...phraseWords.slice(0, 20)];
+  // ~5 min free: ~40 words × ~7.5 s
+  const longItems = [...props.words.slice(0, 30), ...phraseWords.slice(0, 15)];
   const [ready, setReady] = useState(false);
   const [idx, setIdx] = useState(0);
   const [recording, setRecording] = useState(false);
-  const items = props.shortVerify ? practice : ready ? scored : practice;
+  const items = props.shortVerify
+    ? practice
+    : props.longVerify
+      ? longItems
+      : ready
+        ? scored
+        : practice;
   const item = items[idx];
+  const autoFree = Boolean(props.shortVerify || props.longVerify);
+  const freeDwellMs = props.longVerify ? 7500 : 700;
 
   useEffect(() => {
     if (!props.redoWord) return;
@@ -1154,19 +1222,19 @@ function FreeScreen(props: {
     props.capture?.setTag({
       phase: "free",
       wordId: item.id,
-      practice: props.shortVerify ? true : !ready,
+      practice: autoFree ? true : !ready,
       highlightKey: null,
     });
-  }, [item, ready, props.capture, props.shortVerify]);
+  }, [item, ready, props.capture, autoFree]);
 
-  // Short verify: auto start/stop Space cadence so a headless pass can finish.
+  // Short/long verify: auto Space cadence.
   useEffect(() => {
-    if (!props.shortVerify || !item) return;
+    if (!autoFree || !item) return;
     let cancelled = false;
     const run = async () => {
       props.capture?.pulseEvent("space");
       setRecording(true);
-      await new Promise((r) => setTimeout(r, 700));
+      await new Promise((r) => setTimeout(r, freeDwellMs));
       if (cancelled) return;
       props.capture?.pulseEvent("space");
       setRecording(false);
@@ -1176,10 +1244,10 @@ function FreeScreen(props: {
     return () => {
       cancelled = true;
     };
-  }, [item, props.shortVerify, props.capture]);
+  }, [item, autoFree, freeDwellMs, props.capture]);
 
   useEffect(() => {
-    if (props.shortVerify) return;
+    if (autoFree) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.code === "Space") {
         e.preventDefault();
@@ -1198,11 +1266,11 @@ function FreeScreen(props: {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [recording, props]);
+  }, [recording, props, autoFree]);
 
   useEffect(() => {
-    if (props.shortVerify) {
-      if (idx >= practice.length) props.onDone();
+    if (autoFree) {
+      if (idx >= items.length) props.onDone();
       return;
     }
     if (!ready && idx >= practice.length) {
@@ -1210,9 +1278,9 @@ function FreeScreen(props: {
       return;
     }
     if (ready && idx >= items.length) props.onDone();
-  }, [idx, ready, items.length, practice.length, props]);
+  }, [idx, ready, items.length, practice.length, props, autoFree]);
 
-  if (!props.shortVerify && !ready && idx >= practice.length) {
+  if (!autoFree && !ready && idx >= practice.length) {
     return (
       <div className="screen">
         <button className="btn" data-primary type="button" onClick={() => { setReady(true); setIdx(0); }}>
@@ -1315,11 +1383,22 @@ function KeyboardView(props: {
 function DoneScreen(props: {
   zipSize: number | null;
   zipReady: boolean;
+  stats: SessionJson | null;
   onDownload: () => void;
+  onDownloadSessionJson: () => void;
   onDelete: () => void;
 }) {
   const mb =
     props.zipSize != null ? (props.zipSize / (1024 * 1024)).toFixed(2) : "—";
+  const s = props.stats;
+  const fmt = (n: number | null | undefined, digits = 1) =>
+    n == null || !Number.isFinite(n) ? "—" : n.toFixed(digits);
+  const fmtBytes = (n: number | null | undefined) => {
+    if (n == null || !Number.isFinite(n)) return "—";
+    if (n >= 1e6) return `${(n / 1e6).toFixed(2)} MB`;
+    if (n >= 1e3) return `${(n / 1e3).toFixed(1)} KB`;
+    return `${n} B`;
+  };
   return (
     <div className="screen">
       <h1 className="brand">Looksy</h1>
@@ -1333,6 +1412,48 @@ function DoneScreen(props: {
       >
         Download your data ({mb} MB)
       </button>
+      <button
+        className="btn btn-ghost"
+        type="button"
+        disabled={!s}
+        onClick={props.onDownloadSessionJson}
+        data-testid="download-session-json"
+      >
+        Download session.json only
+      </button>
+      {s ? (
+        <div
+          className="card"
+          data-testid="session-stats"
+          style={{
+            fontFamily: "var(--mono)",
+            fontSize: 12,
+            lineHeight: 1.55,
+            textAlign: "left",
+          }}
+        >
+          <strong style={{ fontFamily: "var(--sans)", fontSize: 14 }}>
+            Session stats
+          </strong>
+          <div>median Hz {fmt(s.medianFrameHz, 2)} · p10 {fmt(s.p10FrameHz, 2)}</div>
+          <div>
+            store {fmt(s.storeMedianMs)}/{fmt(s.storeP90Ms)} ms (med/p90)
+          </div>
+          <div>
+            queue max {s.maxQueueDepth ?? "—"} · backpressure{" "}
+            {s.backpressureEvents ?? 0}
+          </div>
+          <div>
+            frames {s.frameCount} · crops {s.cropCount ?? s.frameCount * 3} ·
+            missing {s.framesWithCropsMissing ?? 0}
+          </div>
+          <div>
+            pack {fmtBytes(s.packBytes)} · ZIP {fmtBytes(s.zipBytes)} · heap{" "}
+            {fmtBytes(s.peakJsHeapBytes)}
+          </div>
+          <div>ZIP build {fmt(s.zipBuildMs, 0)} ms</div>
+        </div>
+      ) : null}
       <div className="card">
         <ol>
           <li>Download</li>

@@ -1,6 +1,6 @@
 /**
- * Stream session artifacts to OPFS (browser) or memory (CI).
- * Crops/landmarks never accumulate in RAM beyond the current frame.
+ * Session store (Task 06.0c): crops.pack + crops.index + landmarks.f32.
+ * Worker owns sync OPFS writes for pack/index/landmarks; main appends frames.jsonl.
  */
 
 import {
@@ -13,6 +13,11 @@ import {
 } from "fflate";
 import type { CropTransform } from "../capture/cropExport";
 import { BYTES_PER_FRAME, packLandmarksFrame } from "./landmarksBin";
+import {
+  encodeIndexRecord,
+  decodeAllIndexEntries,
+  type CropKindName,
+} from "./cropPack";
 
 export type FrameJsonlRow = {
   frameIndex: number;
@@ -21,6 +26,7 @@ export type FrameJsonlRow = {
   captureTime: number | null;
   expectedDisplayTime: number | null;
   dropped: boolean;
+  cropsMissing: boolean;
   landmarkIndex: number;
   eyeLeftPath: string;
   eyeRightPath: string;
@@ -109,8 +115,16 @@ export type SessionJson = {
   phrasesLicense: unknown;
   mediapipeDelegate?: string | null;
   stageTimings?: StageTimingReportJson | null;
+  /** Step-4 / 06.0c session stats (also shown on Done screen). */
+  storeMedianMs?: number | null;
+  storeP90Ms?: number | null;
   maxQueueDepth?: number;
   backpressureEvents?: number;
+  cropCount?: number;
+  framesWithCropsMissing?: number;
+  packBytes?: number | null;
+  zipBuildMs?: number | null;
+  zipBytes?: number | null;
 };
 
 const NEXT_SESSION_PREFIX = "looksy.collector.nextSession.";
@@ -185,24 +199,28 @@ export class SessionStore {
   readonly sessionIndex: number;
   readonly opfsPath: string;
   private frameCount_ = 0;
+  private cropsMissingCount_ = 0;
   private session: SessionJson | null = null;
   private events: SessionEvent[] = [];
   private intervalMs: number[] = [];
   private lastT: number | null = null;
   private peakHeap = 0;
 
-  /** Memory fallback for CI / Node. */
   private memFrames: FrameJsonlRow[] = [];
   private memLandmarks: Uint8Array[] = [];
-  private memCrops = new Map<string, Uint8Array>();
-  private memEvents: SessionEvent[] = [];
+  private memPack = new Uint8Array(0);
+  private memIndex = new Uint8Array(0);
+  private memPackOffset = 0;
 
   private opfs: DirHandle | null = null;
   private sessionDir: DirHandle | null = null;
-  private cropsDir: DirHandle | null = null;
+  private packHandle: FileSystemFileHandle | null = null;
+  private indexHandle: FileSystemFileHandle | null = null;
   private landmarksHandle: FileSystemFileHandle | null = null;
   private framesHandle: FileSystemFileHandle | null = null;
   private useOpfs = false;
+  /** When worker owns pack/landmarks writes. */
+  private workerOwnsPack = false;
 
   constructor(participantCode: string, sessionIndex: number) {
     this.participantCode = participantCode;
@@ -212,6 +230,10 @@ export class SessionStore {
 
   get frameCount(): number {
     return this.frameCount_;
+  }
+
+  get framesWithCropsMissing(): number {
+    return this.cropsMissingCount_;
   }
 
   get peakJsHeapBytes(): number {
@@ -228,7 +250,10 @@ export class SessionStore {
     this.sessionDir = await root.getDirectoryHandle(this.opfsPath, {
       create: true,
     });
-    this.cropsDir = await this.sessionDir.getDirectoryHandle("crops", {
+    this.packHandle = await this.sessionDir.getFileHandle("crops.pack", {
+      create: true,
+    });
+    this.indexHandle = await this.sessionDir.getFileHandle("crops.index", {
       create: true,
     });
     this.landmarksHandle = await this.sessionDir.getFileHandle(
@@ -246,6 +271,25 @@ export class SessionStore {
     });
   }
 
+  getPackFileHandles(): {
+    pack: FileSystemFileHandle;
+    index: FileSystemFileHandle;
+    landmarks: FileSystemFileHandle;
+  } | null {
+    if (!this.packHandle || !this.indexHandle || !this.landmarksHandle) {
+      return null;
+    }
+    return {
+      pack: this.packHandle,
+      index: this.indexHandle,
+      landmarks: this.landmarksHandle,
+    };
+  }
+
+  markWorkerOwnsPack(): void {
+    this.workerOwnsPack = true;
+  }
+
   private sampleHeap(): void {
     const perf = performance as Performance & {
       memory?: { usedJSHeapSize: number };
@@ -256,16 +300,76 @@ export class SessionStore {
 
   pushEvent(ev: SessionEvent): void {
     this.events.push(ev);
-    this.memEvents.push(ev);
   }
 
   getEvents(): readonly SessionEvent[] {
     return this.events;
   }
 
+  private noteInterval(row: FrameJsonlRow): void {
+    if (this.lastT != null) {
+      const dt = row.tPerfMs - this.lastT;
+      if (dt > 0 && dt < 500) this.intervalMs.push(dt);
+    }
+    this.lastT = row.tPerfMs;
+  }
+
+  private memAppendCrops(
+    frameIndex: number,
+    crops: { eyeLeft: Uint8Array; eyeRight: Uint8Array; face: Uint8Array },
+    missing: boolean,
+  ): void {
+    const kinds: Array<[CropKindName, Uint8Array]> = [
+      ["eye_left", crops.eyeLeft],
+      ["eye_right", crops.eyeRight],
+      ["face", crops.face],
+    ];
+    for (const [kind, bytes] of kinds) {
+      const offset = this.memPackOffset;
+      if (bytes.byteLength > 0) {
+        const next = new Uint8Array(this.memPackOffset + bytes.byteLength);
+        next.set(this.memPack, 0);
+        next.set(bytes, this.memPackOffset);
+        this.memPack = next;
+        this.memPackOffset += bytes.byteLength;
+      }
+      const rec = encodeIndexRecord({
+        frameIndex,
+        kind,
+        offset,
+        length: bytes.byteLength,
+        missing: missing || bytes.byteLength === 0,
+      });
+      const idxNext = new Uint8Array(this.memIndex.length + rec.byteLength);
+      idxNext.set(this.memIndex, 0);
+      idxNext.set(rec, this.memIndex.length);
+      this.memIndex = idxNext;
+    }
+  }
+
   /**
-   * Append one completed frame. Crops written to OPFS immediately;
-   * landmarks appended as binary; jsonl line appended. No crop buffers retained.
+   * Worker already wrote pack/index/landmarks. Main only appends frames.jsonl.
+   */
+  async appendFrameMeta(row: FrameJsonlRow): Promise<void> {
+    this.sampleHeap();
+    this.noteInterval(row);
+    if (row.cropsMissing) this.cropsMissingCount_ += 1;
+    if (this.useOpfs && this.framesHandle) {
+      const w = await this.framesHandle.createWritable({
+        keepExistingData: true,
+      });
+      const file = await this.framesHandle.getFile();
+      await w.seek(file.size);
+      await w.write(strToU8(`${JSON.stringify(row)}\n`));
+      await w.close();
+    } else {
+      this.memFrames.push(row);
+    }
+    this.frameCount_ += 1;
+  }
+
+  /**
+   * Memory / CI path: encode result includes JPEG bytes; pack locally.
    */
   async appendFrame(
     row: FrameJsonlRow,
@@ -273,11 +377,8 @@ export class SessionStore {
     crops: { eyeLeft: Uint8Array; eyeRight: Uint8Array; face: Uint8Array },
   ): Promise<void> {
     this.sampleHeap();
-    if (this.lastT != null) {
-      const dt = row.tPerfMs - this.lastT;
-      if (dt > 0 && dt < 500) this.intervalMs.push(dt);
-    }
-    this.lastT = row.tPerfMs;
+    this.noteInterval(row);
+    if (row.cropsMissing) this.cropsMissingCount_ += 1;
 
     const packed = packLandmarksFrame(landmarks);
     const packedBytes = new Uint8Array(
@@ -286,78 +387,90 @@ export class SessionStore {
       packed.byteLength,
     );
 
-    if (this.useOpfs && this.cropsDir && this.landmarksHandle && this.framesHandle) {
-      await Promise.all([
-        this.writeCrop(row.eyeLeftPath, crops.eyeLeft),
-        this.writeCrop(row.eyeRightPath, crops.eyeRight),
-        this.writeCrop(row.facePath, crops.face),
-      ]);
-      {
-        const w = await this.landmarksHandle.createWritable({
-          keepExistingData: true,
-        });
-        const offset = this.frameCount_ * BYTES_PER_FRAME;
-        await w.seek(offset);
-        await w.write(
-          packedBytes.buffer.slice(
-            packedBytes.byteOffset,
-            packedBytes.byteOffset + packedBytes.byteLength,
-          ) as ArrayBuffer,
-        );
-        await w.close();
-      }
-      {
-        const w = await this.framesHandle.createWritable({
-          keepExistingData: true,
-        });
-        const file = await this.framesHandle.getFile();
-        await w.seek(file.size);
-        await w.write(strToU8(`${JSON.stringify(row)}\n`));
-        await w.close();
-      }
-    } else {
-      this.memFrames.push(row);
-      this.memLandmarks.push(packedBytes.slice());
-      this.memCrops.set(row.eyeLeftPath, crops.eyeLeft.slice());
-      this.memCrops.set(row.eyeRightPath, crops.eyeRight.slice());
-      this.memCrops.set(row.facePath, crops.face.slice());
+    if (this.workerOwnsPack && this.useOpfs) {
+      await this.appendFrameMeta(row);
+      return;
     }
+
+    this.memAppendCrops(row.frameIndex, crops, row.cropsMissing);
+    this.memLandmarks.push(packedBytes.slice());
+    this.memFrames.push(row);
+
+    if (this.useOpfs && this.packHandle && this.indexHandle && this.landmarksHandle && this.framesHandle) {
+      // Rare: OPFS without worker — write via createWritable (slower).
+      const packFile = await this.packHandle.getFile();
+      const packW = await this.packHandle.createWritable({
+        keepExistingData: true,
+      });
+      await packW.seek(packFile.size);
+      for (const bytes of [crops.eyeLeft, crops.eyeRight, crops.face]) {
+        if (bytes.byteLength) {
+          await packW.write(
+            bytes.buffer.slice(
+              bytes.byteOffset,
+              bytes.byteOffset + bytes.byteLength,
+            ) as ArrayBuffer,
+          );
+        }
+      }
+      await packW.close();
+
+      const indexFile = await this.indexHandle.getFile();
+      // Rebuild last 3 index records from memIndex tail
+      const recBytes = this.memIndex.subarray(this.memIndex.length - 48);
+      const indexW = await this.indexHandle.createWritable({
+        keepExistingData: true,
+      });
+      await indexW.seek(indexFile.size);
+      await indexW.write(
+        recBytes.buffer.slice(
+          recBytes.byteOffset,
+          recBytes.byteOffset + recBytes.byteLength,
+        ) as ArrayBuffer,
+      );
+      await indexW.close();
+
+      const lmW = await this.landmarksHandle.createWritable({
+        keepExistingData: true,
+      });
+      await lmW.seek(row.frameIndex * BYTES_PER_FRAME);
+      await lmW.write(
+        packedBytes.buffer.slice(
+          packedBytes.byteOffset,
+          packedBytes.byteOffset + packedBytes.byteLength,
+        ) as ArrayBuffer,
+      );
+      await lmW.close();
+
+      const framesFile = await this.framesHandle.getFile();
+      const fw = await this.framesHandle.createWritable({
+        keepExistingData: true,
+      });
+      await fw.seek(framesFile.size);
+      await fw.write(strToU8(`${JSON.stringify(row)}\n`));
+      await fw.close();
+    }
+
     this.frameCount_ += 1;
   }
 
-  /** Sync helper for tests / dry-run that already have crops stored separately. */
   appendFrameSync(
     row: FrameJsonlRow,
     landmarks: Array<{ x: number; y: number; z?: number }>,
   ): void {
     this.sampleHeap();
-    if (this.lastT != null) {
-      const dt = row.tPerfMs - this.lastT;
-      if (dt > 0 && dt < 500) this.intervalMs.push(dt);
-    }
-    this.lastT = row.tPerfMs;
+    this.noteInterval(row);
+    if (row.cropsMissing) this.cropsMissingCount_ += 1;
     const packed = packLandmarksFrame(landmarks);
-    this.memFrames.push(row);
     this.memLandmarks.push(
       new Uint8Array(packed.buffer, packed.byteOffset, packed.byteLength).slice(),
     );
+    this.memFrames.push(row);
     this.frameCount_ += 1;
   }
 
-  putCrop(path: string, bytes: Uint8Array): void {
-    this.memCrops.set(path, bytes);
-  }
-
-  private async writeCrop(name: string, bytes: Uint8Array): Promise<void> {
-    const fh = await this.cropsDir!.getFileHandle(name, { create: true });
-    const w = await fh.createWritable();
-    await w.write(
-      bytes.buffer.slice(
-        bytes.byteOffset,
-        bytes.byteOffset + bytes.byteLength,
-      ) as ArrayBuffer,
-    );
-    await w.close();
+  putCrop(_path: string, _bytes: Uint8Array): void {
+    /* legacy no-op — use appendFrame pack path */
   }
 
   setSession(meta: SessionJson): void {
@@ -370,6 +483,14 @@ export class SessionStore {
 
   getFrames(): readonly FrameJsonlRow[] {
     return this.memFrames;
+  }
+
+  getMemPack(): Uint8Array {
+    return this.memPack;
+  }
+
+  getMemIndex(): Uint8Array {
+    return this.memIndex;
   }
 
   rateStats(): {
@@ -400,11 +521,24 @@ export class SessionStore {
     return this.frameCount_ * BYTES_PER_FRAME;
   }
 
-  /** Streaming ZIP from OPFS (or memory). */
+  /** Byte length of crops.pack (OPFS or memory). */
+  async packByteLength(): Promise<number> {
+    if (this.useOpfs && this.packHandle) {
+      try {
+        const f = await this.packHandle.getFile();
+        return f.size;
+      } catch {
+        return 0;
+      }
+    }
+    return this.memPack.byteLength;
+  }
+
   async buildZipStreaming(): Promise<Uint8Array> {
     if (!this.session) throw new Error("session.json missing");
     this.session.peakJsHeapBytes = this.peakHeap || null;
     this.session.events = [...this.events];
+    this.session.framesWithCropsMissing = this.cropsMissingCount_;
     const rates = this.rateStats();
     this.session.medianFrameIntervalMs = rates.medianFrameIntervalMs;
     this.session.medianFrameHz = rates.medianFrameHz;
@@ -417,23 +551,12 @@ export class SessionStore {
       return this.buildZipMemory();
     }
 
-    // Write session.json + events.jsonl to OPFS first.
     {
       const fh = await this.sessionDir.getFileHandle("session.json", {
         create: true,
       });
       const w = await fh.createWritable();
       await w.write(strToU8(`${JSON.stringify(this.session, null, 2)}\n`));
-      await w.close();
-    }
-    {
-      const fh = await this.sessionDir.getFileHandle("events.jsonl", {
-        create: true,
-      });
-      const w = await fh.createWritable();
-      await w.write(
-        strToU8(this.events.map((e) => JSON.stringify(e)).join("\n") + "\n"),
-      );
       await w.close();
     }
 
@@ -456,56 +579,17 @@ export class SessionStore {
 
       void (async () => {
         try {
-          const sessionFile = await (
-            await this.sessionDir!.getFileHandle("session.json")
-          ).getFile();
-          await addFile(
+          for (const name of [
             "session.json",
-            new Uint8Array(await sessionFile.arrayBuffer()),
-          );
-
-          const framesFile = await (
-            await this.sessionDir!.getFileHandle("frames.jsonl")
-          ).getFile();
-          await addFile(
             "frames.jsonl",
-            new Uint8Array(await framesFile.arrayBuffer()),
-          );
-
-          const lmFile = await (
-            await this.sessionDir!.getFileHandle("landmarks.f32")
-          ).getFile();
-          await addFile(
             "landmarks.f32",
-            new Uint8Array(await lmFile.arrayBuffer()),
-          );
-
-          try {
-            const evFile = await (
-              await this.sessionDir!.getFileHandle("events.jsonl")
+            "crops.pack",
+            "crops.index",
+          ] as const) {
+            const file = await (
+              await this.sessionDir!.getFileHandle(name)
             ).getFile();
-            await addFile(
-              "events.jsonl",
-              new Uint8Array(await evFile.arrayBuffer()),
-            );
-          } catch {
-            /* optional */
-          }
-
-          const crops = await this.sessionDir!.getDirectoryHandle("crops");
-          // FileSystemDirectoryHandle.values() is the portable iterator.
-          const iter = (
-            crops as FileSystemDirectoryHandle & {
-              values: () => AsyncIterable<FileSystemHandle>;
-            }
-          ).values();
-          for await (const handle of iter) {
-            if (handle.kind !== "file") continue;
-            const file = await (handle as FileSystemFileHandle).getFile();
-            await addFile(
-              `crops/${handle.name}`,
-              new Uint8Array(await file.arrayBuffer()),
-            );
+            await addFile(name, new Uint8Array(await file.arrayBuffer()));
           }
           zip.end();
         } catch (e) {
@@ -534,6 +618,7 @@ export class SessionStore {
     const rates = this.rateStats();
     this.session.peakJsHeapBytes = this.peakHeap || null;
     this.session.events = [...this.events];
+    this.session.framesWithCropsMissing = this.cropsMissingCount_;
     this.session.medianFrameIntervalMs = rates.medianFrameIntervalMs;
     this.session.medianFrameHz = rates.medianFrameHz;
     this.session.p10FrameHz = rates.p10FrameHz;
@@ -547,28 +632,28 @@ export class SessionStore {
       lm.set(chunk, o);
       o += chunk.length;
     }
-    const files: Record<string, Uint8Array> = {
-      "session.json": strToU8(`${JSON.stringify(this.session, null, 2)}\n`),
-      "frames.jsonl": strToU8(
-        this.memFrames.map((f) => JSON.stringify(f)).join("\n") +
-          (this.memFrames.length ? "\n" : ""),
-      ),
-      "landmarks.f32": lm,
-      "events.jsonl": strToU8(
-        this.events.map((e) => JSON.stringify(e)).join("\n") + "\n",
-      ),
-    };
-    for (const [path, bytes] of this.memCrops) {
-      files[`crops/${path}`] = bytes;
-    }
-    return zipSync(files, { level: 1 });
+    // level 0 = store uncompressed (JPEGs don't compress)
+    return zipSync(
+      {
+        "session.json": strToU8(
+          `${JSON.stringify(this.session, null, 2)}\n`,
+        ),
+        "frames.jsonl": strToU8(
+          this.memFrames.map((f) => JSON.stringify(f)).join("\n") +
+            (this.memFrames.length ? "\n" : ""),
+        ),
+        "landmarks.f32": lm,
+        "crops.pack": this.memPack,
+        "crops.index": this.memIndex,
+      },
+      { level: 0 },
+    );
   }
 
   zipFilename(): string {
     return `looksy-${this.participantCode}-s${this.sessionIndex}.zip`;
   }
 
-  /** Reload OPFS session for resume / download-partial after tab close. */
   async openExisting(): Promise<boolean> {
     await this.init();
     if (!this.useOpfs || !this.sessionDir || !this.landmarksHandle) return false;
@@ -592,11 +677,13 @@ export class SessionStore {
   async clear(): Promise<void> {
     this.memFrames = [];
     this.memLandmarks = [];
-    this.memCrops.clear();
+    this.memPack = new Uint8Array(0);
+    this.memIndex = new Uint8Array(0);
+    this.memPackOffset = 0;
     this.events = [];
-    this.memEvents = [];
     this.session = null;
     this.frameCount_ = 0;
+    this.cropsMissingCount_ = 0;
     clearResumePointer();
     if (this.opfs && this.useOpfs) {
       try {
@@ -615,4 +702,15 @@ export function unzipListing(zipBytes: Uint8Array): string[] {
 export function readSessionFromZip(zipBytes: Uint8Array): unknown {
   const entries = unzipSync(zipBytes);
   return JSON.parse(strFromU8(entries["session.json"]!));
+}
+
+export function readPackFromZip(zipBytes: Uint8Array): {
+  pack: Uint8Array;
+  index: ReturnType<typeof decodeAllIndexEntries>;
+} {
+  const entries = unzipSync(zipBytes);
+  return {
+    pack: entries["crops.pack"] ?? new Uint8Array(0),
+    index: decodeAllIndexEntries(entries["crops.index"] ?? new Uint8Array(0)),
+  };
 }

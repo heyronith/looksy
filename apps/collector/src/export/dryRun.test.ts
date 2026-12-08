@@ -17,8 +17,9 @@ describe("collector dry-run ZIP path (06.0)", () => {
     expect(result.listing).toContain("session.json");
     expect(result.listing).toContain("frames.jsonl");
     expect(result.listing).toContain("landmarks.f32");
-    expect(result.listing.some((k) => k.endsWith("_eye_left.jpg"))).toBe(true);
-    expect(result.listing.some((k) => k.endsWith("_face.jpg"))).toBe(true);
+    expect(result.listing).toContain("crops.pack");
+    expect(result.listing).toContain("crops.index");
+    expect(result.assert.cropCount).toBe(frameCount * 3);
 
     const s = result.sessionJson;
     expect(s.task).toBe("06.0");

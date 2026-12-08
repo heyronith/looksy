@@ -19,8 +19,8 @@ const EYE_CROP_LANDMARK_IDX = [
 
 /** Match obtainEyePatch default facePaddingCoefs; generous margin for warp. */
 const RADIAL_PAD: [number, number] = [0.4, 0.2];
-/** Extra pixels so homography sampling never hits crop edges. */
-const EXTRA_PX = 96;
+/** Extra pixels so homography sampling never hits crop edges (widened for 06.0c replay). */
+const EXTRA_PX = 160;
 
 export function computeEyeRegionCropBox(
   landmarks: Array<{ x: number; y: number }>,

@@ -12,10 +12,11 @@ function row(frameIndex: number, tPerfMs: number): FrameJsonlRow {
     captureTime: null,
     expectedDisplayTime: tPerfMs,
     dropped: false,
+    cropsMissing: false,
     landmarkIndex: frameIndex,
-    eyeLeftPath: `f${String(frameIndex).padStart(6, "0")}_eye_left.jpg`,
-    eyeRightPath: `f${String(frameIndex).padStart(6, "0")}_eye_right.jpg`,
-    facePath: `f${String(frameIndex).padStart(6, "0")}_face.jpg`,
+    eyeLeftPath: `pack:eye_left:${frameIndex}`,
+    eyeRightPath: `pack:eye_right:${frameIndex}`,
+    facePath: `pack:face:${frameIndex}`,
     transforms: {
       eyeLeft: {
         sourceWidth: 64,
@@ -83,7 +84,7 @@ function tinyImage(w = 8, h = 8): ImageData {
   return new ImageData(data, w, h);
 }
 
-describe("FramePipeline ordered writes (06.0b)", () => {
+describe("FramePipeline ordered writes (06.0c)", () => {
   it("writes frames in frameIndex order even when encode finishes out of order", async () => {
     const store = new SessionStore("pipe", 1);
     await store.init();
@@ -94,7 +95,6 @@ describe("FramePipeline ordered writes (06.0b)", () => {
       return realAppend(r, lm, crops);
     });
 
-    // Delays: frame 0 slowest, then 2, then 1 — finish order 1,2,0 but write 0,1,2.
     const delays = new Map<number, number>([
       [0, 40],
       [1, 5],
@@ -102,6 +102,7 @@ describe("FramePipeline ordered writes (06.0b)", () => {
     ]);
 
     const encoder = {
+      encodeAndStore: vi.fn(),
       encodeBitmaps: vi.fn(),
       encode: vi.fn(async (frameIndex: number) => {
         await new Promise((r) => setTimeout(r, delays.get(frameIndex) ?? 0));
@@ -112,10 +113,15 @@ describe("FramePipeline ordered writes (06.0b)", () => {
           face: new Uint8Array([3]),
           eyeBrightness: 60,
           eyeContrast: 20,
+          encodeMs: 1,
+          storeMs: 1,
+          cropsMissing: false,
+          storedInWorker: false,
         };
         return bundle;
       }),
       dispose: vi.fn(),
+      initOpfs: vi.fn(),
     } as unknown as CropEncodeClient;
 
     const timings = new StageTimingTracker();
@@ -128,22 +134,23 @@ describe("FramePipeline ordered writes (06.0b)", () => {
     }));
 
     for (let i = 0; i < 3; i++) {
-      expect(
-        pipe.tryEnqueue({
-          frameIndex: i,
-          row: row(i, 1000 + i * 33),
-          landmarks,
-          eyeLeft: null,
-          eyeRight: null,
-          face: null,
-          eyeLeftData: img,
-          eyeRightData: img,
-          faceData: img,
-          drawMs: 1,
-          detectMs: 2,
-          cropMs: 3,
-        }),
-      ).toBe(true);
+      pipe.enqueue({
+        frameIndex: i,
+        row: row(i, 1000 + i * 33),
+        landmarks,
+        eyeRegion: null,
+        face: null,
+        offsetX: 0,
+        offsetY: 0,
+        sourceW: 64,
+        sourceH: 32,
+        eyeLeftData: img,
+        eyeRightData: img,
+        faceData: img,
+        drawMs: 1,
+        detectMs: 2,
+        cropMs: 3,
+      });
     }
 
     await pipe.drain();

@@ -107,6 +107,7 @@ export async function runCollectorDryRun(options?: {
       captureTime: null,
       expectedDisplayTime: tPerfMs,
       dropped: false,
+      cropsMissing: false,
       landmarkIndex: i,
       eyeLeftPath,
       eyeRightPath,

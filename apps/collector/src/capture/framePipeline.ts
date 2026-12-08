@@ -1,6 +1,6 @@
 /**
- * Bounded async encode + ordered OPFS write queue (Task 06.0b).
- * Critical path never awaits encode/store.
+ * Bounded async encode/store queue (Task 06.0c).
+ * Never drops a frame row — backpressure sets cropsMissing: true.
  */
 
 import type { CropEncodeClient } from "./encodeClient";
@@ -13,13 +13,17 @@ export type PipelineJob = {
   frameIndex: number;
   row: FrameJsonlRow;
   landmarks: Array<{ x: number; y: number; z?: number }>;
-  eyeLeft: ImageBitmap | null;
-  eyeRight: ImageBitmap | null;
+  eyeRegion: ImageBitmap | null;
   face: ImageBitmap | null;
-  /** ImageData fallback for tests (no bitmaps). */
+  offsetX: number;
+  offsetY: number;
+  sourceW: number;
+  sourceH: number;
+  /** ImageData fallback for tests. */
   eyeLeftData?: ImageData | null;
   eyeRightData?: ImageData | null;
   faceData?: ImageData | null;
+  cropsMissing?: boolean;
   drawMs: number;
   detectMs: number;
   cropMs: number;
@@ -37,9 +41,11 @@ type ReadyFrame = {
   landmarks: Array<{ x: number; y: number; z?: number }>;
   crops: { eyeLeft: Uint8Array; eyeRight: Uint8Array; face: Uint8Array };
   encodeMs: number;
+  storeMs: number;
   drawMs: number;
   detectMs: number;
   cropMs: number;
+  storedInWorker: boolean;
 };
 
 export type FramePipelineOptions = {
@@ -56,10 +62,12 @@ export class FramePipeline {
   private encoder: CropEncodeClient;
   private timings: StageTimingTracker;
   private onBackpressure?: (depth: number) => void;
-  private onLighting?: (brightness: number | null, contrast: number | null) => void;
+  private onLighting?: (
+    brightness: number | null,
+    contrast: number | null,
+  ) => void;
   private onStats?: (s: PipelineStats) => void;
 
-  /** Jobs accepted but not yet written. */
   private inFlight = 0;
   private maxQueueDepth = 0;
   private backpressureEvents = 0;
@@ -86,28 +94,40 @@ export class FramePipeline {
     };
   }
 
-  /** Log a backpressure event without enqueueing. */
   noteBackpressure(): void {
     this.backpressureEvents += 1;
     this.onBackpressure?.(this.inFlight);
     this.emitStats();
   }
 
-  /** Returns false if queue is full (caller must log / skip frame). */
-  tryEnqueue(job: PipelineJob): boolean {
-    if (this.closed) return false;
+  /**
+   * Always accepts the frame. If the queue is full, crops are dropped
+   * (cropsMissing: true) but the row is still written.
+   */
+  enqueue(job: PipelineJob): void {
+    if (this.closed) {
+      job.eyeRegion?.close();
+      job.face?.close();
+      return;
+    }
     if (this.inFlight >= MAX_PIPELINE_QUEUE) {
       this.noteBackpressure();
-      // Close bitmaps so we do not leak GPU memory on rejected frames.
-      job.eyeLeft?.close();
-      job.eyeRight?.close();
+      job.eyeRegion?.close();
       job.face?.close();
-      return false;
+      job.eyeRegion = null;
+      job.face = null;
+      job.cropsMissing = true;
+      job.row = { ...job.row, cropsMissing: true };
     }
     this.inFlight += 1;
     if (this.inFlight > this.maxQueueDepth) this.maxQueueDepth = this.inFlight;
     this.emitStats();
     void this.runEncode(job);
+  }
+
+  /** @deprecated use enqueue — always accepts */
+  tryEnqueue(job: PipelineJob): boolean {
+    this.enqueue(job);
     return true;
   }
 
@@ -116,18 +136,9 @@ export class FramePipeline {
   }
 
   private async runEncode(job: PipelineJob): Promise<void> {
-    const t0 = performance.now();
     try {
       let enc;
-      if (job.eyeLeft && job.eyeRight && job.face) {
-        enc = await this.encoder.encodeBitmaps(
-          job.frameIndex,
-          job.eyeLeft,
-          job.eyeRight,
-          job.face,
-          0.9,
-        );
-      } else if (job.eyeLeftData && job.eyeRightData && job.faceData) {
+      if (job.eyeLeftData && job.eyeRightData && job.faceData) {
         enc = await this.encoder.encode(
           job.frameIndex,
           job.eyeLeftData,
@@ -136,18 +147,22 @@ export class FramePipeline {
           0.9,
         );
       } else {
-        enc = {
+        enc = await this.encoder.encodeAndStore({
           frameIndex: job.frameIndex,
-          eyeLeft: new Uint8Array(0),
-          eyeRight: new Uint8Array(0),
-          face: new Uint8Array(0),
-          eyeBrightness: null,
-          eyeContrast: null,
-        };
+          landmarks: job.landmarks,
+          eyeRegion: job.eyeRegion,
+          face: job.face,
+          offsetX: job.offsetX,
+          offsetY: job.offsetY,
+          sourceW: job.sourceW,
+          sourceH: job.sourceH,
+          cropsMissing: job.cropsMissing || job.row.cropsMissing,
+          quality: 0.9,
+        });
       }
-      const encodeMs = performance.now() - t0;
       job.row.eyeBrightness = enc.eyeBrightness;
       job.row.eyeContrast = enc.eyeContrast;
+      job.row.cropsMissing = enc.cropsMissing || job.row.cropsMissing;
       this.onLighting?.(enc.eyeBrightness, enc.eyeContrast);
       this.ready.set(job.frameIndex, {
         row: job.row,
@@ -157,19 +172,36 @@ export class FramePipeline {
           eyeRight: enc.eyeRight,
           face: enc.face,
         },
-        encodeMs,
+        encodeMs: enc.encodeMs,
+        storeMs: enc.storeMs,
         drawMs: job.drawMs,
         detectMs: job.detectMs,
         cropMs: job.cropMs,
+        storedInWorker: enc.storedInWorker,
       });
       await this.flushOrdered();
     } catch (err) {
       console.warn("[pipeline] encode", err);
-      job.eyeLeft?.close();
-      job.eyeRight?.close();
+      job.eyeRegion?.close();
       job.face?.close();
-      this.inFlight = Math.max(0, this.inFlight - 1);
-      this.emitStats();
+      // Still record the frame as missing crops.
+      job.row.cropsMissing = true;
+      this.ready.set(job.frameIndex, {
+        row: job.row,
+        landmarks: job.landmarks,
+        crops: {
+          eyeLeft: new Uint8Array(0),
+          eyeRight: new Uint8Array(0),
+          face: new Uint8Array(0),
+        },
+        encodeMs: 0,
+        storeMs: 0,
+        drawMs: job.drawMs,
+        detectMs: job.detectMs,
+        cropMs: job.cropMs,
+        storedInWorker: false,
+      });
+      await this.flushOrdered();
     }
   }
 
@@ -181,8 +213,19 @@ export class FramePipeline {
         const frame = this.ready.get(this.nextWriteIndex)!;
         this.ready.delete(this.nextWriteIndex);
         const t0 = performance.now();
-        await this.store.appendFrame(frame.row, frame.landmarks, frame.crops);
-        const storeMs = performance.now() - t0;
+        if (frame.storedInWorker) {
+          await this.store.appendFrameMeta(frame.row);
+        } else {
+          await this.store.appendFrame(
+            frame.row,
+            frame.landmarks,
+            frame.crops,
+          );
+        }
+        const metaMs = performance.now() - t0;
+        const storeMs = frame.storedInWorker
+          ? frame.storeMs
+          : frame.storeMs + metaMs;
         this.timings.push({
           draw: frame.drawMs,
           detect: frame.detectMs,
@@ -196,15 +239,13 @@ export class FramePipeline {
       }
     } finally {
       this.writing = false;
-      // Another encode may have finished while we wrote.
       if (this.ready.has(this.nextWriteIndex)) {
         await this.flushOrdered();
       }
     }
   }
 
-  /** Wait until every accepted frame is written (or timeout). */
-  async drain(timeoutMs = 60_000): Promise<void> {
+  async drain(timeoutMs = 120_000): Promise<void> {
     const start = performance.now();
     while (this.inFlight > 0 || this.ready.size > 0) {
       if (performance.now() - start > timeoutMs) {
