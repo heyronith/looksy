@@ -38,8 +38,11 @@ export default defineConfig({
   },
   test: {
     environment: "node",
-    include: ["src/**/*.test.ts"],
+    include: ["src/**/*.test.ts", "src/**/*.test.tsx"],
     setupFiles: ["src/test/setup.ts"],
-    environmentMatchGlobs: [["**/App*.test.ts", "happy-dom"]],
+    environmentMatchGlobs: [
+      ["**/App*.test.ts", "happy-dom"],
+      ["**/*.test.tsx", "happy-dom"],
+    ],
   },
 });

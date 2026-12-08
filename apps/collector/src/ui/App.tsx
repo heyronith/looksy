@@ -529,7 +529,7 @@ export function App() {
           <span style={{ width: `${progress.pct}%` }} />
         </div>
         <span>~{progress.eta}</span>
-        <MeterHud metersRef={metersRef} />
+        <MeterHud metersRef={metersRef} debug={flags.debug} />
       </div>
 
       {/* Hidden persistent video for continuous capture */}

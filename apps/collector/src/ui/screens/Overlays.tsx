@@ -1,11 +1,12 @@
 import { useMetersUi } from "../useMetersUi";
 import type { MetersRef } from "../types";
 
-/** Hz / delegate chips for the progress strip + stage timing overlay (5 Hz). */
-export function MeterHud(props: { metersRef: MetersRef }) {
+/** Hz chip always; delegate + stage timings only when `?debug=1` (06.0f). */
+export function MeterHud(props: { metersRef: MetersRef; debug?: boolean }) {
   const meters = useMetersUi(props.metersRef);
   const liveHz = meters?.liveHz ?? null;
   const belowHz = meters?.belowTargetHz ?? false;
+  const debug = Boolean(props.debug);
   return (
     <>
       {liveHz != null ? (
@@ -13,12 +14,12 @@ export function MeterHud(props: { metersRef: MetersRef }) {
           {liveHz.toFixed(0)} Hz{belowHz ? " (<27)" : ""}
         </span>
       ) : null}
-      {meters?.mediapipeDelegate ? (
+      {debug && meters?.mediapipeDelegate ? (
         <span className="hz" data-testid="mp-delegate">
           {meters.mediapipeDelegate}
         </span>
       ) : null}
-      {meters?.stageTimings ? (
+      {debug && meters?.stageTimings ? (
         <div className="timing-overlay" data-testid="stage-timings">
           <div>
             q {meters.queueDepth}/{meters.maxQueueDepth}
