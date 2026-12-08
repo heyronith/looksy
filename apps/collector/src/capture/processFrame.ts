@@ -22,7 +22,42 @@ export type FrameTag = {
   spaceEvent: boolean;
   rEvent: boolean;
   practice: boolean;
+  /** 13-dot check tagging (Task 06.0e). */
+  dotIndex: number | null;
+  /** Normalized 0–1 target centre. */
+  dotTargetNormX: number | null;
+  dotTargetNormY: number | null;
+  /** Absolute target in CSS px (viewport). */
+  dotTargetPxX: number | null;
+  dotTargetPxY: number | null;
+  /** Absolute target in mm (via pxPerMm). */
+  dotTargetMmX: number | null;
+  dotTargetMmY: number | null;
+  dotPhase: "dwell" | "glide" | null;
+  /** performance.now() when the dot was painted (same clock as frames). */
+  dotPaintPerfMs: number | null;
 };
+
+export function emptyFrameTag(phase = "position"): FrameTag {
+  return {
+    phase,
+    wordId: null,
+    highlightKey: null,
+    highlightPaintPerfMs: null,
+    spaceEvent: false,
+    rEvent: false,
+    practice: false,
+    dotIndex: null,
+    dotTargetNormX: null,
+    dotTargetNormY: null,
+    dotTargetPxX: null,
+    dotTargetPxY: null,
+    dotTargetMmX: null,
+    dotTargetMmY: null,
+    dotPhase: null,
+    dotPaintPerfMs: null,
+  };
+}
 
 export type VideoFrameMeta = {
   mediaTime: number | null;
@@ -235,6 +270,15 @@ export async function processCollectorFrame(
     spaceEvent: input.tag.spaceEvent,
     rEvent: input.tag.rEvent,
     practice: input.tag.practice,
+    dotIndex: input.tag.dotIndex,
+    dotTargetNormX: input.tag.dotTargetNormX,
+    dotTargetNormY: input.tag.dotTargetNormY,
+    dotTargetPxX: input.tag.dotTargetPxX,
+    dotTargetPxY: input.tag.dotTargetPxY,
+    dotTargetMmX: input.tag.dotTargetMmX,
+    dotTargetMmY: input.tag.dotTargetMmY,
+    dotPhase: input.tag.dotPhase,
+    dotPaintPerfMs: input.tag.dotPaintPerfMs,
   };
 
   await input.store.appendFrame(
@@ -295,4 +339,13 @@ export const FRAME_SCHEMA_KEYS = [
   "spaceEvent",
   "rEvent",
   "practice",
+  "dotIndex",
+  "dotTargetNormX",
+  "dotTargetNormY",
+  "dotTargetPxX",
+  "dotTargetPxY",
+  "dotTargetMmX",
+  "dotTargetMmY",
+  "dotPhase",
+  "dotPaintPerfMs",
 ] as const;

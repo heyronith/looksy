@@ -133,6 +133,15 @@ export async function runCollectorDryRun(options?: {
       spaceEvent: false,
       rEvent: false,
       practice: false,
+      dotIndex: null,
+      dotTargetNormX: null,
+      dotTargetNormY: null,
+      dotTargetPxX: null,
+      dotTargetPxY: null,
+      dotTargetMmX: null,
+      dotTargetMmY: null,
+      dotPhase: null,
+      dotPaintPerfMs: null,
     };
     await store.appendFrame(row, landmarks, {
       eyeLeft: encoded.eyeLeft,

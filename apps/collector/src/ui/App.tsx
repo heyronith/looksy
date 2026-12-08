@@ -1,26 +1,24 @@
 /**
- * Looksy collector UI (Task 06.0 / 06.0a) — live capture pipeline.
+ * Looksy collector UI (Task 06.0 / 06.0e) — live capture pipeline.
+ *
+ * Render-loop rules (06.0e):
+ *  - sequences (dots / guided letters / free recording) never depend on a
+ *    props object or inline callback; callbacks live in `useLatest` refs;
+ *  - meters flow capture → `metersRef` at frame rate and reach the UI only via
+ *    the 5 Hz `useMetersUi` hook inside MeterHud / PositionOverlay;
+ *  - `paused` is its own immediate state (freeze must not wait for the tick);
+ *  - rest is an overlay, never a phase; block progress lives here.
  */
 
-import {
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  type CSSProperties,
-  type RefObject,
-} from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { isChrome } from "../lib/browser";
-import { calibrateFromCardWidthPx } from "../geometry/cardMeasure";
+import { readTestFlags, scaledMs } from "../lib/testFlags";
 import {
   computeCollectorKeyboardGeometry,
   type CollectorKeyboardGeometry,
 } from "../geometry/collectorKeyboard";
-import {
-  COLLECTOR_SESSION_LISTS,
-  type CollectorWordTag,
-} from "../words/generatedLists";
-import { MACKENZIE_PHRASES_10, MACKENZIE_PHRASE_LICENSE } from "../words/phrasesMackenzie";
+import { COLLECTOR_SESSION_LISTS } from "../words/generatedLists";
+import { MACKENZIE_PHRASE_LICENSE } from "../words/phrasesMackenzie";
 import {
   readNextSession,
   writeNextSession,
@@ -28,155 +26,250 @@ import {
   loadResumePointer,
   clearResumePointer,
   type SessionJson,
+  type SessionEvent,
 } from "../storage/sessionStore";
-import { downloadZip } from "../export/buildZip";
+import { downloadZip, triggerFileDownload } from "../export/buildZip";
+import { CaptureController } from "../capture/captureController";
+import { lw } from "./acceptance";
+import { useLatest, useMountEffect } from "./hooks";
 import {
-  CaptureController,
-  type MeterSnapshot,
-} from "../capture/captureController";
-
-type Phase =
-  | "consent"
-  | "code"
-  | "session_pick"
-  | "chrome"
-  | "card"
-  | "position"
-  | "dots"
-  | "guided_demo"
-  | "guided"
-  | "free_demo"
-  | "free"
-  | "dots2"
-  | "rest"
-  | "done";
+  FULLSCREEN_PHASES,
+  INITIAL_FREE,
+  INITIAL_GUIDED,
+  REST_PHASES,
+  SPEEDS,
+  type FreeProgress,
+  type GuidedProgress,
+  type Phase,
+} from "./types";
+import { CardScreen } from "./screens/CardScreen";
+import { DoneScreen } from "./screens/DoneScreen";
+import { DotsScreen } from "./screens/DotsScreen";
+import { FreeDemoScreen, FreeScreen } from "./screens/FreeScreens";
+import { GuidedDemoScreen, GuidedScreen } from "./screens/GuidedScreens";
+import {
+  FinishingOverlay,
+  FullscreenOverlay,
+  MeterHud,
+  RestOverlay,
+} from "./screens/Overlays";
+import { PositionOverlay } from "./screens/PositionOverlay";
+import { PositionScreen } from "./screens/PositionScreen";
+import type { MeterSnapshot } from "../capture/captureController";
 
 const CONSENT = `Looksy is building an eye-typing system. This page records your webcam's view of your eyes and face (small cropped images), face position measurements, and timing while you look at keys. Nothing is uploaded: everything stays in this browser until you download the file and choose to send it to Ronith. The data may be used to research and build Looksy, including a commercial product and research publications (without your name). You can ask Ronith to delete your data at any time.`;
 
-const DOT_POSITIONS: Array<[number, number]> = [
-  [0.1, 0.1], [0.5, 0.1], [0.9, 0.1],
-  [0.1, 0.5], [0.5, 0.5], [0.9, 0.5],
-  [0.1, 0.9], [0.5, 0.9], [0.9, 0.9],
-  [0.3, 0.3], [0.7, 0.3], [0.3, 0.7], [0.7, 0.7],
-];
-
-const SPEEDS = [600, 450, 300] as const;
-
-/** `?verify=1` — short live path: dots → 5 guided → 5 free → dots. */
-function isVerifyShort(): boolean {
-  try {
-    return new URLSearchParams(window.location.search).get("verify") === "1";
-  } catch {
-    return false;
-  }
-}
-
-/** `?long=1` — ~10 min live session for 06.0c verification. */
-function isLongVerify(): boolean {
-  try {
-    return new URLSearchParams(window.location.search).get("long") === "1";
-  } catch {
-    return false;
-  }
-}
+const REST_SECONDS = 20;
+const REST_EVERY_MS = 4 * 60 * 1000;
 
 export function App() {
   const chromeOk = isChrome();
-  const verifyShort = isVerifyShort() && !isLongVerify();
-  const longVerify = isLongVerify();
-  const [phase, setPhase] = useState<Phase>(() =>
-    loadResumePointer() ? "consent" : "consent",
-  );
+  const [flags] = useState(() => readTestFlags());
+  const { verifyShort, longVerify } = flags;
+
+  const [phase, setPhase] = useState<Phase>("consent");
   const [resumeOffer, setResumeOffer] = useState(loadResumePointer());
   const [agreed, setAgreed] = useState(false);
   const [code, setCode] = useState("");
   const [sessionIndex, setSessionIndex] = useState(1);
   const [pxPerMm, setPxPerMm] = useState<number | null>(null);
-  const [meters, setMeters] = useState<MeterSnapshot | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [zipSize, setZipSize] = useState<number | null>(null);
   const [zipReady, setZipReady] = useState(false);
+  const [zipProgress, setZipProgress] = useState(0);
+  const [finishing, setFinishing] = useState(false);
   const [sessionStats, setSessionStats] = useState<SessionJson | null>(null);
   const [captureError, setCaptureError] = useState<string | null>(null);
   const [redoWord, setRedoWord] = useState(false);
-  const [restLeft, setRestLeft] = useState(20);
-  const [guidedSpeedIdx, setGuidedSpeedIdx] = useState(0);
-  const [countdown, setCountdown] = useState<number | null>(null);
+  const [capture, setCapture] = useState<CaptureController | null>(null);
+
+  // Block progress (lifted so rest / pause / fullscreen never lose place).
+  const [guidedProg, setGuidedProg] = useState<GuidedProgress>(INITIAL_GUIDED);
+  const [freeProg, setFreeProg] = useState<FreeProgress>(INITIAL_FREE);
+
+  // Freeze sources.
+  const [paused, setPaused] = useState(false);
+  const [restActive, setRestActive] = useState(false);
+  const [restLeft, setRestLeft] = useState(REST_SECONDS);
+  const [fullscreenOk, setFullscreenOk] = useState(
+    () => typeof document !== "undefined" && document.fullscreenElement != null,
+  );
+  const [viewport, setViewport] = useState(() => ({
+    w: window.innerWidth,
+    h: window.innerHeight,
+  }));
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const captureRef = useRef<CaptureController | null>(null);
-  const [capture, setCapture] = useState<CaptureController | null>(null);
-  const zipBytesRef = useRef<Uint8Array | null>(null);
-  const sessionStartedAt = useRef<number>(0);
+  const metersRef = useRef<MeterSnapshot | null>(null);
+  const zipFileRef = useRef<File | null>(null);
   const lastRestAt = useRef<number>(0);
-  const pendingAfterRest = useRef<Phase | null>(null);
+  const pausedRef = useRef(false);
+  const finishingRef = useRef(false);
+  const captureStartedRef = useRef(false);
+  const toastTimer = useRef<number | null>(null);
 
   const geo = useMemo((): CollectorKeyboardGeometry | null => {
     if (pxPerMm == null) return null;
     return computeCollectorKeyboardGeometry({
-      viewportWidthPx: window.innerWidth,
-      viewportHeightPx: window.innerHeight,
+      viewportWidthPx: viewport.w,
+      viewportHeightPx: viewport.h,
       mmPerPx: 1 / pxPerMm,
     });
-  }, [pxPerMm]);
+  }, [pxPerMm, viewport.w, viewport.h]);
+
+  const session = COLLECTOR_SESSION_LISTS[sessionIndex - 1];
+
+  const needsFullscreen = FULLSCREEN_PHASES.includes(phase);
+  const fullscreenBlocked = needsFullscreen && !fullscreenOk && !finishing;
+  const frozen = paused || restActive || fullscreenBlocked;
+
+  // Entering a freeze mid-recording aborts the current free word (adjust state
+  // during render so there is no stale frame with recording still on).
+  const [prevFrozen, setPrevFrozen] = useState(false);
+  if (frozen !== prevFrozen) {
+    setPrevFrozen(frozen);
+    if (frozen) {
+      setFreeProg((p) => (p.recording ? { ...p, recording: false } : p));
+    }
+  }
+
+  const phaseRef = useLatest(phase);
+
+  const showToast = (msg: string, ms = 1500) => {
+    setToast(msg);
+    if (toastTimer.current != null) window.clearTimeout(toastTimer.current);
+    toastTimer.current = window.setTimeout(() => setToast(null), ms);
+  };
+  const showToastRef = useLatest(showToast);
+
+  const pushEvent = (type: SessionEvent["type"], detail?: Record<string, unknown>) => {
+    captureRef.current?.getStore().pushEvent({
+      tPerfMs: performance.now(),
+      type,
+      detail,
+    });
+  };
+  const pushEventRef = useLatest(pushEvent);
+
+  // ---- viewport (keyboard geometry follows window resize) -----------------
+  useEffect(() => {
+    let raf = 0;
+    const onResize = () => {
+      cancelAnimationFrame(raf);
+      raf = requestAnimationFrame(() =>
+        setViewport({ w: window.innerWidth, h: window.innerHeight }),
+      );
+    };
+    window.addEventListener("resize", onResize);
+    return () => {
+      cancelAnimationFrame(raf);
+      window.removeEventListener("resize", onResize);
+    };
+  }, []);
+
+  // ---- fullscreen tracking -------------------------------------------------
+  useEffect(() => {
+    const onChange = () => {
+      const on = document.fullscreenElement != null;
+      setFullscreenOk(on);
+      pushEventRef.current(on ? "fullscreen_enter" : "fullscreen_exit", {
+        phase: phaseRef.current,
+      });
+    };
+    document.addEventListener("fullscreenchange", onChange);
+    return () => document.removeEventListener("fullscreenchange", onChange);
+  }, [pushEventRef, phaseRef]);
 
   useEffect(() => {
+    if (!fullscreenBlocked) return;
+    pushEventRef.current("fullscreen_blocked", { phase: phaseRef.current });
+  }, [fullscreenBlocked, pushEventRef, phaseRef]);
+
+  // ---- pause (immediate) ---------------------------------------------------
+  const applyPaused = (on: boolean) => {
+    if (pausedRef.current === on) return;
+    pausedRef.current = on;
+    setPaused(on);
+  };
+  const applyPausedRef = useLatest(applyPaused);
+
+  // ---- rest overlay --------------------------------------------------------
+  const startRest = () => {
+    if (restActive || finishingRef.current) return;
+    if (!FULLSCREEN_PHASES.includes(phaseRef.current)) return;
+    lastRestAt.current = performance.now();
+    setRestLeft(REST_SECONDS);
+    setRestActive(true);
+    pushEvent("rest", { action: "start", phase: phaseRef.current });
+  };
+  const startRestRef = useLatest(startRest);
+
+  const finishRest = () => {
+    setRestActive(false);
+    lastRestAt.current = performance.now();
+    pushEvent("rest", { action: "end", phase: phaseRef.current });
+  };
+  const finishRestRef = useLatest(finishRest);
+
+  // Rest every ~4 min (unscaled — acceptance forces rest via hooks).
+  useEffect(() => {
+    if (!REST_PHASES.includes(phase) || restActive) return;
+    const everyMs = REST_EVERY_MS;
+    const pollMs = 5000;
+    const id = window.setInterval(() => {
+      if (pausedRef.current) return;
+      if (performance.now() - lastRestAt.current > everyMs) {
+        startRestRef.current();
+      }
+    }, pollMs);
+    return () => window.clearInterval(id);
+  }, [phase, restActive, flags, startRestRef]);
+
+  // Rest countdown.
+  useEffect(() => {
+    if (!restActive) return;
+    const t = window.setTimeout(() => {
+      const next = restLeft - 1;
+      setRestLeft(next);
+      if (next <= 0) finishRestRef.current();
+    }, scaledMs(1000, flags));
+    return () => window.clearTimeout(t);
+  }, [restActive, restLeft, flags, finishRestRef]);
+
+  // ---- keyboard: Enter / Space activate the primary button -----------------
+  useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.code === "Enter" || e.code === "Space") {
-        if (phase === "free" || phase === "guided") return;
-        const btn = document.querySelector<HTMLButtonElement>(
-          "[data-primary]:not(:disabled)",
-        );
-        if (btn) {
-          e.preventDefault();
-          btn.click();
-        }
+      if (e.code !== "Enter" && e.code !== "Space") return;
+      const overlay = restActive || fullscreenBlocked || finishing;
+      if (phase === "free" && !overlay) return;
+      const btn = document.querySelector<HTMLButtonElement>(
+        "[data-primary]:not(:disabled)",
+      );
+      if (btn) {
+        e.preventDefault();
+        btn.click();
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [phase]);
+  }, [phase, restActive, fullscreenBlocked, finishing]);
 
-  // Keep capture tag in sync with phase
+  // ---- capture tag follows phase ------------------------------------------
   useEffect(() => {
-    captureRef.current?.setTag({
-      phase,
-      practice: phase === "guided" || phase === "free" ? undefined : false,
-    } as never);
-    captureRef.current?.setTag({ phase });
-  }, [phase]);
-
-  // Rest every ~4 minutes
-  useEffect(() => {
-    if (
-      phase !== "guided" &&
-      phase !== "free" &&
-      phase !== "dots" &&
-      phase !== "dots2"
-    ) {
-      return;
+    if (phase === "guided" || phase === "free") {
+      capture?.setTag({ phase });
+    } else {
+      capture?.setTag({
+        phase,
+        wordId: null,
+        highlightKey: null,
+        practice: false,
+      });
     }
-    const id = window.setInterval(() => {
-      if (performance.now() - lastRestAt.current > 4 * 60 * 1000) {
-        pendingAfterRest.current = phase;
-        setPhase("rest");
-        setRestLeft(20);
-        lastRestAt.current = performance.now();
-      }
-    }, 5000);
-    return () => clearInterval(id);
-  }, [phase]);
+  }, [phase, capture]);
 
-  useEffect(() => {
-    if (phase !== "rest") return;
-    if (restLeft <= 0) {
-      setPhase(pendingAfterRest.current ?? "guided");
-      return;
-    }
-    const t = window.setTimeout(() => setRestLeft((n) => n - 1), 1000);
-    return () => clearTimeout(t);
-  }, [phase, restLeft]);
-
+  // ---- capture start -------------------------------------------------------
   const startCapture = async () => {
     if (!videoRef.current) {
       setCaptureError("Camera video element not ready — tap Retry");
@@ -184,7 +277,6 @@ export function App() {
     }
     setCaptureError(null);
     try {
-      // Tear down any prior failed attempt.
       if (captureRef.current) {
         try {
           await captureRef.current.stop();
@@ -198,87 +290,122 @@ export function App() {
       const cap = new CaptureController(store);
       cap.setListeners({
         onMeters: (m) => {
-          setMeters(m);
-          (
-            window as unknown as { __LOOKSY_METERS?: MeterSnapshot }
-          ).__LOOKSY_METERS = m;
-          if (m.paused && m.allGreen) {
-            if (cap.tryResumeFromMeters()) {
-              setRedoWord(true);
-              setToast("Resumed — redo current word");
-              window.setTimeout(() => setToast(null), 1500);
-            }
-          }
+          metersRef.current = m;
+          lw().__LOOKSY_METERS = m;
+          if (m.paused !== pausedRef.current) applyPausedRef.current(m.paused);
+          if (m.paused && m.allGreen) cap.tryResumeFromMeters();
         },
         onPause: (reason) => {
-          setToast(`Paused: ${reason}`);
+          applyPausedRef.current(true);
+          showToastRef.current(`Paused: ${reason}`, 2500);
+        },
+        onResume: () => {
+          applyPausedRef.current(false);
+          // Redo the current word from its first letter.
+          setRedoWord(true);
+          setGuidedProg((p) => ({ ...p, letterIdx: 0 }));
+          setFreeProg((p) => ({ ...p, recording: false }));
+          showToastRef.current("Resumed — redo current word");
+          window.setTimeout(() => setRedoWord(false), 1500);
         },
       });
       await cap.start(videoRef.current);
       captureRef.current = cap;
       setCapture(cap);
-      sessionStartedAt.current = performance.now();
       lastRestAt.current = performance.now();
-      (
-        window as unknown as { __LOOKSY_CAPTURE_STARTED?: boolean }
-      ).__LOOKSY_CAPTURE_STARTED = true;
+      captureStartedRef.current = true;
+      lw().__LOOKSY_CAPTURE_STARTED = true;
     } catch (err) {
-      const msg = formatCaptureError(err);
-      setCaptureError(msg);
-      (
-        window as unknown as { __LOOKSY_CAPTURE_STARTED?: boolean }
-      ).__LOOKSY_CAPTURE_STARTED = false;
+      setCaptureError(formatCaptureError(err));
+      captureStartedRef.current = false;
+      lw().__LOOKSY_CAPTURE_STARTED = false;
       console.error("[capture start]", err);
     }
   };
 
+  // ---- finish / ZIP --------------------------------------------------------
   const finishSession = async () => {
     const cap = captureRef.current;
-    if (!cap || !geo || pxPerMm == null) return;
-    await cap.flushPipeline();
-    let meta = cap.buildSessionMeta({
-      pxPerMm,
-      keyboard: geo,
-      wordsMeta: { sessionIndex, verifyShort, longVerify },
-      phrasesLicense: MACKENZIE_PHRASE_LICENSE,
-    });
-    meta.packBytes = await cap.getStore().packByteLength();
-    cap.getStore().setSession(meta);
-    const zipT0 = performance.now();
-    const pack = await downloadZip(cap.getStore());
-    const zipBuildMs = performance.now() - zipT0;
-    meta = await cap.finalizeSessionStats(meta, {
-      zipBuildMs,
-      zipBytes: pack.sizeBytes,
-    });
-    zipBytesRef.current = pack.bytes;
-    setZipSize(pack.sizeBytes);
-    setZipReady(true);
-    setSessionStats(meta);
-    const store = cap.getStore();
-    const report = {
-      medianFrameHz: meta.medianFrameHz,
-      p10FrameHz: meta.p10FrameHz,
-      frameCount: meta.frameCount,
-      cropCount: meta.cropCount ?? meta.frameCount * 3,
-      framesWithCropsMissing: meta.framesWithCropsMissing ?? 0,
-      landmarksBytes: store.landmarksByteLength(),
-      zipBytes: meta.zipBytes ?? pack.sizeBytes,
-      packBytes: meta.packBytes ?? null,
-      peakJsHeapBytes: meta.peakJsHeapBytes,
-      stageTimings: meta.stageTimings ?? null,
-      storeMedianMs: meta.storeMedianMs ?? null,
-      storeP90Ms: meta.storeP90Ms ?? null,
-      maxQueueDepth: meta.maxQueueDepth ?? 0,
-      backpressureEvents: meta.backpressureEvents ?? 0,
-      mediapipeDelegate: meta.mediapipeDelegate ?? null,
-      zipBuildMs: meta.zipBuildMs ?? zipBuildMs,
-    };
-    (
-      window as unknown as { __LOOKSY_REPORT?: typeof report }
-    ).__LOOKSY_REPORT = report;
-    await cap.stop();
-    setPhase("done");
+    if (!cap || !geo || pxPerMm == null || finishingRef.current) return;
+    finishingRef.current = true;
+    setFinishing(true);
+    setZipProgress(0);
+    try {
+      await cap.flushPipeline();
+      let meta = cap.buildSessionMeta({
+        pxPerMm,
+        keyboard: geo,
+        wordsMeta: { sessionIndex, verifyShort, longVerify },
+        phrasesLicense: MACKENZIE_PHRASE_LICENSE,
+      });
+      meta.packBytes = await cap.getStore().packByteLength();
+      cap.getStore().setSession(meta);
+      const zipT0 = performance.now();
+      const pack = await downloadZip(cap.getStore(), (done, total) =>
+        setZipProgress(total > 0 ? Math.min(1, done / total) : 0),
+      );
+      const zipBuildMs = performance.now() - zipT0;
+      meta = await cap.finalizeSessionStats(meta, {
+        zipBuildMs,
+        zipBytes: pack.sizeBytes,
+      });
+      zipFileRef.current = pack.file;
+      setZipProgress(1);
+      setZipSize(pack.sizeBytes);
+      setZipReady(true);
+      setSessionStats(meta);
+      const store = cap.getStore();
+      lw().__LOOKSY_REPORT = {
+        medianFrameHz: meta.medianFrameHz,
+        p10FrameHz: meta.p10FrameHz,
+        frameCount: meta.frameCount,
+        cropCount: meta.cropCount ?? meta.frameCount * 3,
+        framesWithCropsMissing: meta.framesWithCropsMissing ?? 0,
+        landmarksBytes: store.landmarksByteLength(),
+        zipBytes: meta.zipBytes ?? pack.sizeBytes,
+        packBytes: meta.packBytes ?? null,
+        peakJsHeapBytes: meta.peakJsHeapBytes,
+        stageTimings: meta.stageTimings ?? null,
+        storeMedianMs: meta.storeMedianMs ?? null,
+        storeP90Ms: meta.storeP90Ms ?? null,
+        maxQueueDepth: meta.maxQueueDepth ?? 0,
+        backpressureEvents: meta.backpressureEvents ?? 0,
+        mediapipeDelegate: meta.mediapipeDelegate ?? null,
+        zipBuildMs: meta.zipBuildMs ?? zipBuildMs,
+        zipFromOpfs: pack.fromOpfs,
+      };
+      await cap.stop();
+      setPhase("done");
+    } catch (err) {
+      console.error("[finish session]", err);
+      showToast(`Couldn't build the file: ${formatCaptureError(err)}`, 6000);
+    } finally {
+      finishingRef.current = false;
+      setFinishing(false);
+    }
+  };
+
+  // ---- resume pointer actions ---------------------------------------------
+  /**
+   * "Start this session again": prefill code + index and clear the partial
+   * OPFS directory so the new capture cannot be mixed with the old one.
+   */
+  const startSessionAgain = async () => {
+    const ptr = resumeOffer;
+    if (!ptr) return;
+    setCode(ptr.participantCode);
+    setSessionIndex(ptr.sessionIndex);
+    try {
+      const store = new SessionStore(ptr.participantCode, ptr.sessionIndex);
+      await store.init();
+      await store.clear();
+    } catch (err) {
+      console.warn("[start again] could not clear partial session", err);
+    }
+    clearResumePointer();
+    setResumeOffer(null);
+    setAgreed(true);
+    setPhase("session_pick");
   };
 
   const downloadPartialResume = async () => {
@@ -287,7 +414,7 @@ export function App() {
     const store = new SessionStore(ptr.participantCode, ptr.sessionIndex);
     const ok = await store.openExisting();
     if (!ok) {
-      setToast("No partial session found");
+      showToast("No partial session found");
       clearResumePointer();
       setResumeOffer(null);
       return;
@@ -324,25 +451,60 @@ export function App() {
       });
     }
     const pack = await downloadZip(store);
-    const blob = new Blob([
-      pack.bytes.buffer.slice(
-        pack.bytes.byteOffset,
-        pack.bytes.byteOffset + pack.bytes.byteLength,
-      ) as ArrayBuffer,
-    ], { type: "application/zip" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = store.zipFilename();
-    a.click();
-    URL.revokeObjectURL(url);
+    triggerFileDownload(pack.file, store.zipFilename());
     clearResumePointer();
     setResumeOffer(null);
   };
 
+  // ---- acceptance hooks ----------------------------------------------------
+  const stateRef = useLatest({
+    phase,
+    guidedProg,
+    freeProg,
+    restActive,
+    restLeft,
+    fullscreenOk,
+    fullscreenBlocked,
+    paused,
+    frozen,
+    sessionIndex,
+    code,
+    zipProgress,
+    zipReady,
+    finishing,
+  });
+  const forceRestRef = useLatest(() => startRestRef.current());
+  useMountEffect(() => {
+    if (!flags.acceptance) return;
+    const w = lw();
+    w.__LOOKSY_SCREEN_ENTRY_COUNTS ??= {};
+    w.__LOOKSY_FORCE_REST = () => forceRestRef.current();
+    w.__LOOKSY_FORCE_PAUSE = (on: boolean) => {
+      const cap = captureRef.current;
+      if (cap) cap.setForcePause(on);
+      else applyPausedRef.current(on);
+    };
+    w.__LOOKSY_GET_STATE = () => {
+      const tag = captureRef.current?.getTag();
+      return {
+        ...stateRef.current,
+        captureStarted: captureStartedRef.current,
+        wordId: tag?.wordId ?? null,
+        highlightKey: tag?.highlightKey ?? null,
+        tagPhase: tag?.phase ?? null,
+        tagPractice: tag?.practice ?? null,
+        dotIndex: tag?.dotIndex ?? null,
+        dotPhase: tag?.dotPhase ?? null,
+      };
+    };
+    return () => {
+      delete w.__LOOKSY_FORCE_REST;
+      delete w.__LOOKSY_FORCE_PAUSE;
+      delete w.__LOOKSY_GET_STATE;
+    };
+  });
+
   const progress = phaseProgress(phase);
-  const liveHz = meters?.liveHz ?? null;
-  const belowHz = meters?.belowTargetHz ?? false;
 
   if (!chromeOk) {
     return (
@@ -355,6 +517,10 @@ export function App() {
     );
   }
 
+  const returnToFullscreen = () => {
+    void document.documentElement.requestFullscreen?.().catch(() => {});
+  };
+
   return (
     <div className="app">
       <div className="progress">
@@ -363,55 +529,8 @@ export function App() {
           <span style={{ width: `${progress.pct}%` }} />
         </div>
         <span>~{progress.eta}</span>
-        {liveHz != null ? (
-          <span className={belowHz ? "hz hz-bad" : "hz"}>
-            {liveHz.toFixed(0)} Hz{belowHz ? " (<27)" : ""}
-          </span>
-        ) : null}
-        {meters?.mediapipeDelegate ? (
-          <span className="hz" data-testid="mp-delegate">
-            {meters.mediapipeDelegate}
-          </span>
-        ) : null}
+        <MeterHud metersRef={metersRef} />
       </div>
-
-      {meters?.stageTimings ? (
-        <div
-          className="timing-overlay"
-          data-testid="stage-timings"
-          style={{
-            position: "fixed",
-            left: 8,
-            bottom: 8,
-            zIndex: 30,
-            fontFamily: "var(--mono)",
-            fontSize: 11,
-            background: "rgba(0,0,0,0.72)",
-            color: "var(--fg-dim)",
-            padding: "8px 10px",
-            borderRadius: 8,
-            lineHeight: 1.45,
-            pointerEvents: "none",
-          }}
-        >
-          <div>
-            q {meters.queueDepth}/{meters.maxQueueDepth}
-            {meters.backpressureEvents > 0
-              ? ` · bp ${meters.backpressureEvents}`
-              : ""}
-          </div>
-          {(
-            ["draw", "detect", "crop", "encode", "store"] as const
-          ).map((k) => {
-            const s = meters.stageTimings?.[k];
-            return (
-              <div key={k}>
-                {k} {s?.medianMs?.toFixed(1) ?? "—"}/{s?.p90Ms?.toFixed(1) ?? "—"} ms
-              </div>
-            );
-          })}
-        </div>
-      ) : null}
 
       {/* Hidden persistent video for continuous capture */}
       <video
@@ -431,19 +550,18 @@ export function App() {
         <div className="screen">
           <h1 className="brand">Looksy</h1>
           <p>A previous session was interrupted.</p>
+          <p className="tip" data-testid="resume-honesty">
+            The recording cannot be continued. “Start this session again”
+            begins a fresh capture and replaces the partial recording in this
+            browser, so download it first if you want to keep it.
+          </p>
           <div className="row">
             <button
               className="btn"
               type="button"
-              onClick={() => {
-                setCode(resumeOffer.participantCode);
-                setSessionIndex(resumeOffer.sessionIndex);
-                setResumeOffer(null);
-                setAgreed(true);
-                setPhase("session_pick");
-              }}
+              onClick={() => void startSessionAgain()}
             >
-              Resume session
+              Start this session again
             </button>
             <button
               className="btn btn-ghost"
@@ -574,7 +692,7 @@ export function App() {
       {phase === "position" ? (
         <PositionScreen
           videoRef={videoRef}
-          meters={meters}
+          metersRef={metersRef}
           verifyShort={verifyShort}
           captureError={captureError}
           onStartCapture={() => void startCapture()}
@@ -589,10 +707,16 @@ export function App() {
 
       {phase === "dots" || phase === "dots2" ? (
         <DotsScreen
+          phaseKey={phase}
           fast={verifyShort}
+          timeScale={flags.timeScale}
+          flags={flags}
+          frozen={frozen}
+          capture={capture}
+          pxPerMm={pxPerMm}
           onDone={() => {
-            if (phase === "dots") {
-              setGuidedSpeedIdx(0);
+            if (phaseRef.current === "dots") {
+              setGuidedProg(INITIAL_GUIDED);
               setPhase(verifyShort || longVerify ? "guided" : "guided_demo");
             } else {
               void finishSession();
@@ -603,9 +727,9 @@ export function App() {
 
       {phase === "guided_demo" ? (
         <GuidedDemoScreen
-          speedMs={SPEEDS[guidedSpeedIdx]!}
-          countdown={countdown}
-          setCountdown={setCountdown}
+          speedMs={SPEEDS[guidedProg.speedIdx] ?? SPEEDS[0]}
+          flags={flags}
+          frozen={frozen}
           onDone={() => setPhase("guided")}
         />
       ) : null}
@@ -613,20 +737,28 @@ export function App() {
       {phase === "guided" && geo ? (
         <GuidedScreen
           geo={geo}
-          words={COLLECTOR_SESSION_LISTS[sessionIndex - 1]?.guided ?? []}
-          speedIdx={guidedSpeedIdx}
+          session={session}
+          prog={guidedProg}
+          setProg={setGuidedProg}
           capture={capture}
+          flags={flags}
+          frozen={frozen}
           redoWord={redoWord}
-          clearRedo={() => setRedoWord(false)}
           shortVerify={verifyShort}
           longVerify={longVerify}
           onSpeedComplete={() => {
             if (verifyShort || longVerify) {
+              setFreeProg(INITIAL_FREE);
               setPhase("free");
               return;
             }
-            if (guidedSpeedIdx < SPEEDS.length - 1) {
-              setGuidedSpeedIdx((i) => i + 1);
+            if (guidedProg.speedIdx < SPEEDS.length - 1) {
+              setGuidedProg((p) => ({
+                speedIdx: p.speedIdx + 1,
+                wordIdx: 0,
+                letterIdx: 0,
+                practiceDone: true,
+              }));
               setPhase("guided_demo");
             } else {
               setPhase("free_demo");
@@ -635,23 +767,31 @@ export function App() {
         />
       ) : null}
 
-      {phase === "free_demo" ? (
-        <FreeDemoScreen onDone={() => setPhase("free")} />
+      {phase === "free_demo" && geo ? (
+        <FreeDemoScreen
+          geo={geo}
+          flags={flags}
+          frozen={frozen}
+          onDone={() => {
+            setFreeProg(INITIAL_FREE);
+            setPhase("free");
+          }}
+        />
       ) : null}
 
       {phase === "free" && geo ? (
         <FreeScreen
           geo={geo}
-          words={COLLECTOR_SESSION_LISTS[sessionIndex - 1]?.free ?? []}
+          session={session}
+          prog={freeProg}
+          setProg={setFreeProg}
           capture={capture}
+          flags={flags}
+          frozen={frozen}
           redoWord={redoWord}
-          clearRedo={() => setRedoWord(false)}
           shortVerify={verifyShort}
           longVerify={longVerify}
-          onToast={(m) => {
-            setToast(m);
-            window.setTimeout(() => setToast(null), 1200);
-          }}
+          onToast={(m) => showToast(m, 1200)}
           onDone={() => {
             captureRef.current?.setTag({ phase: "dots2" });
             setPhase("dots2");
@@ -659,44 +799,19 @@ export function App() {
         />
       ) : null}
 
-      {phase === "rest" ? (
-        <div className="screen">
-          <h1 className="brand">Looksy</h1>
-          <p>Look away and blink</p>
-          <p style={{ fontSize: 48 }}>{restLeft}</p>
-          {restLeft <= 10 ? (
-            <button
-              className="btn"
-              data-primary
-              type="button"
-              onClick={() => setPhase(pendingAfterRest.current ?? "guided")}
-            >
-              Continue
-            </button>
-          ) : null}
-        </div>
-      ) : null}
-
       {phase === "done" ? (
         <DoneScreen
           zipSize={zipSize}
           zipReady={zipReady}
+          zipProgress={zipProgress}
           stats={sessionStats}
           onDownload={() => {
-            const bytes = zipBytesRef.current;
-            if (!bytes) return;
-            const blob = new Blob([
-              bytes.buffer.slice(
-                bytes.byteOffset,
-                bytes.byteOffset + bytes.byteLength,
-              ) as ArrayBuffer,
-            ], { type: "application/zip" });
-            const url = URL.createObjectURL(blob);
-            const a = document.createElement("a");
-            a.href = url;
-            a.download = `looksy-${code || "demo"}-s${sessionIndex}.zip`;
-            a.click();
-            URL.revokeObjectURL(url);
+            const file = zipFileRef.current;
+            if (!file) return;
+            triggerFileDownload(
+              file,
+              `looksy-${code || "demo"}-s${sessionIndex}.zip`,
+            );
             writeNextSession(code, Math.min(6, sessionIndex + 1));
             clearResumePointer();
           }}
@@ -715,21 +830,36 @@ export function App() {
           }}
           onDelete={() => {
             void captureRef.current?.getStore().clear();
-            zipBytesRef.current = null;
+            zipFileRef.current = null;
             setZipReady(false);
             setZipSize(null);
+            setZipProgress(0);
             setSessionStats(null);
-            setToast("Deleted from this browser");
+            showToast("Deleted from this browser");
           }}
         />
       ) : null}
 
-      {meters?.paused ? (
-        <div className="screen" style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.85)", zIndex: 20 }}>
-          <PositionOverlay meters={meters} videoRef={videoRef} />
+      {paused ? (
+        <div className="overlay overlay-pause" data-testid="pause-overlay">
+          <PositionOverlay metersRef={metersRef} videoRef={videoRef} />
           <p>Reposition — resume when meters are green</p>
         </div>
       ) : null}
+
+      {restActive ? (
+        <RestOverlay
+          left={restLeft}
+          canSkip={restLeft <= 10}
+          onContinue={() => finishRestRef.current()}
+        />
+      ) : null}
+
+      {fullscreenBlocked ? (
+        <FullscreenOverlay onReturn={returnToFullscreen} />
+      ) : null}
+
+      {finishing ? <FinishingOverlay progress={zipProgress} /> : null}
 
       {toast ? <div className="toast">{toast}</div> : null}
     </div>
@@ -750,97 +880,9 @@ function phaseProgress(phase: Phase): { label: string; pct: number; eta: string 
     free_demo: { label: "Free", pct: 60, eta: "7 min" },
     free: { label: "Free", pct: 80, eta: "4 min" },
     dots2: { label: "13-dot check", pct: 92, eta: "1 min" },
-    rest: { label: "Rest", pct: 70, eta: "—" },
     done: { label: "Download", pct: 100, eta: "0 min" },
   };
   return map[phase];
-}
-
-function CardScreen(props: { onContinue: (pxPerMm: number) => void }) {
-  const ref = useRef<HTMLDivElement>(null);
-  return (
-    <div className="screen">
-      <h1 className="brand">Looksy</h1>
-      <p>Match this rectangle to a credit card held flat on the screen.</p>
-      <div className="card-measure" ref={ref} />
-      <button
-        className="btn"
-        data-primary
-        type="button"
-        onClick={() => {
-          const el = ref.current;
-          if (!el) return;
-          props.onContinue(calibrateFromCardWidthPx(el.getBoundingClientRect().width).pxPerMm);
-        }}
-      >
-        Continue
-      </button>
-    </div>
-  );
-}
-
-function PositionOverlay(props: {
-  meters: MeterSnapshot | null;
-  videoRef: RefObject<HTMLVideoElement | null>;
-}) {
-  const m = props.meters;
-  const outlineStyle: CSSProperties = {
-    left: `${((m?.faceCentreNormX ?? 0.5) - (m?.faceSizeNorm ?? 0.3) / 2) * 100}%`,
-    top: `${((m?.faceCentreNormY ?? 0.42) - (m?.faceSizeNorm ?? 0.3) / 1.4) * 100}%`,
-    width: `${(m?.faceSizeNorm ?? 0.3) * 100}%`,
-    height: `${(m?.faceSizeNorm ?? 0.3) * 120}%`,
-  };
-  return (
-    <>
-      <div className="preview-wrap">
-        {/* Mirror of live video via CSS — same element is offscreen; clone stream display */}
-        <video
-          muted
-          playsInline
-          autoPlay
-          ref={(el) => {
-            if (el && props.videoRef.current?.srcObject) {
-              el.srcObject = props.videoRef.current.srcObject;
-              void el.play();
-            }
-          }}
-        />
-        <div
-          className={`face-outline${m?.faceOk ? " ok" : ""}`}
-          style={outlineStyle}
-        />
-      </div>
-      <div className="meter">
-        Distance {m?.distanceMm != null ? `${(m.distanceMm / 10).toFixed(0)} cm` : "—"}
-        <div className="meter-track">
-          <div className="meter-band" style={{ left: "25%", width: "50%" }} />
-          <div className="meter-needle" style={{ left: `${(m?.distanceFrac ?? 0.5) * 100}%` }} />
-        </div>
-        <div className="row" style={{ justifyContent: "space-between" }}>
-          <span>closer ←</span>
-          <span>→ further</span>
-        </div>
-      </div>
-      <div className="meter">
-        Lighting:{" "}
-        <strong
-          style={{
-            color:
-              m?.lighting === "ok"
-                ? "var(--ok)"
-                : m?.lighting === "warn"
-                  ? "var(--warn)"
-                  : "var(--bad)",
-          }}
-        >
-          {m?.lighting ?? "—"}
-        </strong>
-        {m && m.lighting !== "ok" ? (
-          <div className="tip">add light in front of you</div>
-        ) : null}
-      </div>
-    </>
-  );
 }
 
 function formatCaptureError(err: unknown): string {
@@ -865,683 +907,4 @@ function formatCaptureError(err: unknown): string {
   if (msg) return msg;
   if (name && name !== "Error") return name;
   return "Capture failed to start";
-}
-
-function PositionScreen(props: {
-  videoRef: RefObject<HTMLVideoElement | null>;
-  meters: MeterSnapshot | null;
-  onStartCapture: () => void;
-  onRetry: () => void;
-  onContinue: () => void;
-  captureError: string | null;
-  verifyShort?: boolean;
-}) {
-  const [okFor, setOkFor] = useState(0);
-  const started = useRef(false);
-
-  useEffect(() => {
-    if (!started.current) {
-      started.current = true;
-      props.onStartCapture();
-    }
-  }, [props]);
-
-  const positionReady =
-    !props.captureError &&
-    (props.meters?.allGreen ||
-      (Boolean(props.verifyShort) &&
-        props.meters?.faceCentreNormX != null &&
-        (props.meters.liveHz ?? 0) >= 20));
-
-  useEffect(() => {
-    if (!positionReady) {
-      const t = window.setTimeout(() => setOkFor(0), 0);
-      return () => clearTimeout(t);
-    }
-    const id = window.setInterval(() => setOkFor((n) => n + 100), 100);
-    return () => clearInterval(id);
-  }, [positionReady]);
-
-  const ready = okFor >= (props.verifyShort ? 600 : 2000);
-
-  return (
-    <div className="screen" data-testid="position-screen">
-      {props.captureError ? (
-        <div className="capture-error" role="alert" data-testid="capture-error">
-          <h1 className="brand">Looksy</h1>
-          <p className="capture-error-title">Couldn’t start capture</p>
-          <p className="capture-error-reason">{props.captureError}</p>
-          <button
-            className="btn"
-            data-primary
-            type="button"
-            data-testid="capture-retry"
-            onClick={props.onRetry}
-          >
-            Retry
-          </button>
-        </div>
-      ) : (
-        <>
-          <PositionOverlay meters={props.meters} videoRef={props.videoRef} />
-          <div
-            data-testid="meter-values"
-            style={{ fontFamily: "var(--mono)", fontSize: 12, color: "var(--fg-dim)" }}
-          >
-            face {props.meters?.faceOk ? "ok" : "—"} · dist{" "}
-            {props.meters?.distanceMm?.toFixed(0) ?? "—"}mm · bright{" "}
-            {props.meters?.eyeBrightness?.toFixed(0) ?? "—"} · contrast{" "}
-            {props.meters?.eyeContrast?.toFixed(0) ?? "—"}
-          </div>
-          <button
-            className="btn"
-            data-primary
-            type="button"
-            disabled={!ready}
-            onClick={props.onContinue}
-          >
-            Continue
-          </button>
-        </>
-      )}
-    </div>
-  );
-}
-
-function DotsScreen(props: { onDone: () => void; fast?: boolean }) {
-  const [i, setI] = useState(0);
-  const [progress, setProgress] = useState(0);
-  const [pos, setPos] = useState<{ x: number; y: number }>({
-    x: DOT_POSITIONS[0]![0],
-    y: DOT_POSITIONS[0]![1],
-  });
-  const dwellMs = props.fast ? 350 : 1200;
-  const glideMs = props.fast ? 80 : 300;
-
-  useEffect(() => {
-    let cancelled = false;
-    const run = async () => {
-      for (let d = 0; d < DOT_POSITIONS.length; d++) {
-        if (cancelled) return;
-        setI(d);
-        const target = DOT_POSITIONS[d]!;
-        setPos({ x: target[0], y: target[1] });
-        const start = performance.now();
-        await new Promise<void>((resolve) => {
-          const step = (now: number) => {
-            if (cancelled) return resolve();
-            const t = Math.min(1, (now - start) / dwellMs);
-            setProgress(t);
-            if (t < 1) requestAnimationFrame(step);
-            else resolve();
-          };
-          requestAnimationFrame(step);
-        });
-        if (d < DOT_POSITIONS.length - 1) {
-          const next = DOT_POSITIONS[d + 1]!;
-          const glideStart = performance.now();
-          await new Promise<void>((resolve) => {
-            const step = (now: number) => {
-              if (cancelled) return resolve();
-              const t = Math.min(1, (now - glideStart) / glideMs);
-              setPos({
-                x: target[0] + (next[0] - target[0]) * t,
-                y: target[1] + (next[1] - target[1]) * t,
-              });
-              if (t < 1) requestAnimationFrame(step);
-              else resolve();
-            };
-            requestAnimationFrame(step);
-          });
-        }
-      }
-      props.onDone();
-    };
-    void run();
-    return () => {
-      cancelled = true;
-    };
-  }, [props, dwellMs, glideMs]);
-
-  const scale = 1 - progress * 0.85;
-  return (
-    <div className="screen" style={{ position: "relative" }}>
-      <div style={{ position: "absolute", top: 12, right: 16, color: "var(--fg-dim)" }}>
-        {i + 1} / 13
-      </div>
-      <div
-        className="dot-target"
-        style={{
-          left: `${pos.x * 100}%`,
-          top: `${pos.y * 100}%`,
-          transform: `translate(-50%, -50%) scale(${scale})`,
-          boxShadow: `0 0 0 ${4 + (1 - progress) * 18}px rgba(61,214,198,${0.35 * (1 - progress)})`,
-        }}
-      />
-    </div>
-  );
-}
-
-function GuidedDemoScreen(props: {
-  speedMs: number;
-  countdown: number | null;
-  setCountdown: (n: number | null) => void;
-  onDone: () => void;
-}) {
-  const [demoLetter, setDemoLetter] = useState(0);
-  const word = "cat";
-
-  useEffect(() => {
-    let cancelled = false;
-    const run = async () => {
-      // 3s demo of one word at this speed
-      for (let li = 0; li < word.length; li++) {
-        if (cancelled) return;
-        setDemoLetter(li);
-        await new Promise((r) => setTimeout(r, props.speedMs));
-      }
-      for (const n of [3, 2, 1]) {
-        if (cancelled) return;
-        props.setCountdown(n);
-        await new Promise((r) => setTimeout(r, 1000));
-      }
-      props.setCountdown(null);
-      props.onDone();
-    };
-    void run();
-    return () => {
-      cancelled = true;
-    };
-  }, [props]);
-
-  return (
-    <div className="screen">
-      <p className="prompt">
-        {word.split("").map((ch, i) => (
-          <span key={i} className={i === demoLetter ? "current" : undefined}>
-            {ch}
-          </span>
-        ))}
-      </p>
-      {props.countdown != null ? (
-        <p style={{ fontSize: 72 }}>{props.countdown}</p>
-      ) : (
-        <p style={{ color: "var(--fg-dim)" }}>Demo · {props.speedMs} ms/letter</p>
-      )}
-    </div>
-  );
-}
-
-function FreeDemoScreen(props: { onDone: () => void }) {
-  const [t, setT] = useState(0);
-  const word = "home";
-  useEffect(() => {
-    const start = performance.now();
-    let raf = 0;
-    const step = (now: number) => {
-      const u = Math.min(1, (now - start) / 10000);
-      setT(u);
-      if (u < 1) raf = requestAnimationFrame(step);
-      else props.onDone();
-    };
-    raf = requestAnimationFrame(step);
-    return () => cancelAnimationFrame(raf);
-  }, [props]);
-
-  const letter = Math.min(word.length - 1, Math.floor(t * word.length));
-  return (
-    <div className="screen">
-      <p className="prompt">{word}</p>
-      <p style={{ color: "var(--fg-dim)" }}>
-        press Space, look at each letter in turn, press Space
-      </p>
-      <div
-        className="dot-target"
-        style={{
-          left: `${20 + letter * 15}%`,
-          top: "60%",
-          opacity: 0.7,
-        }}
-      />
-    </div>
-  );
-}
-
-function GuidedScreen(props: {
-  geo: CollectorKeyboardGeometry;
-  words: CollectorWordTag[];
-  speedIdx: number;
-  capture: CaptureController | null;
-  redoWord: boolean;
-  clearRedo: () => void;
-  onSpeedComplete: () => void;
-  shortVerify?: boolean;
-  longVerify?: boolean;
-}) {
-  const practice = props.words.slice(0, 5);
-  const perSpeed = Math.floor((props.words.length - 5) / 3);
-  const scoredStart = 5 + props.speedIdx * perSpeed;
-  const scored = props.words.slice(scoredStart, scoredStart + perSpeed);
-  // ~4 min guided: ~120 words at 450ms/letter
-  const longList = props.words.slice(0, Math.min(120, props.words.length));
-  const [ready, setReady] = useState(
-    props.shortVerify || props.longVerify ? false : props.speedIdx > 0,
-  );
-  const [wordIdx, setWordIdx] = useState(0);
-  const [letterIdx, setLetterIdx] = useState(0);
-  const [ring, setRing] = useState(1);
-  const list = props.shortVerify
-    ? practice
-    : props.longVerify
-      ? longList
-      : ready
-        ? scored
-        : practice;
-  const word = list[wordIdx];
-  const speed = props.shortVerify
-    ? 300
-    : props.longVerify
-      ? 450
-      : (SPEEDS[props.speedIdx] ?? 450);
-
-  useEffect(() => {
-    if (!props.redoWord) return;
-    const t = window.setTimeout(() => {
-      setLetterIdx(0);
-      props.clearRedo();
-    }, 0);
-    return () => clearTimeout(t);
-  }, [props.redoWord, props]);
-
-  useEffect(() => {
-    if (!word) {
-      if (props.shortVerify || props.longVerify || ready) props.onSpeedComplete();
-      return;
-    }
-    const isPractice = props.shortVerify || props.longVerify ? true : !ready;
-    props.capture?.setTag({
-      phase: "guided",
-      wordId: word.id,
-      practice: isPractice,
-      highlightKey: word.word[0] ?? null,
-    });
-    const letters = word.word.split("");
-    let cancelled = false;
-    const run = async () => {
-      for (let li = 0; li < letters.length; li++) {
-        if (cancelled) return;
-        setLetterIdx(li);
-        const paintStart = performance.now();
-        await new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r())));
-        const paintMs = performance.now();
-        props.capture?.setTag({
-          highlightKey: letters[li]!,
-          highlightPaintPerfMs: paintMs,
-          wordId: word.id,
-          practice: isPractice,
-          phase: "guided",
-        });
-        void paintStart;
-        const start = performance.now();
-        await new Promise<void>((resolve) => {
-          const step = (now: number) => {
-            if (cancelled) return resolve();
-            const t = Math.min(1, (now - start) / speed);
-            setRing(1 - t);
-            if (t < 1) requestAnimationFrame(step);
-            else resolve();
-          };
-          requestAnimationFrame(step);
-        });
-      }
-      await new Promise((r) =>
-        setTimeout(r, props.shortVerify ? 200 : props.longVerify ? 400 : 1000),
-      );
-      setWordIdx((w) => w + 1);
-      setLetterIdx(0);
-    };
-    void run();
-    return () => {
-      cancelled = true;
-    };
-  }, [word, ready, speed, props]);
-
-  if (!ready && !props.shortVerify && !props.longVerify) {
-    return (
-      <div className="screen">
-        <p className="prompt">{word?.word ?? "…"}</p>
-        <KeyboardView geo={props.geo} lit={word?.word[letterIdx] ?? null} ring={ring} />
-        {wordIdx >= practice.length ? (
-          <button
-            className="btn"
-            data-primary
-            type="button"
-            onClick={() => {
-              setReady(true);
-              setWordIdx(0);
-            }}
-          >
-            Ready?
-          </button>
-        ) : (
-          <p style={{ color: "var(--fg-dim)" }}>Practice (not scored)</p>
-        )}
-      </div>
-    );
-  }
-
-  if (!word) return null;
-  return (
-    <div className="screen">
-      <p className="prompt">
-        {word.word.split("").map((ch, i) => (
-          <span key={i} className={i === letterIdx ? "current" : undefined}>
-            {ch}
-          </span>
-        ))}
-      </p>
-      <KeyboardView geo={props.geo} lit={word.word[letterIdx] ?? null} ring={ring} />
-    </div>
-  );
-}
-
-function FreeScreen(props: {
-  geo: CollectorKeyboardGeometry;
-  words: CollectorWordTag[];
-  capture: CaptureController | null;
-  redoWord: boolean;
-  clearRedo: () => void;
-  onToast: (m: string) => void;
-  onDone: () => void;
-  shortVerify?: boolean;
-  longVerify?: boolean;
-}) {
-  const phraseWords = MACKENZIE_PHRASES_10.flatMap((p, pi) =>
-    p.split(/\s+/).map((w, wi) => ({
-      id: `phrase-${pi}-${wi}`,
-      word: w.toLowerCase().replace(/[^a-z]/g, ""),
-      block: "free" as const,
-      session: 0,
-      repeat: 1,
-      phrase: p,
-      phraseWordIndex: wi,
-    })),
-  ).filter((w) => w.word.length > 0);
-
-  const practice = props.words.slice(0, 5);
-  const scored = [...props.words.slice(5, 25), ...phraseWords.slice(0, 20)];
-  // ~5 min free: ~40 words × ~7.5 s
-  const longItems = [...props.words.slice(0, 30), ...phraseWords.slice(0, 15)];
-  const [ready, setReady] = useState(false);
-  const [idx, setIdx] = useState(0);
-  const [recording, setRecording] = useState(false);
-  const items = props.shortVerify
-    ? practice
-    : props.longVerify
-      ? longItems
-      : ready
-        ? scored
-        : practice;
-  const item = items[idx];
-  const autoFree = Boolean(props.shortVerify || props.longVerify);
-  const freeDwellMs = props.longVerify ? 7500 : 700;
-
-  useEffect(() => {
-    if (!props.redoWord) return;
-    const t = window.setTimeout(() => {
-      setRecording(false);
-      props.clearRedo();
-    }, 0);
-    return () => clearTimeout(t);
-  }, [props.redoWord, props]);
-
-  useEffect(() => {
-    if (!item) return;
-    props.capture?.setTag({
-      phase: "free",
-      wordId: item.id,
-      practice: autoFree ? true : !ready,
-      highlightKey: null,
-    });
-  }, [item, ready, props.capture, autoFree]);
-
-  // Short/long verify: auto Space cadence.
-  useEffect(() => {
-    if (!autoFree || !item) return;
-    let cancelled = false;
-    const run = async () => {
-      props.capture?.pulseEvent("space");
-      setRecording(true);
-      await new Promise((r) => setTimeout(r, freeDwellMs));
-      if (cancelled) return;
-      props.capture?.pulseEvent("space");
-      setRecording(false);
-      setIdx((i) => i + 1);
-    };
-    void run();
-    return () => {
-      cancelled = true;
-    };
-  }, [item, autoFree, freeDwellMs, props.capture]);
-
-  useEffect(() => {
-    if (autoFree) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.code === "Space") {
-        e.preventDefault();
-        props.capture?.pulseEvent("space");
-        if (!recording) setRecording(true);
-        else {
-          setRecording(false);
-          setIdx((i) => i + 1);
-        }
-      }
-      if (e.key.toLowerCase() === "r" && recording) {
-        props.capture?.pulseEvent("r");
-        props.onToast("marked, retype");
-        setRecording(false);
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [recording, props, autoFree]);
-
-  useEffect(() => {
-    if (autoFree) {
-      if (idx >= items.length) props.onDone();
-      return;
-    }
-    if (!ready && idx >= practice.length) {
-      /* wait for Ready */
-      return;
-    }
-    if (ready && idx >= items.length) props.onDone();
-  }, [idx, ready, items.length, practice.length, props, autoFree]);
-
-  if (!autoFree && !ready && idx >= practice.length) {
-    return (
-      <div className="screen">
-        <button className="btn" data-primary type="button" onClick={() => { setReady(true); setIdx(0); }}>
-          Ready?
-        </button>
-      </div>
-    );
-  }
-
-  if (!item) return null;
-  const phrase =
-    "phrase" in item && typeof item.phrase === "string" ? item.phrase : null;
-
-  return (
-    <div className="screen">
-      <p style={{ color: "var(--fg-dim)", fontSize: 13 }}>
-        Look at each letter as if typing. Press Space when done.
-      </p>
-      {phrase ? (
-        <p className="prompt">
-          {phrase.split(/\s+/).map((w, i) => (
-            <span key={i}>
-              {i > 0 ? " " : null}
-              <span
-                className={
-                  i === (item as { phraseWordIndex?: number }).phraseWordIndex
-                    ? "current"
-                    : undefined
-                }
-              >
-                {w}
-              </span>
-            </span>
-          ))}
-        </p>
-      ) : (
-        <p className="prompt">{item.word}</p>
-      )}
-      <div className={`space-icon${recording ? " rec" : ""}`}>
-        <span className="dot" />
-      </div>
-      <KeyboardView geo={props.geo} lit={null} ring={0} />
-      {!ready ? <p style={{ color: "var(--fg-dim)" }}>Practice</p> : null}
-    </div>
-  );
-}
-
-function KeyboardView(props: {
-  geo: CollectorKeyboardGeometry;
-  lit: string | null;
-  ring: number;
-}) {
-  const { geo } = props;
-  return (
-    <div
-      className="keyboard"
-      style={{
-        width: Math.min(geo.viewportWidthPx, window.innerWidth - 24),
-        height: geo.keyboard.heightPx + 24,
-        position: "relative",
-      }}
-    >
-      {geo.keys.map((k) => {
-        const lit = props.lit === k.id;
-        const scale = Math.min(1, (window.innerWidth - 24) / geo.viewportWidthPx);
-        return (
-          <div
-            key={k.id}
-            className={`key${lit ? " lit" : ""}`}
-            style={{
-              left: (k.xPx - geo.keyboard.xPx) * scale,
-              top: (k.yPx - geo.keyboard.yPx) * scale,
-              width: k.widthPx * scale,
-              height: k.heightPx * scale,
-              fontSize: Math.max(12, k.widthPx * scale * 0.45),
-            }}
-          >
-            {k.label}
-            {lit ? (
-              <svg className="key-ring" viewBox="0 0 36 36">
-                <circle
-                  cx="18"
-                  cy="18"
-                  r="15"
-                  fill="none"
-                  stroke="rgba(255,255,255,0.85)"
-                  strokeWidth="3"
-                  strokeDasharray={`${props.ring * 94} 94`}
-                  transform="rotate(-90 18 18)"
-                />
-              </svg>
-            ) : null}
-          </div>
-        );
-      })}
-    </div>
-  );
-}
-
-function DoneScreen(props: {
-  zipSize: number | null;
-  zipReady: boolean;
-  stats: SessionJson | null;
-  onDownload: () => void;
-  onDownloadSessionJson: () => void;
-  onDelete: () => void;
-}) {
-  const mb =
-    props.zipSize != null ? (props.zipSize / (1024 * 1024)).toFixed(2) : "—";
-  const s = props.stats;
-  const fmt = (n: number | null | undefined, digits = 1) =>
-    n == null || !Number.isFinite(n) ? "—" : n.toFixed(digits);
-  const fmtBytes = (n: number | null | undefined) => {
-    if (n == null || !Number.isFinite(n)) return "—";
-    if (n >= 1e6) return `${(n / 1e6).toFixed(2)} MB`;
-    if (n >= 1e3) return `${(n / 1e3).toFixed(1)} KB`;
-    return `${n} B`;
-  };
-  return (
-    <div className="screen">
-      <h1 className="brand">Looksy</h1>
-      <button
-        className="btn"
-        data-primary
-        type="button"
-        disabled={!props.zipReady}
-        onClick={props.onDownload}
-        style={{ fontSize: 22, padding: "16px 28px" }}
-      >
-        Download your data ({mb} MB)
-      </button>
-      <button
-        className="btn btn-ghost"
-        type="button"
-        disabled={!s}
-        onClick={props.onDownloadSessionJson}
-        data-testid="download-session-json"
-      >
-        Download session.json only
-      </button>
-      {s ? (
-        <div
-          className="card"
-          data-testid="session-stats"
-          style={{
-            fontFamily: "var(--mono)",
-            fontSize: 12,
-            lineHeight: 1.55,
-            textAlign: "left",
-          }}
-        >
-          <strong style={{ fontFamily: "var(--sans)", fontSize: 14 }}>
-            Session stats
-          </strong>
-          <div>median Hz {fmt(s.medianFrameHz, 2)} · p10 {fmt(s.p10FrameHz, 2)}</div>
-          <div>
-            store {fmt(s.storeMedianMs)}/{fmt(s.storeP90Ms)} ms (med/p90)
-          </div>
-          <div>
-            queue max {s.maxQueueDepth ?? "—"} · backpressure{" "}
-            {s.backpressureEvents ?? 0}
-          </div>
-          <div>
-            frames {s.frameCount} · crops {s.cropCount ?? s.frameCount * 3} ·
-            missing {s.framesWithCropsMissing ?? 0}
-          </div>
-          <div>
-            pack {fmtBytes(s.packBytes)} · ZIP {fmtBytes(s.zipBytes)} · heap{" "}
-            {fmtBytes(s.peakJsHeapBytes)}
-          </div>
-          <div>ZIP build {fmt(s.zipBuildMs, 0)} ms</div>
-        </div>
-      ) : null}
-      <div className="card">
-        <ol>
-          <li>Download</li>
-          <li>Upload to the shared Google Drive folder</li>
-          <li>Done</li>
-        </ol>
-      </div>
-      <button className="btn btn-danger" type="button" onClick={props.onDelete}>
-        Delete my data from this browser
-      </button>
-    </div>
-  );
 }

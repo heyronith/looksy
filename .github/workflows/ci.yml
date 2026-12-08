@@ -119,13 +119,17 @@ jobs:
           GITHUB_PAGES: "1"
         run: npm run smoke:pages
 
-      - name: Upload dry-run artifacts
+      - name: Acceptance session (synthetic, timed, video)
+        run: npm run accept:session
+
+      - name: Upload dry-run + acceptance artifacts
         uses: actions/upload-artifact@v4
         with:
           name: collector-dry-run
           path: |
             apps/collector/docs/dry-run/
             apps/collector/docs/*.gif
+            apps/collector/docs/acceptance/
 
   python:
     name: Python (ruff, pytest)

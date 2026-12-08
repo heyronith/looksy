@@ -1,0 +1,121 @@
+import { useMetersUi } from "../useMetersUi";
+import type { MetersRef } from "../types";
+
+/** Hz / delegate chips for the progress strip + stage timing overlay (5 Hz). */
+export function MeterHud(props: { metersRef: MetersRef }) {
+  const meters = useMetersUi(props.metersRef);
+  const liveHz = meters?.liveHz ?? null;
+  const belowHz = meters?.belowTargetHz ?? false;
+  return (
+    <>
+      {liveHz != null ? (
+        <span className={belowHz ? "hz hz-bad" : "hz"}>
+          {liveHz.toFixed(0)} Hz{belowHz ? " (<27)" : ""}
+        </span>
+      ) : null}
+      {meters?.mediapipeDelegate ? (
+        <span className="hz" data-testid="mp-delegate">
+          {meters.mediapipeDelegate}
+        </span>
+      ) : null}
+      {meters?.stageTimings ? (
+        <div className="timing-overlay" data-testid="stage-timings">
+          <div>
+            q {meters.queueDepth}/{meters.maxQueueDepth}
+            {meters.backpressureEvents > 0
+              ? ` · bp ${meters.backpressureEvents}`
+              : ""}
+          </div>
+          {(["draw", "detect", "crop", "encode", "store"] as const).map((k) => {
+            const s = meters.stageTimings?.[k];
+            return (
+              <div key={k}>
+                {k} {s?.medianMs?.toFixed(1) ?? "—"}/{s?.p90Ms?.toFixed(1) ?? "—"} ms
+              </div>
+            );
+          })}
+        </div>
+      ) : null}
+    </>
+  );
+}
+
+export function RestOverlay(props: {
+  left: number;
+  canSkip: boolean;
+  onContinue: () => void;
+}) {
+  return (
+    <div className="overlay" role="dialog" aria-label="Rest" data-testid="rest-overlay">
+      <h1 className="brand">Looksy</h1>
+      <p>Look away and blink</p>
+      <p style={{ fontSize: 48, margin: 0 }} data-testid="rest-left">
+        {props.left}
+      </p>
+      {props.canSkip ? (
+        <button
+          className="btn"
+          data-primary
+          type="button"
+          data-testid="rest-continue"
+          onClick={props.onContinue}
+        >
+          Continue
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
+export function FullscreenOverlay(props: { onReturn: () => void }) {
+  return (
+    <div
+      className="overlay"
+      role="alertdialog"
+      aria-label="Return to fullscreen"
+      data-testid="fullscreen-overlay"
+    >
+      <h1 className="brand">Looksy</h1>
+      <p>Fullscreen is required for this part. Your progress is paused.</p>
+      <button
+        className="btn"
+        data-primary
+        type="button"
+        data-testid="fullscreen-return"
+        onClick={props.onReturn}
+      >
+        Return to fullscreen
+      </button>
+    </div>
+  );
+}
+
+export function ZipProgressBar(props: { progress: number; label?: string }) {
+  const pct = Math.round(Math.max(0, Math.min(1, props.progress)) * 100);
+  return (
+    <div className="zip-progress" data-testid="zip-progress" data-progress={props.progress}>
+      <div className="zip-progress-label">
+        {props.label ?? "Building your file…"} {pct}%
+      </div>
+      <div
+        className="zip-progress-track"
+        role="progressbar"
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={pct}
+      >
+        <span style={{ width: `${pct}%` }} />
+      </div>
+    </div>
+  );
+}
+
+export function FinishingOverlay(props: { progress: number }) {
+  return (
+    <div className="overlay" data-testid="finishing-overlay">
+      <h1 className="brand">Looksy</h1>
+      <p>Saving your session — keep this tab open.</p>
+      <ZipProgressBar progress={props.progress} />
+    </div>
+  );
+}

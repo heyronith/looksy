@@ -89,15 +89,35 @@ export function assertCollectorZip(
   };
 }
 
-export async function downloadZip(store: SessionStore): Promise<{
+export async function downloadZip(
+  store: SessionStore,
+  onProgress?: (done: number, total: number) => void,
+): Promise<{
   filename: string;
-  bytes: Uint8Array;
+  /** Prefer `file` + object URL; bytes only for memory/tests fallback. */
+  file: File;
+  bytes: Uint8Array | null;
   sizeBytes: number;
+  fromOpfs: boolean;
 }> {
-  const bytes = await store.buildZipStreaming();
+  const result = await store.buildZipToOpfsFile(onProgress);
+  const fromOpfs = typeof (result.file as File & { name: string }).stream ===
+    "function";
   return {
-    filename: store.zipFilename(),
-    bytes,
-    sizeBytes: bytes.byteLength,
+    filename: result.filename,
+    file: result.file,
+    bytes: null,
+    sizeBytes: result.sizeBytes,
+    fromOpfs,
   };
+}
+
+export function triggerFileDownload(file: File, filename: string): void {
+  const url = URL.createObjectURL(file);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  a.click();
+  // Revoke after the download has a chance to start.
+  window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
 }

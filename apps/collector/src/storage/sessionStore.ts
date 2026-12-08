@@ -54,6 +54,15 @@ export type FrameJsonlRow = {
   spaceEvent: boolean;
   rEvent: boolean;
   practice: boolean;
+  dotIndex: number | null;
+  dotTargetNormX: number | null;
+  dotTargetNormY: number | null;
+  dotTargetPxX: number | null;
+  dotTargetPxY: number | null;
+  dotTargetMmX: number | null;
+  dotTargetMmY: number | null;
+  dotPhase: "dwell" | "glide" | null;
+  dotPaintPerfMs: number | null;
 };
 
 export type SessionEvent = {
@@ -65,7 +74,10 @@ export type SessionEvent = {
     | "rest"
     | "face_lost"
     | "distance_drift"
-    | "backpressure";
+    | "backpressure"
+    | "fullscreen_enter"
+    | "fullscreen_exit"
+    | "fullscreen_blocked";
   detail?: Record<string, unknown>;
 };
 
@@ -534,7 +546,7 @@ export class SessionStore {
     return this.memPack.byteLength;
   }
 
-  async buildZipStreaming(): Promise<Uint8Array> {
+  private syncSessionStats(): void {
     if (!this.session) throw new Error("session.json missing");
     this.session.peakJsHeapBytes = this.peakHeap || null;
     this.session.events = [...this.events];
@@ -546,9 +558,22 @@ export class SessionStore {
     this.session.belowTargetHz =
       rates.medianFrameHz != null ? rates.medianFrameHz < 27 : false;
     this.session.frameCount = this.frameCount_;
+  }
 
+  /**
+   * Stream ZIP into OPFS `session.zip` via fflate; return a File handle for
+   * object-URL download without assembling a full in-memory Uint8Array copy.
+   */
+  async buildZipToOpfsFile(
+    onProgress?: (done: number, totalApprox: number) => void,
+  ): Promise<{ file: File; filename: string; sizeBytes: number }> {
+    this.syncSessionStats();
     if (!this.useOpfs || !this.sessionDir) {
-      return this.buildZipMemory();
+      const bytes = this.buildZipMemory();
+      const file = new File([bytes as BlobPart], this.zipFilename(), {
+        type: "application/zip",
+      });
+      return { file, filename: this.zipFilename(), sizeBytes: bytes.byteLength };
     }
 
     {
@@ -560,36 +585,53 @@ export class SessionStore {
       await w.close();
     }
 
-    const chunks: Uint8Array[] = [];
+    const zipHandle = await this.sessionDir.getFileHandle("session.zip", {
+      create: true,
+    });
+    const writable = await zipHandle.createWritable();
+    const names = [
+      "session.json",
+      "frames.jsonl",
+      "landmarks.f32",
+      "crops.pack",
+      "crops.index",
+    ] as const;
+    let doneFiles = 0;
+
     await new Promise<void>((resolve, reject) => {
+      let writeChain: Promise<void> = Promise.resolve();
       const zip = new Zip((err, data, final) => {
         if (err) {
           reject(err);
           return;
         }
-        if (data?.length) chunks.push(data.slice());
-        if (final) resolve();
+        if (data?.length) {
+          const chunk = data.slice();
+          writeChain = writeChain.then(() => writable.write(chunk));
+        }
+        if (final) {
+          writeChain.then(() => resolve()).catch(reject);
+        }
       });
-
-      const addFile = async (name: string, bytes: Uint8Array) => {
-        const f = new ZipPassThrough(name);
-        zip.add(f);
-        f.push(bytes, true);
-      };
 
       void (async () => {
         try {
-          for (const name of [
-            "session.json",
-            "frames.jsonl",
-            "landmarks.f32",
-            "crops.pack",
-            "crops.index",
-          ] as const) {
+          for (const name of names) {
             const file = await (
               await this.sessionDir!.getFileHandle(name)
             ).getFile();
-            await addFile(name, new Uint8Array(await file.arrayBuffer()));
+            // Stream in slices to avoid one giant ArrayBuffer for crops.pack.
+            const f = new ZipPassThrough(name);
+            zip.add(f);
+            const reader = file.stream().getReader();
+            for (;;) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              if (value?.length) f.push(value, false);
+            }
+            f.push(new Uint8Array(0), true);
+            doneFiles += 1;
+            onProgress?.(doneFiles, names.length);
           }
           zip.end();
         } catch (e) {
@@ -598,15 +640,23 @@ export class SessionStore {
       })();
     });
 
-    let total = 0;
-    for (const c of chunks) total += c.length;
-    const out = new Uint8Array(total);
-    let o = 0;
-    for (const c of chunks) {
-      out.set(c, o);
-      o += c.length;
+    await writable.close();
+    const file = await zipHandle.getFile();
+    return {
+      file,
+      filename: this.zipFilename(),
+      sizeBytes: file.size,
+    };
+  }
+
+  /** @deprecated Prefer buildZipToOpfsFile — keeps a full copy in memory. */
+  async buildZipStreaming(): Promise<Uint8Array> {
+    this.syncSessionStats();
+    if (!this.useOpfs || !this.sessionDir) {
+      return this.buildZipMemory();
     }
-    return out;
+    const { file } = await this.buildZipToOpfsFile();
+    return new Uint8Array(await file.arrayBuffer());
   }
 
   buildZip(): Uint8Array {

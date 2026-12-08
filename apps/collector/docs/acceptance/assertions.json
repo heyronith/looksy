@@ -1,0 +1,158 @@
+{
+  "assertions": [
+    {
+      "ok": true,
+      "msg": "meter updates observed (≥10 in 500ms): 81"
+    },
+    {
+      "ok": true,
+      "msg": "fullscreen exit observed (blocked/frozen)"
+    },
+    {
+      "ok": true,
+      "msg": "forced rest during guided"
+    },
+    {
+      "ok": true,
+      "msg": "rest preserved guided wordIdx (0→0)"
+    },
+    {
+      "ok": true,
+      "msg": "forced pause during guided"
+    },
+    {
+      "ok": true,
+      "msg": "report present"
+    },
+    {
+      "ok": true,
+      "msg": "peak heap < 300MB (10000000)"
+    },
+    {
+      "ok": true,
+      "msg": "zipBuildMs recorded (55.5)"
+    },
+    {
+      "ok": true,
+      "msg": "zipFromOpfs flag set (true)"
+    },
+    {
+      "ok": true,
+      "msg": "dots entry once (1)"
+    },
+    {
+      "ok": true,
+      "msg": "dots2 entry once (1)"
+    },
+    {
+      "ok": true,
+      "msg": "guided_demo ×3 (3)"
+    },
+    {
+      "ok": true,
+      "msg": "guided ×3 (3)"
+    },
+    {
+      "ok": true,
+      "msg": "free_demo once (1)"
+    },
+    {
+      "ok": true,
+      "msg": "free once (1)"
+    },
+    {
+      "ok": true,
+      "msg": "done once (1)"
+    },
+    {
+      "ok": true,
+      "msg": "events include rest (4)"
+    },
+    {
+      "ok": true,
+      "msg": "events include pause"
+    },
+    {
+      "ok": true,
+      "msg": "events include resume"
+    },
+    {
+      "ok": true,
+      "msg": "events include fullscreen"
+    },
+    {
+      "ok": true,
+      "msg": "13 dot targets tagged in dots (13)"
+    },
+    {
+      "ok": true,
+      "msg": "13 dot targets tagged in dots2 (13)"
+    },
+    {
+      "ok": true,
+      "msg": "free unique wordIds incl practice (137)"
+    },
+    {
+      "ok": true,
+      "msg": "free scored unique wordIds (132)"
+    },
+    {
+      "ok": true,
+      "msg": "guided highlightKey letters (535)"
+    }
+  ],
+  "report": {
+    "medianFrameHz": 20,
+    "p10FrameHz": 16.863406408941938,
+    "frameCount": 951,
+    "cropCount": 2853,
+    "framesWithCropsMissing": 0,
+    "landmarksBytes": 5454936,
+    "zipBytes": 14223542,
+    "packBytes": 7436938,
+    "peakJsHeapBytes": 10000000,
+    "stageTimings": {
+      "draw": {
+        "medianMs": 2.5,
+        "p90Ms": 3.0999999940395355,
+        "n": 300
+      },
+      "detect": {
+        "medianMs": 0,
+        "p90Ms": 0,
+        "n": 300
+      },
+      "crop": {
+        "medianMs": 2.399999998509884,
+        "p90Ms": 2.800000011920929,
+        "n": 300
+      },
+      "encode": {
+        "medianMs": 5.899999991059303,
+        "p90Ms": 7.5999999940395355,
+        "n": 300
+      },
+      "store": {
+        "medianMs": 0.9000000059604645,
+        "p90Ms": 1.2000000029802322,
+        "n": 300
+      }
+    },
+    "storeMedianMs": 0.9000000059604645,
+    "storeP90Ms": 1.2000000029802322,
+    "maxQueueDepth": 1,
+    "backpressureEvents": 0,
+    "mediapipeDelegate": "SYNTHETIC",
+    "zipBuildMs": 55.5,
+    "zipFromOpfs": true
+  },
+  "counts": {
+    "dots": 1,
+    "guided_demo": 3,
+    "guided": 3,
+    "free_demo": 1,
+    "free": 1,
+    "dots2": 1,
+    "done": 1
+  }
+}

@@ -13,6 +13,8 @@
     "build:pages": "GITHUB_PAGES=1 npm run build",
     "preview:pages": "GITHUB_PAGES=1 vite preview --host 127.0.0.1 --port 4173",
     "smoke:pages": "node scripts/smoke-pages.mjs",
+    "build:acceptance": "npm run mediapipe:setup && tsc --noEmit && VITE_ACCEPTANCE=1 VITE_TIME_SCALE=0.05 vite build --mode acceptance",
+    "accept:session": "node scripts/accept-session.mjs",
     "lint": "eslint .",
     "typecheck": "tsc --noEmit --pretty false",
     "test": "vitest run",

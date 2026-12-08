@@ -12,7 +12,9 @@ import {
   StageTimingTracker,
   type StageTimingReport,
 } from "./stageTimings";
-import type { FrameTag } from "./processFrame";
+import { emptyFrameTag, type FrameTag } from "./processFrame";
+import { syntheticFaceFeatures } from "./syntheticFace";
+import { readTestFlags } from "../lib/testFlags";
 import {
   SessionStore,
   type FrameJsonlRow,
@@ -89,15 +91,7 @@ export class CaptureController {
   private running = false;
   private criticalBusy = false;
   private nextFrameIndex = 0;
-  private tag: FrameTag = {
-    phase: "position",
-    wordId: null,
-    highlightKey: null,
-    highlightPaintPerfMs: null,
-    spaceEvent: false,
-    rEvent: false,
-    practice: false,
-  };
+  private tag: FrameTag = emptyFrameTag("position");
   private distance = new IrisDistanceTracker(550);
   private distanceBaselineMm: number | null = null;
   private faceLostSince: number | null = null;
@@ -120,9 +114,23 @@ export class CaptureController {
   private queueDepth = 0;
   private maxQueueDepth = 0;
   private backpressureEvents = 0;
+  /** Acceptance builds: skip MediaPipe, emit synthetic face + green meters. */
+  private synthetic = false;
+  private forcePause = false;
 
   constructor(store: SessionStore) {
     this.store = store;
+  }
+
+  /** Test harness: force face-loss pause / clear. */
+  setForcePause(on: boolean, reason = "face_lost"): void {
+    this.forcePause = on;
+    if (on) this.enterPause(reason as SessionEvent["type"], { forced: true });
+    else if (this.paused) this.forceResume();
+  }
+
+  isSynthetic(): boolean {
+    return this.synthetic;
   }
 
   getStore(): SessionStore {
@@ -153,6 +161,10 @@ export class CaptureController {
     this.tag = { ...this.tag, ...partial };
   }
 
+  getTag(): FrameTag {
+    return this.tag;
+  }
+
   pulseEvent(kind: "space" | "r"): void {
     if (kind === "space") this.tag = { ...this.tag, spaceEvent: true };
     else this.tag = { ...this.tag, rEvent: true };
@@ -168,20 +180,26 @@ export class CaptureController {
         await this.encoder.initOpfs(packHandles);
         this.store.markWorkerOwnsPack();
       }
-      try {
-        await this.landmarker.init({ delegate: "GPU" });
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        throw Object.assign(
-          new Error(
-            /model failed/i.test(msg)
-              ? msg
-              : `Model failed to load: ${msg}`,
-          ),
-          { name: "model_error", cause: err },
-        );
+      const flags = readTestFlags();
+      this.synthetic = flags.acceptance;
+      if (this.synthetic) {
+        this.mediapipeDelegate = "SYNTHETIC";
+      } else {
+        try {
+          await this.landmarker.init({ delegate: "GPU" });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          throw Object.assign(
+            new Error(
+              /model failed/i.test(msg)
+                ? msg
+                : `Model failed to load: ${msg}`,
+            ),
+            { name: "model_error", cause: err },
+          );
+        }
+        this.mediapipeDelegate = this.landmarker.getDelegateUsed();
       }
-      this.mediapipeDelegate = this.landmarker.getDelegateUsed();
 
       await this.camera.start(videoEl, {
         width: 1920,
@@ -313,17 +331,44 @@ export class CaptureController {
       const drawMs = performance.now() - tDraw0;
 
       const tDet0 = performance.now();
-      const detected = this.landmarker.detect(this.detectCanvas, tPerfMs);
+      let features;
+      let landmarks: Array<{ x: number; y: number; z?: number }>;
+      let facePresent: boolean;
+      let centre: { x: number; y: number } | null;
+      let size: number | null;
+      let irisPx: number | null;
+      let matrix: number[] | null;
+      let pose: { yaw: number; pitch: number; roll: number } | null;
+      if (this.synthetic && !this.forcePause) {
+        features = syntheticFaceFeatures();
+        landmarks = features.face_landmarks;
+        facePresent = true;
+        centre = { x: 0.5, y: 0.42 };
+        size = 0.28;
+        irisPx = 28;
+        matrix = null;
+        pose = features.head_pose;
+      } else if (this.synthetic && this.forcePause) {
+        features = null;
+        landmarks = [];
+        facePresent = false;
+        centre = null;
+        size = null;
+        irisPx = null;
+        matrix = null;
+        pose = null;
+      } else {
+        const detected = this.landmarker.detect(this.detectCanvas, tPerfMs);
+        features = detected.features;
+        landmarks = features?.face_landmarks ?? [];
+        facePresent = landmarks.length >= 100;
+        centre = faceCentreNorm(landmarks);
+        size = faceSizeNorm(landmarks);
+        irisPx = irisDiameterPx(features, w);
+        matrix = facialMatrix4x4(detected.result);
+        pose = features?.head_pose ?? null;
+      }
       const detectMs = performance.now() - tDet0;
-
-      const features = detected.features;
-      const landmarks = features?.face_landmarks ?? [];
-      const facePresent = landmarks.length >= 100;
-      const centre = faceCentreNorm(landmarks);
-      const size = faceSizeNorm(landmarks);
-      const irisPx = irisDiameterPx(features, w);
-      const matrix = facialMatrix4x4(detected.result);
-      const pose = features?.head_pose ?? null;
 
       let eyeRegion: ImageBitmap | null = null;
       let face: ImageBitmap | null = null;
@@ -405,6 +450,15 @@ export class CaptureController {
         spaceEvent: this.tag.spaceEvent,
         rEvent: this.tag.rEvent,
         practice: this.tag.practice,
+        dotIndex: this.tag.dotIndex,
+        dotTargetNormX: this.tag.dotTargetNormX,
+        dotTargetNormY: this.tag.dotTargetNormY,
+        dotTargetPxX: this.tag.dotTargetPxX,
+        dotTargetPxY: this.tag.dotTargetPxY,
+        dotTargetMmX: this.tag.dotTargetMmX,
+        dotTargetMmY: this.tag.dotTargetMmY,
+        dotPhase: this.tag.dotPhase,
+        dotPaintPerfMs: this.tag.dotPaintPerfMs,
       };
 
       if (this.tag.spaceEvent || this.tag.rEvent) {
@@ -475,6 +529,37 @@ export class CaptureController {
   }
 
   private updateMeters(out: CriticalFrameResult, tPerfMs: number): void {
+    const liveHz = this.liveHz(tPerfMs);
+    const pipe = this.pipeline?.getStats();
+
+    if (this.synthetic && !this.forcePause) {
+      this.meters = {
+        faceOk: true,
+        faceCentreNormX: 0.5,
+        faceCentreNormY: 0.42,
+        faceSizeNorm: 0.28,
+        distanceMm: 550,
+        distanceOk: true,
+        distanceFrac: 0.5,
+        lighting: "ok",
+        eyeBrightness: 140,
+        eyeContrast: 40,
+        allGreen: true,
+        liveHz,
+        belowTargetHz: liveHz != null ? liveHz < TARGET_HZ : false,
+        paused: this.paused,
+        pauseReason: this.pauseReason,
+        mediapipeDelegate: this.mediapipeDelegate,
+        stageTimings: this.timings.report(),
+        queueDepth: pipe?.queueDepth ?? this.queueDepth,
+        maxQueueDepth: pipe?.maxQueueDepth ?? this.maxQueueDepth,
+        backpressureEvents:
+          pipe?.backpressureEvents ?? this.backpressureEvents,
+      };
+      this.listeners.onMeters?.(this.meters);
+      return;
+    }
+
     const cx = out.faceCentreNormX;
     const cy = out.faceCentreNormY;
     const size = out.faceSizeNorm;
@@ -511,8 +596,6 @@ export class CaptureController {
       lighting = "warn";
     }
 
-    const liveHz = this.liveHz(tPerfMs);
-    const pipe = this.pipeline?.getStats();
     this.meters = {
       faceOk,
       faceCentreNormX: cx,

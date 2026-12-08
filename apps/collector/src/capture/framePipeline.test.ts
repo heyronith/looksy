@@ -70,6 +70,15 @@ function row(frameIndex: number, tPerfMs: number): FrameJsonlRow {
     spaceEvent: false,
     rEvent: false,
     practice: false,
+    dotIndex: null,
+    dotTargetNormX: null,
+    dotTargetNormY: null,
+    dotTargetPxX: null,
+    dotTargetPxY: null,
+    dotTargetMmX: null,
+    dotTargetMmY: null,
+    dotPhase: null,
+    dotPaintPerfMs: null,
   };
 }
 
