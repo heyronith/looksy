@@ -40,9 +40,11 @@ export function assertCollectorZip(
       "sessionIndex",
       "pxPerMm",
       "medianFrameHz",
+      "p10FrameHz",
       "belowTargetHz",
       "frameCount",
       "keyboard",
+      "events",
     ]) {
       if (!(k in s)) errors.push(`session.json missing ${k}`);
     }
@@ -74,12 +76,12 @@ export function assertCollectorZip(
   };
 }
 
-export function downloadZip(store: SessionStore): {
+export async function downloadZip(store: SessionStore): Promise<{
   filename: string;
   bytes: Uint8Array;
   sizeBytes: number;
-} {
-  const bytes = store.buildZip();
+}> {
+  const bytes = await store.buildZipStreaming();
   return {
     filename: store.zipFilename(),
     bytes,

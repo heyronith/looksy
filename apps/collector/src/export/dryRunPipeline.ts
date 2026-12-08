@@ -17,7 +17,6 @@ import { MACKENZIE_PHRASE_LICENSE } from "../words/phrasesMackenzie";
 function syntheticLandmarks478(): Array<{ x: number; y: number; z: number }> {
   const out: Array<{ x: number; y: number; z: number }> = [];
   for (let i = 0; i < 478; i++) {
-    // Face-ish cluster around centre with eye corners at known indices.
     const t = i / 478;
     out.push({
       x: 0.35 + 0.3 * Math.sin(t * 6.2),
@@ -25,7 +24,6 @@ function syntheticLandmarks478(): Array<{ x: number; y: number; z: number }> {
       z: (t - 0.5) * 0.02,
     });
   }
-  // Face warp corners used by obtainEyePatch
   out[4] = { x: 0.5, y: 0.45, z: 0 };
   out[103] = { x: 0.32, y: 0.28, z: 0 };
   out[150] = { x: 0.3, y: 0.72, z: 0 };
@@ -47,7 +45,6 @@ function syntheticFullFrame(w = 1920, h = 1080): ImageData {
       data[i + 3] = 255;
     }
   }
-  // Brighter eye band
   for (let y = Math.floor(h * 0.35); y < Math.floor(h * 0.55); y++) {
     for (let x = Math.floor(w * 0.3); x < Math.floor(w * 0.7); x++) {
       const i = (y * w + x) * 4;
@@ -68,9 +65,6 @@ export type DryRunResult = {
   medianFrameHz: number;
 };
 
-/**
- * Record N synthetic frames through the real crop → encode → store → ZIP path.
- */
 export async function runCollectorDryRun(options?: {
   frameCount?: number;
   participantCode?: string;
@@ -81,6 +75,7 @@ export async function runCollectorDryRun(options?: {
     options?.participantCode ?? "dryrun",
     options?.sessionIndex ?? 1,
   );
+  await store.init();
   const encoder = new CropEncodeClient();
   const landmarks = syntheticLandmarks478();
   const full = syntheticFullFrame();
@@ -104,9 +99,6 @@ export async function runCollectorDryRun(options?: {
     const eyeLeftPath = `f${pad}_eye_left.jpg`;
     const eyeRightPath = `f${pad}_eye_right.jpg`;
     const facePath = `f${pad}_face.jpg`;
-    store.putCrop(eyeLeftPath, encoded.eyeLeft);
-    store.putCrop(eyeRightPath, encoded.eyeRight);
-    store.putCrop(facePath, encoded.face);
 
     const row: FrameJsonlRow = {
       frameIndex: i,
@@ -128,6 +120,7 @@ export async function runCollectorDryRun(options?: {
       rollDeg: 0,
       faceCentreNormX: 0.5,
       faceCentreNormY: 0.45,
+      faceSizeNorm: 0.35,
       irisDiameterPx: 28,
       distanceMm: 550,
       eyeBrightness: 120,
@@ -138,8 +131,13 @@ export async function runCollectorDryRun(options?: {
       highlightPaintPerfMs: null,
       spaceEvent: false,
       rEvent: false,
+      practice: false,
     };
-    store.appendFrame(row, landmarks);
+    await store.appendFrame(row, landmarks, {
+      eyeLeft: encoded.eyeLeft,
+      eyeRight: encoded.eyeRight,
+      face: encoded.face,
+    });
   }
 
   encoder.dispose();
@@ -170,19 +168,26 @@ export async function runCollectorDryRun(options?: {
     mmPerPx: keyboard.mmPerPx,
     devicePixelRatio: 2,
     window: { width: 1440, height: 900 },
-    camera: { settings: { width: 1920, height: 1080, frameRate: 30 }, capabilities: {} },
+    camera: {
+      settings: { width: 1920, height: 1080, frameRate: 30 },
+      capabilities: {},
+    },
     cameraControlsSamples: [],
     medianFrameIntervalMs: medianInterval,
     medianFrameHz,
+    p10FrameHz: medianFrameHz,
     belowTargetHz: medianFrameHz != null ? medianFrameHz < 27 : false,
     targetHz: 27,
     frameCount,
+    peakJsHeapBytes: null,
+    distanceBaselineMm: 550,
+    events: [],
     keyboard,
     wordsMeta: { dryRun: true },
     phrasesLicense: MACKENZIE_PHRASE_LICENSE,
   };
   store.setSession(sessionJson);
-  const zipBytes = store.buildZip();
+  const zipBytes = await store.buildZipStreaming();
   const assert = assertCollectorZip(zipBytes, frameCount);
   return {
     zipBytes,

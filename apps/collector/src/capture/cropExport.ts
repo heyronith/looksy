@@ -158,6 +158,115 @@ export function buildFrameCrops(
   };
 }
 
+/**
+ * Same as buildFrameCrops, but reads only the eye-region + face AABB from a
+ * canvas via getImageData — avoids copying the entire 1080p frame each tick.
+ */
+export function buildFrameCropsFromCanvas(
+  canvas: HTMLCanvasElement,
+  landmarks: Array<{ x: number; y: number; z?: number }>,
+): FrameCrops {
+  const fullW = canvas.width;
+  const fullH = canvas.height;
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  if (!ctx) throw new Error("2d unavailable");
+
+  const box = computeEyeRegionCropBox(landmarks, fullW, fullH);
+  let eyeRegion: ImageData;
+  let offsetX = 0;
+  let offsetY = 0;
+  if (box.width > 0 && box.height > 0) {
+    eyeRegion = ctx.getImageData(box.x0, box.y0, box.width, box.height);
+    offsetX = box.x0;
+    offsetY = box.y0;
+  } else {
+    eyeRegion = ctx.getImageData(0, 0, fullW, fullH);
+  }
+  const pts = landmarksToPoints(landmarks, fullW, fullH, offsetX, offsetY);
+  const dual = obtainEyePatch(eyeRegion, pts);
+  const { left, right } = splitEyePatchHalves(dual);
+
+  // Face AABB only — not the whole frame.
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const p of landmarks) {
+    const x = p.x * fullW;
+    const y = p.y * fullH;
+    if (x < minX) minX = x;
+    if (y < minY) minY = y;
+    if (x > maxX) maxX = x;
+    if (y > maxY) maxY = y;
+  }
+  const cx = (minX + maxX) / 2;
+  const cy = (minY + maxY) / 2;
+  const side = Math.max(maxX - minX, maxY - minY) * 1.35;
+  const half = side / 2;
+  const x0 = Math.max(0, Math.floor(cx - half));
+  const y0 = Math.max(0, Math.floor(cy - half));
+  const x1 = Math.min(fullW, Math.ceil(cx + half));
+  const y1 = Math.min(fullH, Math.ceil(cy + half));
+  const fw = Math.max(1, x1 - x0);
+  const fh = Math.max(1, y1 - y0);
+  const faceRegion = ctx.getImageData(x0, y0, fw, fh);
+  // Reuse faceCrop224 resize path via a synthetic ImageData sized to the AABB
+  // placed into a temporary full-size buffer would be wasteful — resize here.
+  const faceOut = new ImageData(224, 224);
+  for (let y = 0; y < 224; y++) {
+    for (let x = 0; x < 224; x++) {
+      const sx = Math.min(fw - 1, Math.floor((x / 224) * fw));
+      const sy = Math.min(fh - 1, Math.floor((y / 224) * fh));
+      const si = (sy * fw + sx) * 4;
+      const di = (y * 224 + x) * 4;
+      faceOut.data[di] = faceRegion.data[si]!;
+      faceOut.data[di + 1] = faceRegion.data[si + 1]!;
+      faceOut.data[di + 2] = faceRegion.data[si + 2]!;
+      faceOut.data[di + 3] = faceRegion.data[si + 3]!;
+    }
+  }
+
+  const baseEye = {
+    sourceWidth: fullW,
+    sourceHeight: fullH,
+    offsetX,
+    offsetY,
+    cropWidth: eyeRegion.width,
+    cropHeight: eyeRegion.height,
+  };
+
+  return {
+    eyeLeft: left,
+    eyeRight: right,
+    face: faceOut,
+    transforms: {
+      eyeLeft: {
+        ...baseEye,
+        outWidth: left.width,
+        outHeight: left.height,
+        kind: "eye_left",
+      },
+      eyeRight: {
+        ...baseEye,
+        outWidth: right.width,
+        outHeight: right.height,
+        kind: "eye_right",
+      },
+      face: {
+        sourceWidth: fullW,
+        sourceHeight: fullH,
+        offsetX: x0,
+        offsetY: y0,
+        cropWidth: fw,
+        cropHeight: fh,
+        outWidth: 224,
+        outHeight: 224,
+        kind: "face",
+      },
+    },
+  };
+}
+
 /** Encode ImageData → JPEG blob (main thread / tests). Worker uses OffscreenCanvas. */
 export async function imageDataToJpegBlob(
   image: ImageData,

@@ -1,8 +1,15 @@
 /**
- * Looksy collector UI (Task 06.0) — visual guidance, no instruction-only screens.
+ * Looksy collector UI (Task 06.0 / 06.0a) — live capture pipeline.
  */
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type RefObject,
+} from "react";
 import { isChrome } from "../lib/browser";
 import { calibrateFromCardWidthPx } from "../geometry/cardMeasure";
 import {
@@ -13,13 +20,19 @@ import {
   COLLECTOR_SESSION_LISTS,
   type CollectorWordTag,
 } from "../words/generatedLists";
-import { MACKENZIE_PHRASES_10 } from "../words/phrasesMackenzie";
+import { MACKENZIE_PHRASES_10, MACKENZIE_PHRASE_LICENSE } from "../words/phrasesMackenzie";
 import {
   readNextSession,
   writeNextSession,
   SessionStore,
+  loadResumePointer,
+  clearResumePointer,
 } from "../storage/sessionStore";
 import { downloadZip } from "../export/buildZip";
+import {
+  CaptureController,
+  type MeterSnapshot,
+} from "../capture/captureController";
 
 type Phase =
   | "consent"
@@ -29,61 +42,60 @@ type Phase =
   | "card"
   | "position"
   | "dots"
+  | "guided_demo"
   | "guided"
+  | "free_demo"
   | "free"
   | "dots2"
+  | "rest"
   | "done";
 
 const CONSENT = `Looksy is building an eye-typing system. This page records your webcam's view of your eyes and face (small cropped images), face position measurements, and timing while you look at keys. Nothing is uploaded: everything stays in this browser until you download the file and choose to send it to Ronith. The data may be used to research and build Looksy, including a commercial product and research publications (without your name). You can ask Ronith to delete your data at any time.`;
 
-const DOT_POSITIONS = [
-  [0.1, 0.1],
-  [0.5, 0.1],
-  [0.9, 0.1],
-  [0.1, 0.5],
-  [0.5, 0.5],
-  [0.9, 0.5],
-  [0.1, 0.9],
-  [0.5, 0.9],
-  [0.9, 0.9],
-  [0.3, 0.3],
-  [0.7, 0.3],
-  [0.3, 0.7],
-  [0.7, 0.7],
-] as const;
+const DOT_POSITIONS: Array<[number, number]> = [
+  [0.1, 0.1], [0.5, 0.1], [0.9, 0.1],
+  [0.1, 0.5], [0.5, 0.5], [0.9, 0.5],
+  [0.1, 0.9], [0.5, 0.9], [0.9, 0.9],
+  [0.3, 0.3], [0.7, 0.3], [0.3, 0.7], [0.7, 0.7],
+];
 
-function useFullscreen(): { active: boolean; enter: () => Promise<void> } {
-  const [active, setActive] = useState(!!document.fullscreenElement);
-  useEffect(() => {
-    const onChange = () => setActive(!!document.fullscreenElement);
-    document.addEventListener("fullscreenchange", onChange);
-    return () => document.removeEventListener("fullscreenchange", onChange);
-  }, []);
-  return {
-    active,
-    enter: async () => {
-      if (!document.fullscreenElement) {
-        await document.documentElement.requestFullscreen?.();
-      }
-    },
-  };
+const SPEEDS = [600, 450, 300] as const;
+
+/** `?verify=1` — short live path: dots → 5 guided → 5 free → dots. */
+function isVerifyShort(): boolean {
+  try {
+    return new URLSearchParams(window.location.search).get("verify") === "1";
+  } catch {
+    return false;
+  }
 }
 
 export function App() {
   const chromeOk = isChrome();
-  const [phase, setPhase] = useState<Phase>("consent");
+  const verifyShort = isVerifyShort();
+  const [phase, setPhase] = useState<Phase>(() =>
+    loadResumePointer() ? "consent" : "consent",
+  );
+  const [resumeOffer, setResumeOffer] = useState(loadResumePointer());
   const [agreed, setAgreed] = useState(false);
   const [code, setCode] = useState("");
   const [sessionIndex, setSessionIndex] = useState(1);
   const [pxPerMm, setPxPerMm] = useState<number | null>(null);
-  const [liveHz, setLiveHz] = useState<number | null>(null);
-  const [belowHz, setBelowHz] = useState(false);
+  const [meters, setMeters] = useState<MeterSnapshot | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [zipSize, setZipSize] = useState<number | null>(null);
   const [zipReady, setZipReady] = useState(false);
-  const storeRef = useRef<SessionStore | null>(null);
+  const [redoWord, setRedoWord] = useState(false);
+  const [restLeft, setRestLeft] = useState(20);
+  const [guidedSpeedIdx, setGuidedSpeedIdx] = useState(0);
+  const [countdown, setCountdown] = useState<number | null>(null);
+
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const captureRef = useRef<CaptureController | null>(null);
   const zipBytesRef = useRef<Uint8Array | null>(null);
-  const fs = useFullscreen();
+  const sessionStartedAt = useRef<number>(performance.now());
+  const lastRestAt = useRef<number>(performance.now());
+  const pendingAfterRest = useRef<Phase | null>(null);
 
   const geo = useMemo((): CollectorKeyboardGeometry | null => {
     if (pxPerMm == null) return null;
@@ -97,10 +109,11 @@ export function App() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.code === "Enter" || e.code === "Space") {
+        if (phase === "free" || phase === "guided") return;
         const btn = document.querySelector<HTMLButtonElement>(
           "[data-primary]:not(:disabled)",
         );
-        if (btn && phase !== "free" && phase !== "guided") {
+        if (btn) {
           e.preventDefault();
           btn.click();
         }
@@ -110,9 +123,169 @@ export function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, [phase]);
 
-  const progress = phaseProgress(phase);
+  // Keep capture tag in sync with phase
+  useEffect(() => {
+    captureRef.current?.setTag({
+      phase,
+      practice: phase === "guided" || phase === "free" ? undefined : false,
+    } as never);
+    captureRef.current?.setTag({ phase });
+  }, [phase]);
 
-  if (!chromeOk && phase !== "consent") {
+  // Rest every ~4 minutes
+  useEffect(() => {
+    if (
+      phase !== "guided" &&
+      phase !== "free" &&
+      phase !== "dots" &&
+      phase !== "dots2"
+    ) {
+      return;
+    }
+    const id = window.setInterval(() => {
+      if (performance.now() - lastRestAt.current > 4 * 60 * 1000) {
+        pendingAfterRest.current = phase;
+        setPhase("rest");
+        setRestLeft(20);
+        lastRestAt.current = performance.now();
+      }
+    }, 5000);
+    return () => clearInterval(id);
+  }, [phase]);
+
+  useEffect(() => {
+    if (phase !== "rest") return;
+    if (restLeft <= 0) {
+      setPhase(pendingAfterRest.current ?? "guided");
+      return;
+    }
+    const t = window.setTimeout(() => setRestLeft((n) => n - 1), 1000);
+    return () => clearTimeout(t);
+  }, [phase, restLeft]);
+
+  const startCapture = async () => {
+    if (!videoRef.current) return;
+    const store = new SessionStore(code || "anon", sessionIndex);
+    const cap = new CaptureController(store);
+    cap.setListeners({
+      onMeters: (m) => {
+        setMeters(m);
+        (
+          window as unknown as { __LOOKSY_METERS?: MeterSnapshot }
+        ).__LOOKSY_METERS = m;
+        if (m.paused && m.allGreen) {
+          if (cap.tryResumeFromMeters()) {
+            setRedoWord(true);
+            setToast("Resumed — redo current word");
+            window.setTimeout(() => setToast(null), 1500);
+          }
+        }
+      },
+      onPause: (reason) => {
+        setToast(`Paused: ${reason}`);
+      },
+    });
+    await cap.start(videoRef.current);
+    captureRef.current = cap;
+    sessionStartedAt.current = performance.now();
+    lastRestAt.current = performance.now();
+  };
+
+  const finishSession = async () => {
+    const cap = captureRef.current;
+    if (!cap || !geo || pxPerMm == null) return;
+    const meta = cap.buildSessionMeta({
+      pxPerMm,
+      keyboard: geo,
+      wordsMeta: { sessionIndex, verifyShort },
+      phrasesLicense: MACKENZIE_PHRASE_LICENSE,
+    });
+    cap.getStore().setSession(meta);
+    const pack = await downloadZip(cap.getStore());
+    zipBytesRef.current = pack.bytes;
+    setZipSize(pack.sizeBytes);
+    setZipReady(true);
+    const store = cap.getStore();
+    const report = {
+      medianFrameHz: meta.medianFrameHz,
+      p10FrameHz: meta.p10FrameHz,
+      frameCount: meta.frameCount,
+      cropCount: meta.frameCount * 3,
+      landmarksBytes: store.landmarksByteLength(),
+      zipBytes: pack.sizeBytes,
+      peakJsHeapBytes: meta.peakJsHeapBytes,
+    };
+    (
+      window as unknown as { __LOOKSY_REPORT?: typeof report }
+    ).__LOOKSY_REPORT = report;
+    await cap.stop();
+    setPhase("done");
+  };
+
+  const downloadPartialResume = async () => {
+    const ptr = resumeOffer;
+    if (!ptr) return;
+    const store = new SessionStore(ptr.participantCode, ptr.sessionIndex);
+    const ok = await store.openExisting();
+    if (!ok) {
+      setToast("No partial session found");
+      clearResumePointer();
+      setResumeOffer(null);
+      return;
+    }
+    if (!store.getSession()) {
+      store.setSession({
+        schemaVersion: 1,
+        task: "06.0",
+        consentVersion: "06.0",
+        participantCode: ptr.participantCode,
+        sessionIndex: ptr.sessionIndex,
+        appGitSha: import.meta.env.VITE_GIT_SHA ?? "unknown",
+        userAgent: navigator.userAgent,
+        startedAtIso: new Date().toISOString(),
+        endedAtIso: new Date().toISOString(),
+        pxPerMm: 0,
+        mmPerPx: 0,
+        devicePixelRatio: window.devicePixelRatio || 1,
+        window: { width: window.innerWidth, height: window.innerHeight },
+        camera: { settings: {}, capabilities: {} },
+        cameraControlsSamples: [],
+        medianFrameIntervalMs: null,
+        medianFrameHz: null,
+        p10FrameHz: null,
+        belowTargetHz: false,
+        targetHz: 27,
+        frameCount: store.frameCount,
+        peakJsHeapBytes: null,
+        distanceBaselineMm: null,
+        events: [...store.getEvents()],
+        keyboard: null,
+        wordsMeta: { partial: true },
+        phrasesLicense: null,
+      });
+    }
+    const pack = await downloadZip(store);
+    const blob = new Blob([
+      pack.bytes.buffer.slice(
+        pack.bytes.byteOffset,
+        pack.bytes.byteOffset + pack.bytes.byteLength,
+      ) as ArrayBuffer,
+    ], { type: "application/zip" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = store.zipFilename();
+    a.click();
+    URL.revokeObjectURL(url);
+    clearResumePointer();
+    setResumeOffer(null);
+  };
+
+  const progress = phaseProgress(phase);
+  const liveHz = meters?.liveHz ?? null;
+  const belowHz = meters?.belowTargetHz ?? false;
+
+  if (!chromeOk) {
     return (
       <div className="app">
         <div className="screen chrome-block">
@@ -133,41 +306,140 @@ export function App() {
         <span>~{progress.eta}</span>
         {liveHz != null ? (
           <span className={belowHz ? "hz hz-bad" : "hz"}>
-            {liveHz.toFixed(0)} Hz
-            {belowHz ? " (<27)" : ""}
+            {liveHz.toFixed(0)} Hz{belowHz ? " (<27)" : ""}
           </span>
         ) : null}
       </div>
 
-      {phase === "consent" ? (
-        <ConsentScreen
-          agreed={agreed}
-          setAgreed={setAgreed}
-          onContinue={() => setPhase("code")}
-        />
+      {/* Hidden persistent video for continuous capture */}
+      <video
+        ref={videoRef}
+        muted
+        playsInline
+        style={{
+          position: "fixed",
+          width: 1,
+          height: 1,
+          opacity: 0,
+          pointerEvents: "none",
+        }}
+      />
+
+      {resumeOffer && phase === "consent" ? (
+        <div className="screen">
+          <h1 className="brand">Looksy</h1>
+          <p>A previous session was interrupted.</p>
+          <div className="row">
+            <button
+              className="btn"
+              type="button"
+              onClick={() => {
+                setCode(resumeOffer.participantCode);
+                setSessionIndex(resumeOffer.sessionIndex);
+                setResumeOffer(null);
+                setAgreed(true);
+                setPhase("session_pick");
+              }}
+            >
+              Resume session
+            </button>
+            <button
+              className="btn btn-ghost"
+              type="button"
+              onClick={() => void downloadPartialResume()}
+            >
+              Download what was recorded
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      {phase === "consent" && !resumeOffer ? (
+        <div className="screen">
+          <h1 className="brand">Looksy</h1>
+          <div className="card consent-text">{CONSENT}</div>
+          <label className="row">
+            <input
+              type="checkbox"
+              checked={agreed}
+              onChange={(e) => setAgreed(e.target.checked)}
+            />
+            I agree
+          </label>
+          <button
+            className="btn"
+            data-primary
+            type="button"
+            disabled={!agreed}
+            onClick={() => setPhase("code")}
+          >
+            Continue
+          </button>
+        </div>
       ) : null}
 
       {phase === "code" ? (
-        <CodeScreen
-          code={code}
-          setCode={setCode}
-          onContinue={() => {
-            const next = readNextSession(code);
-            setSessionIndex(next);
-            setPhase("session_pick");
-          }}
-        />
+        <div className="screen">
+          <h1 className="brand">Looksy</h1>
+          <p>Participant code</p>
+          <input
+            value={code}
+            onChange={(e) =>
+              setCode(
+                e.target.value.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 24),
+              )
+            }
+            placeholder="e.g. p017"
+            style={{
+              fontSize: 24,
+              padding: "10px 14px",
+              borderRadius: 10,
+              border: "1px solid #334155",
+              background: "#0b0f14",
+              color: "#fff",
+              textAlign: "center",
+            }}
+          />
+          <button
+            className="btn"
+            data-primary
+            type="button"
+            disabled={code.trim().length < 2}
+            onClick={() => {
+              setSessionIndex(readNextSession(code));
+              setPhase("session_pick");
+            }}
+          >
+            Continue
+          </button>
+        </div>
       ) : null}
 
       {phase === "session_pick" ? (
-        <SessionPickScreen
-          sessionIndex={sessionIndex}
-          setSessionIndex={setSessionIndex}
-          onContinue={() => {
-            storeRef.current = new SessionStore(code, sessionIndex);
-            setPhase(chromeOk ? "chrome" : "chrome");
-          }}
-        />
+        <div className="screen">
+          <h1 className="brand">Looksy</h1>
+          <p style={{ fontSize: 28 }}>Session {sessionIndex} of 6</p>
+          <select
+            value={sessionIndex}
+            onChange={(e) => setSessionIndex(Number(e.target.value))}
+            aria-label="Session number"
+            style={{ fontSize: 18, padding: 8 }}
+          >
+            {[1, 2, 3, 4, 5, 6].map((n) => (
+              <option key={n} value={n}>
+                Session {n}
+              </option>
+            ))}
+          </select>
+          <button
+            className="btn"
+            data-primary
+            type="button"
+            onClick={() => setPhase("chrome")}
+          >
+            Continue
+          </button>
+        </div>
       ) : null}
 
       {phase === "chrome" ? (
@@ -178,12 +450,8 @@ export function App() {
             className="btn"
             data-primary
             type="button"
-            onClick={async () => {
-              try {
-                await fs.enter();
-              } catch {
-                /* ignore */
-              }
+            onClick={() => {
+              void document.documentElement.requestFullscreen?.().catch(() => {});
               setPhase("card");
             }}
           >
@@ -203,17 +471,38 @@ export function App() {
 
       {phase === "position" ? (
         <PositionScreen
-          onContinue={() => setPhase("dots")}
-          onHz={(hz, below) => {
-            setLiveHz(hz);
-            setBelowHz(below);
+          videoRef={videoRef}
+          meters={meters}
+          verifyShort={verifyShort}
+          onStartCapture={() => void startCapture()}
+          onContinue={() => {
+            captureRef.current?.lockDistanceBaseline();
+            captureRef.current?.setTag({ phase: "dots" });
+            setPhase("dots");
           }}
         />
       ) : null}
 
       {phase === "dots" || phase === "dots2" ? (
         <DotsScreen
-          onDone={() => setPhase(phase === "dots" ? "guided" : "done")}
+          fast={verifyShort}
+          onDone={() => {
+            if (phase === "dots") {
+              setGuidedSpeedIdx(0);
+              setPhase(verifyShort ? "guided" : "guided_demo");
+            } else {
+              void finishSession();
+            }
+          }}
+        />
+      ) : null}
+
+      {phase === "guided_demo" ? (
+        <GuidedDemoScreen
+          speedMs={SPEEDS[guidedSpeedIdx]!}
+          countdown={countdown}
+          setCountdown={setCountdown}
+          onDone={() => setPhase("guided")}
         />
       ) : null}
 
@@ -221,44 +510,65 @@ export function App() {
         <GuidedScreen
           geo={geo}
           words={COLLECTOR_SESSION_LISTS[sessionIndex - 1]?.guided ?? []}
-          onDone={() => setPhase("free")}
+          speedIdx={guidedSpeedIdx}
+          capture={captureRef.current}
+          redoWord={redoWord}
+          clearRedo={() => setRedoWord(false)}
+          shortVerify={verifyShort}
+          onSpeedComplete={() => {
+            if (verifyShort) {
+              setPhase("free");
+              return;
+            }
+            if (guidedSpeedIdx < SPEEDS.length - 1) {
+              setGuidedSpeedIdx((i) => i + 1);
+              setPhase("guided_demo");
+            } else {
+              setPhase("free_demo");
+            }
+          }}
         />
+      ) : null}
+
+      {phase === "free_demo" ? (
+        <FreeDemoScreen onDone={() => setPhase("free")} />
       ) : null}
 
       {phase === "free" && geo ? (
         <FreeScreen
           geo={geo}
           words={COLLECTOR_SESSION_LISTS[sessionIndex - 1]?.free ?? []}
+          capture={captureRef.current}
+          redoWord={redoWord}
+          clearRedo={() => setRedoWord(false)}
+          shortVerify={verifyShort}
           onToast={(m) => {
             setToast(m);
             window.setTimeout(() => setToast(null), 1200);
           }}
-          onDone={async () => {
-            // Package a minimal session if no frames were captured in UI demo path.
-            const store =
-              storeRef.current ?? new SessionStore(code, sessionIndex);
-            if (store.frameCount === 0) {
-              const { runCollectorDryRun } = await import(
-                "../export/dryRunPipeline"
-              );
-              const dry = await runCollectorDryRun({
-                frameCount: 30,
-                participantCode: code || "demo",
-                sessionIndex,
-              });
-              zipBytesRef.current = dry.zipBytes;
-              setZipSize(dry.zipBytes.byteLength);
-              setLiveHz(dry.medianFrameHz);
-              setBelowHz(dry.sessionJson.belowTargetHz);
-            } else {
-              const pack = downloadZip(store);
-              zipBytesRef.current = pack.bytes;
-              setZipSize(pack.sizeBytes);
-            }
-            setZipReady(true);
+          onDone={() => {
+            captureRef.current?.setTag({ phase: "dots2" });
             setPhase("dots2");
           }}
         />
+      ) : null}
+
+      {phase === "rest" ? (
+        <div className="screen">
+          <h1 className="brand">Looksy</h1>
+          <p>Look away and blink</p>
+          <p style={{ fontSize: 48 }}>{restLeft}</p>
+          {restLeft <= 10 ? (
+            <button
+              className="btn"
+              data-primary
+              type="button"
+              onClick={() => setPhase(pendingAfterRest.current ?? "guided")}
+            >
+              Continue
+            </button>
+          ) : null}
+        </div>
       ) : null}
 
       {phase === "done" ? (
@@ -268,10 +578,12 @@ export function App() {
           onDownload={() => {
             const bytes = zipBytesRef.current;
             if (!bytes) return;
-            const blob = new Blob([bytes.buffer.slice(
-              bytes.byteOffset,
-              bytes.byteOffset + bytes.byteLength,
-            ) as ArrayBuffer], { type: "application/zip" });
+            const blob = new Blob([
+              bytes.buffer.slice(
+                bytes.byteOffset,
+                bytes.byteOffset + bytes.byteLength,
+              ) as ArrayBuffer,
+            ], { type: "application/zip" });
             const url = URL.createObjectURL(blob);
             const a = document.createElement("a");
             a.href = url;
@@ -279,9 +591,10 @@ export function App() {
             a.click();
             URL.revokeObjectURL(url);
             writeNextSession(code, Math.min(6, sessionIndex + 1));
+            clearResumePointer();
           }}
           onDelete={() => {
-            storeRef.current?.clear();
+            void captureRef.current?.getStore().clear();
             zipBytesRef.current = null;
             setZipReady(false);
             setZipSize(null);
@@ -290,16 +603,19 @@ export function App() {
         />
       ) : null}
 
+      {meters?.paused ? (
+        <div className="screen" style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.85)", zIndex: 20 }}>
+          <PositionOverlay meters={meters} videoRef={videoRef} />
+          <p>Reposition — resume when meters are green</p>
+        </div>
+      ) : null}
+
       {toast ? <div className="toast">{toast}</div> : null}
     </div>
   );
 }
 
-function phaseProgress(phase: Phase): {
-  label: string;
-  pct: number;
-  eta: string;
-} {
+function phaseProgress(phase: Phase): { label: string; pct: number; eta: string } {
   const map: Record<Phase, { label: string; pct: number; eta: string }> = {
     consent: { label: "Setup", pct: 5, eta: "15 min" },
     code: { label: "Setup", pct: 8, eta: "15 min" },
@@ -308,108 +624,15 @@ function phaseProgress(phase: Phase): {
     card: { label: "Setup", pct: 18, eta: "14 min" },
     position: { label: "Setup", pct: 25, eta: "13 min" },
     dots: { label: "13-dot check", pct: 35, eta: "12 min" },
+    guided_demo: { label: "Guided", pct: 40, eta: "10 min" },
     guided: { label: "Guided", pct: 55, eta: "8 min" },
+    free_demo: { label: "Free", pct: 60, eta: "7 min" },
     free: { label: "Free", pct: 80, eta: "4 min" },
     dots2: { label: "13-dot check", pct: 92, eta: "1 min" },
+    rest: { label: "Rest", pct: 70, eta: "—" },
     done: { label: "Download", pct: 100, eta: "0 min" },
   };
   return map[phase];
-}
-
-function ConsentScreen(props: {
-  agreed: boolean;
-  setAgreed: (v: boolean) => void;
-  onContinue: () => void;
-}) {
-  return (
-    <div className="screen">
-      <h1 className="brand">Looksy</h1>
-      <div className="card consent-text">{CONSENT}</div>
-      <label className="row">
-        <input
-          type="checkbox"
-          checked={props.agreed}
-          onChange={(e) => props.setAgreed(e.target.checked)}
-        />
-        I agree
-      </label>
-      <button
-        className="btn"
-        data-primary
-        type="button"
-        disabled={!props.agreed}
-        onClick={props.onContinue}
-      >
-        Continue
-      </button>
-    </div>
-  );
-}
-
-function CodeScreen(props: {
-  code: string;
-  setCode: (v: string) => void;
-  onContinue: () => void;
-}) {
-  return (
-    <div className="screen">
-      <h1 className="brand">Looksy</h1>
-      <p>Participant code</p>
-      <input
-        value={props.code}
-        onChange={(e) =>
-          props.setCode(e.target.value.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 24))
-        }
-        placeholder="e.g. p017"
-        style={{
-          fontSize: 24,
-          padding: "10px 14px",
-          borderRadius: 10,
-          border: "1px solid #334155",
-          background: "#0b0f14",
-          color: "#fff",
-          textAlign: "center",
-        }}
-      />
-      <button
-        className="btn"
-        data-primary
-        type="button"
-        disabled={props.code.trim().length < 2}
-        onClick={props.onContinue}
-      >
-        Continue
-      </button>
-    </div>
-  );
-}
-
-function SessionPickScreen(props: {
-  sessionIndex: number;
-  setSessionIndex: (n: number) => void;
-  onContinue: () => void;
-}) {
-  return (
-    <div className="screen">
-      <h1 className="brand">Looksy</h1>
-      <p style={{ fontSize: 28 }}>Session {props.sessionIndex} of 6</p>
-      <select
-        value={props.sessionIndex}
-        onChange={(e) => props.setSessionIndex(Number(e.target.value))}
-        aria-label="Session number"
-        style={{ fontSize: 18, padding: 8 }}
-      >
-        {[1, 2, 3, 4, 5, 6].map((n) => (
-          <option key={n} value={n}>
-            Session {n}
-          </option>
-        ))}
-      </select>
-      <button className="btn" data-primary type="button" onClick={props.onContinue}>
-        Continue
-      </button>
-    </div>
-  );
 }
 
 function CardScreen(props: { onContinue: (pxPerMm: number) => void }) {
@@ -426,9 +649,7 @@ function CardScreen(props: { onContinue: (pxPerMm: number) => void }) {
         onClick={() => {
           const el = ref.current;
           if (!el) return;
-          const w = el.getBoundingClientRect().width;
-          const cal = calibrateFromCardWidthPx(w);
-          props.onContinue(cal.pxPerMm);
+          props.onContinue(calibrateFromCardWidthPx(el.getBoundingClientRect().width).pxPerMm);
         }}
       >
         Continue
@@ -437,85 +658,42 @@ function CardScreen(props: { onContinue: (pxPerMm: number) => void }) {
   );
 }
 
-function PositionScreen(props: {
-  onContinue: () => void;
-  onHz: (hz: number, below: boolean) => void;
+function PositionOverlay(props: {
+  meters: MeterSnapshot | null;
+  videoRef: RefObject<HTMLVideoElement | null>;
 }) {
-  const videoRef = useRef<HTMLVideoElement>(null);
-  const [okFor, setOkFor] = useState(0);
-  const [distanceFrac, setDistanceFrac] = useState(0.5);
-  const [light, setLight] = useState<"bad" | "warn" | "ok">("warn");
-  const [faceOk, setFaceOk] = useState(false);
-
-  useEffect(() => {
-    let stream: MediaStream | null = null;
-    let raf = 0;
-    let alive = true;
-    const start = async () => {
-      try {
-        stream = await navigator.mediaDevices.getUserMedia({
-          video: {
-            width: { ideal: 1920 },
-            height: { ideal: 1080 },
-            frameRate: { ideal: 30, min: 24 },
-          },
-          audio: false,
-        });
-        if (videoRef.current) {
-          videoRef.current.srcObject = stream;
-          await videoRef.current.play();
-        }
-      } catch {
-        // Demo without camera: animate meters.
-      }
-      let t0 = performance.now();
-      let frames = 0;
-      const tick = (now: number) => {
-        if (!alive) return;
-        frames += 1;
-        if (now - t0 >= 1000) {
-          const hz = frames / ((now - t0) / 1000);
-          props.onHz(hz, hz < 27);
-          frames = 0;
-          t0 = now;
-        }
-        // Synthetic readiness oscillation until real face pipeline wires in.
-        const wave = 0.5 + 0.2 * Math.sin(now / 700);
-        setDistanceFrac(wave);
-        const dOk = wave > 0.35 && wave < 0.7;
-        const l: "bad" | "warn" | "ok" =
-          wave > 0.55 ? "ok" : wave > 0.4 ? "warn" : "bad";
-        setLight(l);
-        setFaceOk(dOk && l === "ok");
-        setOkFor((prev) => (dOk && l === "ok" ? prev + 16 : 0));
-        raf = requestAnimationFrame(tick);
-      };
-      raf = requestAnimationFrame(tick);
-    };
-    void start();
-    return () => {
-      alive = false;
-      cancelAnimationFrame(raf);
-      stream?.getTracks().forEach((t) => t.stop());
-    };
-  }, [props]);
-
-  const ready = okFor >= 2000;
-
+  const m = props.meters;
+  const outlineStyle: CSSProperties = {
+    left: `${((m?.faceCentreNormX ?? 0.5) - (m?.faceSizeNorm ?? 0.3) / 2) * 100}%`,
+    top: `${((m?.faceCentreNormY ?? 0.42) - (m?.faceSizeNorm ?? 0.3) / 1.4) * 100}%`,
+    width: `${(m?.faceSizeNorm ?? 0.3) * 100}%`,
+    height: `${(m?.faceSizeNorm ?? 0.3) * 120}%`,
+  };
   return (
-    <div className="screen">
+    <>
       <div className="preview-wrap">
-        <video ref={videoRef} muted playsInline />
-        <div className={`face-outline${faceOk ? " ok" : ""}`} />
+        {/* Mirror of live video via CSS — same element is offscreen; clone stream display */}
+        <video
+          muted
+          playsInline
+          autoPlay
+          ref={(el) => {
+            if (el && props.videoRef.current?.srcObject) {
+              el.srcObject = props.videoRef.current.srcObject;
+              void el.play();
+            }
+          }}
+        />
+        <div
+          className={`face-outline${m?.faceOk ? " ok" : ""}`}
+          style={outlineStyle}
+        />
       </div>
       <div className="meter">
-        Distance
+        Distance {m?.distanceMm != null ? `${(m.distanceMm / 10).toFixed(0)} cm` : "—"}
         <div className="meter-track">
-          <div className="meter-band" style={{ left: "30%", width: "40%" }} />
-          <div
-            className="meter-needle"
-            style={{ left: `${distanceFrac * 100}%` }}
-          />
+          <div className="meter-band" style={{ left: "25%", width: "50%" }} />
+          <div className="meter-needle" style={{ left: `${(m?.distanceFrac ?? 0.5) * 100}%` }} />
         </div>
         <div className="row" style={{ justifyContent: "space-between" }}>
           <span>closer ←</span>
@@ -524,12 +702,68 @@ function PositionScreen(props: {
       </div>
       <div className="meter">
         Lighting:{" "}
-        <strong style={{ color: light === "ok" ? "var(--ok)" : light === "warn" ? "var(--warn)" : "var(--bad)" }}>
-          {light}
+        <strong
+          style={{
+            color:
+              m?.lighting === "ok"
+                ? "var(--ok)"
+                : m?.lighting === "warn"
+                  ? "var(--warn)"
+                  : "var(--bad)",
+          }}
+        >
+          {m?.lighting ?? "—"}
         </strong>
-        {light !== "ok" ? (
+        {m && m.lighting !== "ok" ? (
           <div className="tip">add light in front of you</div>
         ) : null}
+      </div>
+    </>
+  );
+}
+
+function PositionScreen(props: {
+  videoRef: RefObject<HTMLVideoElement | null>;
+  meters: MeterSnapshot | null;
+  onStartCapture: () => void;
+  onContinue: () => void;
+  verifyShort?: boolean;
+}) {
+  const [okFor, setOkFor] = useState(0);
+  const started = useRef(false);
+
+  useEffect(() => {
+    if (!started.current) {
+      started.current = true;
+      props.onStartCapture();
+    }
+  }, [props]);
+
+  const positionReady =
+    props.meters?.allGreen ||
+    (Boolean(props.verifyShort) &&
+      props.meters?.distanceOk === true &&
+      props.meters?.lighting === "ok" &&
+      props.meters.faceCentreNormX != null);
+
+  useEffect(() => {
+    if (positionReady) {
+      const id = window.setInterval(() => setOkFor((n) => n + 100), 100);
+      return () => clearInterval(id);
+    }
+    setOkFor(0);
+  }, [positionReady]);
+
+  const ready = okFor >= (props.verifyShort ? 600 : 2000);
+
+  return (
+    <div className="screen" data-testid="position-screen">
+      <PositionOverlay meters={props.meters} videoRef={props.videoRef} />
+      <div data-testid="meter-values" style={{ fontFamily: "var(--mono)", fontSize: 12, color: "var(--fg-dim)" }}>
+        face {props.meters?.faceOk ? "ok" : "—"} · dist{" "}
+        {props.meters?.distanceMm?.toFixed(0) ?? "—"}mm · bright{" "}
+        {props.meters?.eyeBrightness?.toFixed(0) ?? "—"} · contrast{" "}
+        {props.meters?.eyeContrast?.toFixed(0) ?? "—"}
       </div>
       <button
         className="btn"
@@ -544,13 +778,15 @@ function PositionScreen(props: {
   );
 }
 
-function DotsScreen(props: { onDone: () => void }) {
+function DotsScreen(props: { onDone: () => void; fast?: boolean }) {
   const [i, setI] = useState(0);
   const [progress, setProgress] = useState(0);
   const [pos, setPos] = useState<{ x: number; y: number }>({
     x: DOT_POSITIONS[0]![0],
     y: DOT_POSITIONS[0]![1],
   });
+  const dwellMs = props.fast ? 350 : 1200;
+  const glideMs = props.fast ? 80 : 300;
 
   useEffect(() => {
     let cancelled = false;
@@ -564,7 +800,7 @@ function DotsScreen(props: { onDone: () => void }) {
         await new Promise<void>((resolve) => {
           const step = (now: number) => {
             if (cancelled) return resolve();
-            const t = Math.min(1, (now - start) / 1200);
+            const t = Math.min(1, (now - start) / dwellMs);
             setProgress(t);
             if (t < 1) requestAnimationFrame(step);
             else resolve();
@@ -577,7 +813,7 @@ function DotsScreen(props: { onDone: () => void }) {
           await new Promise<void>((resolve) => {
             const step = (now: number) => {
               if (cancelled) return resolve();
-              const t = Math.min(1, (now - glideStart) / 300);
+              const t = Math.min(1, (now - glideStart) / glideMs);
               setPos({
                 x: target[0] + (next[0] - target[0]) * t,
                 y: target[1] + (next[1] - target[1]) * t,
@@ -595,7 +831,7 @@ function DotsScreen(props: { onDone: () => void }) {
     return () => {
       cancelled = true;
     };
-  }, [props]);
+  }, [props, dwellMs, glideMs]);
 
   const scale = 1 - progress * 0.85;
   return (
@@ -616,33 +852,151 @@ function DotsScreen(props: { onDone: () => void }) {
   );
 }
 
+function GuidedDemoScreen(props: {
+  speedMs: number;
+  countdown: number | null;
+  setCountdown: (n: number | null) => void;
+  onDone: () => void;
+}) {
+  const [demoLetter, setDemoLetter] = useState(0);
+  const word = "cat";
+
+  useEffect(() => {
+    let cancelled = false;
+    const run = async () => {
+      // 3s demo of one word at this speed
+      for (let li = 0; li < word.length; li++) {
+        if (cancelled) return;
+        setDemoLetter(li);
+        await new Promise((r) => setTimeout(r, props.speedMs));
+      }
+      for (const n of [3, 2, 1]) {
+        if (cancelled) return;
+        props.setCountdown(n);
+        await new Promise((r) => setTimeout(r, 1000));
+      }
+      props.setCountdown(null);
+      props.onDone();
+    };
+    void run();
+    return () => {
+      cancelled = true;
+    };
+  }, [props]);
+
+  return (
+    <div className="screen">
+      <p className="prompt">
+        {word.split("").map((ch, i) => (
+          <span key={i} className={i === demoLetter ? "current" : undefined}>
+            {ch}
+          </span>
+        ))}
+      </p>
+      {props.countdown != null ? (
+        <p style={{ fontSize: 72 }}>{props.countdown}</p>
+      ) : (
+        <p style={{ color: "var(--fg-dim)" }}>Demo · {props.speedMs} ms/letter</p>
+      )}
+    </div>
+  );
+}
+
+function FreeDemoScreen(props: { onDone: () => void }) {
+  const [t, setT] = useState(0);
+  const word = "home";
+  useEffect(() => {
+    const start = performance.now();
+    let raf = 0;
+    const step = (now: number) => {
+      const u = Math.min(1, (now - start) / 10000);
+      setT(u);
+      if (u < 1) raf = requestAnimationFrame(step);
+      else props.onDone();
+    };
+    raf = requestAnimationFrame(step);
+    return () => cancelAnimationFrame(raf);
+  }, [props]);
+
+  const letter = Math.min(word.length - 1, Math.floor(t * word.length));
+  return (
+    <div className="screen">
+      <p className="prompt">{word}</p>
+      <p style={{ color: "var(--fg-dim)" }}>
+        press Space, look at each letter in turn, press Space
+      </p>
+      <div
+        className="dot-target"
+        style={{
+          left: `${20 + letter * 15}%`,
+          top: "60%",
+          opacity: 0.7,
+        }}
+      />
+    </div>
+  );
+}
+
 function GuidedScreen(props: {
   geo: CollectorKeyboardGeometry;
   words: CollectorWordTag[];
-  onDone: () => void;
+  speedIdx: number;
+  capture: CaptureController | null;
+  redoWord: boolean;
+  clearRedo: () => void;
+  onSpeedComplete: () => void;
+  shortVerify?: boolean;
 }) {
   const practice = props.words.slice(0, 5);
-  const scored = props.words.slice(5, 40);
-  const [ready, setReady] = useState(false);
+  const perSpeed = Math.floor((props.words.length - 5) / 3);
+  const scoredStart = 5 + props.speedIdx * perSpeed;
+  const scored = props.words.slice(scoredStart, scoredStart + perSpeed);
+  const [ready, setReady] = useState(
+    props.shortVerify ? false : props.speedIdx > 0,
+  );
   const [wordIdx, setWordIdx] = useState(0);
   const [letterIdx, setLetterIdx] = useState(0);
   const [ring, setRing] = useState(1);
-  const list = ready ? scored : practice;
+  const list = props.shortVerify ? practice : ready ? scored : practice;
   const word = list[wordIdx];
-  const speeds = [600, 450, 300];
-  const speed = speeds[Math.min(2, Math.floor(wordIdx / 12))] ?? 450;
+  const speed = props.shortVerify ? 300 : (SPEEDS[props.speedIdx] ?? 450);
+
+  useEffect(() => {
+    if (props.redoWord) {
+      setLetterIdx(0);
+      props.clearRedo();
+    }
+  }, [props]);
 
   useEffect(() => {
     if (!word) {
-      if (ready) props.onDone();
+      if (props.shortVerify || ready) props.onSpeedComplete();
       return;
     }
+    const isPractice = props.shortVerify ? true : !ready;
+    props.capture?.setTag({
+      phase: "guided",
+      wordId: word.id,
+      practice: isPractice,
+      highlightKey: word.word[0] ?? null,
+    });
     const letters = word.word.split("");
     let cancelled = false;
     const run = async () => {
       for (let li = 0; li < letters.length; li++) {
         if (cancelled) return;
         setLetterIdx(li);
+        const paintStart = performance.now();
+        await new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r())));
+        const paintMs = performance.now();
+        props.capture?.setTag({
+          highlightKey: letters[li]!,
+          highlightPaintPerfMs: paintMs,
+          wordId: word.id,
+          practice: isPractice,
+          phase: "guided",
+        });
+        void paintStart;
         const start = performance.now();
         await new Promise<void>((resolve) => {
           const step = (now: number) => {
@@ -655,7 +1009,7 @@ function GuidedScreen(props: {
           requestAnimationFrame(step);
         });
       }
-      await new Promise((r) => setTimeout(r, 1000));
+      await new Promise((r) => setTimeout(r, props.shortVerify ? 200 : 1000));
       setWordIdx((w) => w + 1);
       setLetterIdx(0);
     };
@@ -665,24 +1019,25 @@ function GuidedScreen(props: {
     };
   }, [word, ready, speed, props]);
 
-  if (!ready) {
+  if (!ready && !props.shortVerify) {
     return (
       <div className="screen">
         <p className="prompt">{word?.word ?? "…"}</p>
-        <KeyboardView
-          geo={props.geo}
-          lit={word?.word[letterIdx] ?? null}
-          ring={ring}
-        />
-        {wordIdx >= practice.length - 1 && letterIdx === 0 ? (
-          <button className="btn" data-primary type="button" onClick={() => {
-            setReady(true);
-            setWordIdx(0);
-          }}>
+        <KeyboardView geo={props.geo} lit={word?.word[letterIdx] ?? null} ring={ring} />
+        {wordIdx >= practice.length ? (
+          <button
+            className="btn"
+            data-primary
+            type="button"
+            onClick={() => {
+              setReady(true);
+              setWordIdx(0);
+            }}
+          >
             Ready?
           </button>
         ) : (
-          <p style={{ color: "var(--fg-dim)" }}>Practice</p>
+          <p style={{ color: "var(--fg-dim)" }}>Practice (not scored)</p>
         )}
       </div>
     );
@@ -706,8 +1061,12 @@ function GuidedScreen(props: {
 function FreeScreen(props: {
   geo: CollectorKeyboardGeometry;
   words: CollectorWordTag[];
+  capture: CaptureController | null;
+  redoWord: boolean;
+  clearRedo: () => void;
   onToast: (m: string) => void;
   onDone: () => void;
+  shortVerify?: boolean;
 }) {
   const phraseWords = MACKENZIE_PHRASES_10.flatMap((p, pi) =>
     p.split(/\s+/).map((w, wi) => ({
@@ -721,15 +1080,56 @@ function FreeScreen(props: {
     })),
   ).filter((w) => w.word.length > 0);
 
-  const items = [...props.words.slice(0, 20), ...phraseWords.slice(0, 30)];
+  const practice = props.words.slice(0, 5);
+  const scored = [...props.words.slice(5, 25), ...phraseWords.slice(0, 20)];
+  const [ready, setReady] = useState(false);
   const [idx, setIdx] = useState(0);
   const [recording, setRecording] = useState(false);
+  const items = props.shortVerify ? practice : ready ? scored : practice;
   const item = items[idx];
 
   useEffect(() => {
+    if (props.redoWord) {
+      setRecording(false);
+      props.clearRedo();
+    }
+  }, [props]);
+
+  useEffect(() => {
+    if (!item) return;
+    props.capture?.setTag({
+      phase: "free",
+      wordId: item.id,
+      practice: props.shortVerify ? true : !ready,
+      highlightKey: null,
+    });
+  }, [item, ready, props]);
+
+  // Short verify: auto start/stop Space cadence so a headless pass can finish.
+  useEffect(() => {
+    if (!props.shortVerify || !item) return;
+    let cancelled = false;
+    const run = async () => {
+      props.capture?.pulseEvent("space");
+      setRecording(true);
+      await new Promise((r) => setTimeout(r, 700));
+      if (cancelled) return;
+      props.capture?.pulseEvent("space");
+      setRecording(false);
+      setIdx((i) => i + 1);
+    };
+    void run();
+    return () => {
+      cancelled = true;
+    };
+  }, [item?.id, props.shortVerify]);
+
+  useEffect(() => {
+    if (props.shortVerify) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.code === "Space") {
         e.preventDefault();
+        props.capture?.pulseEvent("space");
         if (!recording) setRecording(true);
         else {
           setRecording(false);
@@ -737,6 +1137,7 @@ function FreeScreen(props: {
         }
       }
       if (e.key.toLowerCase() === "r" && recording) {
+        props.capture?.pulseEvent("r");
         props.onToast("marked, retype");
         setRecording(false);
       }
@@ -746,8 +1147,26 @@ function FreeScreen(props: {
   }, [recording, props]);
 
   useEffect(() => {
-    if (idx >= items.length) props.onDone();
-  }, [idx, items.length, props]);
+    if (props.shortVerify) {
+      if (idx >= practice.length) props.onDone();
+      return;
+    }
+    if (!ready && idx >= practice.length) {
+      /* wait for Ready */
+      return;
+    }
+    if (ready && idx >= items.length) props.onDone();
+  }, [idx, ready, items.length, practice.length, props]);
+
+  if (!props.shortVerify && !ready && idx >= practice.length) {
+    return (
+      <div className="screen">
+        <button className="btn" data-primary type="button" onClick={() => { setReady(true); setIdx(0); }}>
+          Ready?
+        </button>
+      </div>
+    );
+  }
 
   if (!item) return null;
   const phrase =
@@ -782,6 +1201,7 @@ function FreeScreen(props: {
         <span className="dot" />
       </div>
       <KeyboardView geo={props.geo} lit={null} ring={0} />
+      {!ready ? <p style={{ color: "var(--fg-dim)" }}>Practice</p> : null}
     </div>
   );
 }
@@ -796,24 +1216,24 @@ function KeyboardView(props: {
     <div
       className="keyboard"
       style={{
-        width: geo.viewportWidthPx,
-        maxWidth: "100%",
+        width: Math.min(geo.viewportWidthPx, window.innerWidth - 24),
         height: geo.keyboard.heightPx + 24,
         position: "relative",
       }}
     >
       {geo.keys.map((k) => {
         const lit = props.lit === k.id;
+        const scale = Math.min(1, (window.innerWidth - 24) / geo.viewportWidthPx);
         return (
           <div
             key={k.id}
             className={`key${lit ? " lit" : ""}`}
             style={{
-              left: k.xPx - geo.keyboard.xPx,
-              top: k.yPx - geo.keyboard.yPx,
-              width: k.widthPx,
-              height: k.heightPx,
-              fontSize: Math.max(12, k.widthPx * 0.45),
+              left: (k.xPx - geo.keyboard.xPx) * scale,
+              top: (k.yPx - geo.keyboard.yPx) * scale,
+              width: k.widthPx * scale,
+              height: k.heightPx * scale,
+              fontSize: Math.max(12, k.widthPx * scale * 0.45),
             }}
           >
             {k.label}
