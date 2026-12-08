@@ -105,10 +105,18 @@ jobs:
       - name: Production build
         run: npm run build
 
+      - name: Pages build (GITHUB_PAGES=1)
+        env:
+          GITHUB_PAGES: "1"
+        run: npm run build
+
       - name: Install Playwright Chromium
         run: npx playwright install --with-deps chromium
 
       - name: Pages smoke (fake camera)
+        env:
+          SKIP_PAGES_BUILD: "1"
+          GITHUB_PAGES: "1"
         run: npm run smoke:pages
 
       - name: Upload dry-run artifacts

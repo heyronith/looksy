@@ -3,6 +3,9 @@
  * Build with GITHUB_PAGES=1, serve under /looksy/, Playwright + fake camera
  * from consent → positioning. Assert model loads (no mediapipe 404s) and
  * capture loop started.
+ *
+ * Env:
+ *   SKIP_PAGES_BUILD=1 — reuse existing dist/ (CI can build in a prior step)
  */
 import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
@@ -12,14 +15,17 @@ import { fileURLToPath } from "node:url";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const appRoot = path.resolve(__dirname, "..");
 const require = createRequire(import.meta.url);
+const viteBin = path.join(appRoot, "node_modules", "vite", "bin", "vite.js");
 
 const PORT = 4173;
 const BASE = `http://127.0.0.1:${PORT}/looksy/`;
-const PREVIEW_READY_MS = 60_000;
+const PREVIEW_READY_MS = 45_000;
 const CAPTURE_TIMEOUT_MS = 90_000;
+const OVERALL_MS = 4 * 60_000;
 
 function run(cmd, args, env = {}) {
   return new Promise((resolve, reject) => {
+    console.log(`[smoke] $ ${cmd} ${args.join(" ")}`);
     const child = spawn(cmd, args, {
       cwd: appRoot,
       env: { ...process.env, ...env },
@@ -44,26 +50,43 @@ function run(cmd, args, env = {}) {
 
 async function waitForUrl(url, timeoutMs) {
   const start = Date.now();
+  let lastErr = "";
   while (Date.now() - start < timeoutMs) {
     try {
-      const res = await fetch(url, { method: "GET" });
+      const res = await fetch(url, {
+        method: "GET",
+        signal: AbortSignal.timeout(2_000),
+      });
       if (res.ok || res.status === 200) return;
-    } catch {
-      /* retry */
+      lastErr = `HTTP ${res.status}`;
+    } catch (err) {
+      lastErr = err instanceof Error ? err.message : String(err);
     }
     await new Promise((r) => setTimeout(r, 250));
   }
-  throw new Error(`Preview not ready at ${url} within ${timeoutMs}ms`);
+  throw new Error(
+    `Preview not ready at ${url} within ${timeoutMs}ms (${lastErr})`,
+  );
 }
 
 async function main() {
-  console.log("[smoke] Building Pages bundle (GITHUB_PAGES=1)…");
-  await run("npm", ["run", "build"], { GITHUB_PAGES: "1" });
+  const overall = setTimeout(() => {
+    console.error(`[smoke] overall timeout after ${OVERALL_MS}ms`);
+    process.exit(1);
+  }, OVERALL_MS);
+  overall.unref?.();
+
+  if (process.env.SKIP_PAGES_BUILD === "1") {
+    console.log("[smoke] SKIP_PAGES_BUILD=1 — using existing dist/");
+  } else {
+    console.log("[smoke] Building Pages bundle (GITHUB_PAGES=1)…");
+    await run("npm", ["run", "build"], { GITHUB_PAGES: "1" });
+  }
 
   console.log("[smoke] Starting vite preview under /looksy/…");
   const preview = spawn(
-    "npx",
-    ["vite", "preview", "--host", "127.0.0.1", "--port", String(PORT)],
+    process.execPath,
+    [viteBin, "preview", "--host", "127.0.0.1", "--port", String(PORT)],
     {
       cwd: appRoot,
       env: { ...process.env, GITHUB_PAGES: "1" },
@@ -72,10 +95,14 @@ async function main() {
   );
   let previewLog = "";
   preview.stdout.on("data", (d) => {
-    previewLog += d.toString();
+    const t = d.toString();
+    previewLog += t;
+    process.stdout.write(`[preview] ${t}`);
   });
   preview.stderr.on("data", (d) => {
-    previewLog += d.toString();
+    const t = d.toString();
+    previewLog += t;
+    process.stderr.write(`[preview] ${t}`);
   });
 
   const shutdown = () => {
@@ -93,11 +120,13 @@ async function main() {
 
   try {
     await waitForUrl(BASE, PREVIEW_READY_MS);
+    console.log("[smoke] Preview ready");
 
     const { chromium } = require("playwright");
     const browser = await chromium.launch({
       headless: true,
       args: [
+        "--disable-dev-shm-usage",
         "--use-fake-device-for-media-stream",
         "--use-fake-ui-for-media-stream",
         "--autoplay-policy=no-user-gesture-required",
@@ -126,7 +155,8 @@ async function main() {
     });
 
     console.log(`[smoke] Navigating ${BASE}`);
-    await page.goto(BASE, { waitUntil: "networkidle" });
+    await page.goto(BASE, { waitUntil: "domcontentloaded", timeout: 30_000 });
+    await page.waitForSelector(".brand", { timeout: 15_000 });
 
     // Consent → code → session → fullscreen → card → position
     await page.getByRole("checkbox").check();
@@ -142,33 +172,27 @@ async function main() {
     await page.getByRole("button", { name: "Continue" }).click();
 
     await page.getByTestId("position-screen").waitFor({ timeout: 15_000 });
+    console.log("[smoke] On positioning screen — waiting for capture start");
 
-    // Fail fast if the error panel appears with a model/path failure.
     const errorEl = page.getByTestId("capture-error");
-    const captureStarted = await page
-      .waitForFunction(
+    try {
+      await page.waitForFunction(
         () =>
           window.__LOOKSY_CAPTURE_STARTED === true ||
           (window.__LOOKSY_METERS &&
             typeof window.__LOOKSY_METERS.liveHz === "number"),
         { timeout: CAPTURE_TIMEOUT_MS },
-      )
-      .then(() => true)
-      .catch(async () => {
-        if (await errorEl.isVisible().catch(() => false)) {
-          const reason = await errorEl.innerText();
-          throw new Error(
-            `Capture failed on-screen: ${reason}\n--- console ---\n${consoleLines.slice(-40).join("\n")}`,
-          );
-        }
+      );
+    } catch {
+      const consoleTail = consoleLines.slice(-40).join("\n");
+      if (await errorEl.isVisible().catch(() => false)) {
+        const reason = await errorEl.innerText();
         throw new Error(
-          `Capture did not start\n--- console ---\n${consoleLines.slice(-40).join("\n")}`,
+          `Capture failed on-screen: ${reason}\n--- console ---\n${consoleTail}\n--- preview ---\n${previewLog.slice(-2000)}`,
         );
-      });
-
-    if (!captureStarted) {
+      }
       throw new Error(
-        "Capture loop did not start (no __LOOKSY_CAPTURE_STARTED / meters)",
+        `Capture did not start\n--- console ---\n${consoleTail}\n--- preview ---\n${previewLog.slice(-2000)}`,
       );
     }
 
@@ -192,9 +216,7 @@ async function main() {
       );
     }
     if (!modelHit.url.includes("/looksy/mediapipe/")) {
-      throw new Error(
-        `Model URL missing /looksy/ base: ${modelHit.url}`,
-      );
+      throw new Error(`Model URL missing /looksy/ base: ${modelHit.url}`);
     }
 
     const startedFlag = await page.evaluate(
@@ -205,9 +227,7 @@ async function main() {
     }
 
     console.log("[smoke] OK — model loaded under /looksy/, capture started");
-    console.log(
-      `[smoke] model: ${modelHit.status} ${modelHit.url}`,
-    );
+    console.log(`[smoke] model: ${modelHit.status} ${modelHit.url}`);
     console.log(
       `[smoke] mediapipe responses: ${mediapipeResponses.length} (0 × 404)`,
     );
@@ -215,7 +235,7 @@ async function main() {
     await browser.close();
   } finally {
     shutdown();
-    // Give preview a moment to exit
+    clearTimeout(overall);
     await new Promise((r) => setTimeout(r, 300));
   }
 }
