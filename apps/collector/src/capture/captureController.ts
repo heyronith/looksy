@@ -161,74 +161,107 @@ export class CaptureController {
   async start(videoEl: HTMLVideoElement): Promise<void> {
     this.video = videoEl;
     this.startedAtIso = new Date().toISOString();
-    await this.store.init();
-    const packHandles = this.store.getPackFileHandles();
-    if (packHandles) {
-      await this.encoder.initOpfs(packHandles);
-      this.store.markWorkerOwnsPack();
-    }
-    await this.landmarker.init({ delegate: "GPU" });
-    this.mediapipeDelegate = this.landmarker.getDelegateUsed();
-
-    await this.camera.start(videoEl, {
-      width: 1920,
-      height: 1080,
-      frameRate: { ideal: 30, min: 24 },
-    });
-    await videoEl.play();
-
-    const stream = videoEl.srcObject as MediaStream | null;
-    const track = stream?.getVideoTracks?.()[0];
-    if (track) {
-      this.cameraSettings = { ...track.getSettings() } as Record<
-        string,
-        unknown
-      >;
-      try {
-        this.cameraCaps = {
-          ...(track.getCapabilities?.() ?? {}),
-        } as Record<string, unknown>;
-      } catch {
-        this.cameraCaps = {};
+    try {
+      await this.store.init();
+      const packHandles = this.store.getPackFileHandles();
+      if (packHandles) {
+        await this.encoder.initOpfs(packHandles);
+        this.store.markWorkerOwnsPack();
       }
-    }
-
-    this.detectCanvas = document.createElement("canvas");
-    this.detectCanvas.width = DETECT_W;
-    this.detectCanvas.height = DETECT_H;
-    this.detectCtx = this.detectCanvas.getContext("2d", {
-      willReadFrequently: true,
-    });
-
-    this.pipeline = new FramePipeline({
-      store: this.store,
-      encoder: this.encoder,
-      timings: this.timings,
-      onBackpressure: (depth) => {
-        this.store.pushEvent({
-          tPerfMs: performance.now(),
-          type: "backpressure",
-          detail: { queueDepth: depth, max: MAX_PIPELINE_QUEUE },
-        });
-        console.warn("[capture] backpressure", depth);
-      },
-      onLighting: (b, c) => {
-        this.latestBrightness = b;
-        this.latestContrast = c;
-      },
-      onStats: (s) => {
-        this.queueDepth = s.queueDepth;
-        this.maxQueueDepth = s.maxQueueDepth;
-        this.backpressureEvents = Math.max(
-          this.backpressureEvents,
-          s.backpressureEvents,
+      try {
+        await this.landmarker.init({ delegate: "GPU" });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        throw Object.assign(
+          new Error(
+            /model failed/i.test(msg)
+              ? msg
+              : `Model failed to load: ${msg}`,
+          ),
+          { name: "model_error", cause: err },
         );
-      },
-    });
+      }
+      this.mediapipeDelegate = this.landmarker.getDelegateUsed();
 
-    this.running = true;
-    this.scheduleRvfc();
-    this.controlsTimer = window.setInterval(() => this.sampleControls(), 1000);
+      await this.camera.start(videoEl, {
+        width: 1920,
+        height: 1080,
+        frameRate: { ideal: 30, min: 24 },
+      });
+      try {
+        await videoEl.play();
+      } catch (err) {
+        throw Object.assign(
+          new Error(
+            `Camera failed to play: ${
+              err instanceof Error ? err.message : String(err)
+            }`,
+          ),
+          { name: "device_error", cause: err },
+        );
+      }
+
+      const stream = videoEl.srcObject as MediaStream | null;
+      const track = stream?.getVideoTracks?.()[0];
+      if (track) {
+        this.cameraSettings = { ...track.getSettings() } as Record<
+          string,
+          unknown
+        >;
+        try {
+          this.cameraCaps = {
+            ...(track.getCapabilities?.() ?? {}),
+          } as Record<string, unknown>;
+        } catch {
+          this.cameraCaps = {};
+        }
+      }
+
+      this.detectCanvas = document.createElement("canvas");
+      this.detectCanvas.width = DETECT_W;
+      this.detectCanvas.height = DETECT_H;
+      this.detectCtx = this.detectCanvas.getContext("2d", {
+        willReadFrequently: true,
+      });
+
+      this.pipeline = new FramePipeline({
+        store: this.store,
+        encoder: this.encoder,
+        timings: this.timings,
+        onBackpressure: (depth) => {
+          this.store.pushEvent({
+            tPerfMs: performance.now(),
+            type: "backpressure",
+            detail: { queueDepth: depth, max: MAX_PIPELINE_QUEUE },
+          });
+          console.warn("[capture] backpressure", depth);
+        },
+        onLighting: (b, c) => {
+          this.latestBrightness = b;
+          this.latestContrast = c;
+        },
+        onStats: (s) => {
+          this.queueDepth = s.queueDepth;
+          this.maxQueueDepth = s.maxQueueDepth;
+          this.backpressureEvents = Math.max(
+            this.backpressureEvents,
+            s.backpressureEvents,
+          );
+        },
+      });
+
+      this.running = true;
+      this.scheduleRvfc();
+      this.controlsTimer = window.setInterval(() => this.sampleControls(), 1000);
+    } catch (err) {
+      this.running = false;
+      try {
+        await this.camera.stop();
+      } catch {
+        /* ignore teardown */
+      }
+      throw err;
+    }
   }
 
   private scheduleRvfc(): void {

@@ -2,7 +2,8 @@
 export function isChrome(): boolean {
   if (typeof navigator === "undefined") return true; // tests
   const ua = navigator.userAgent;
-  const isChromium = /\bChrome\//.test(ua) || /\bCriOS\//.test(ua);
+  // Match Chrome/ and HeadlessChrome/ (Playwright CI); exclude Edge/Opera.
+  const isChromium = /Chrome\//.test(ua) || /CriOS\//.test(ua);
   const isEdge = /\bEdg\//.test(ua);
   const isOpera = /\bOPR\//.test(ua);
   return isChromium && !isEdge && !isOpera;

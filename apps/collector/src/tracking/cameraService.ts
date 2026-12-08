@@ -101,35 +101,77 @@ export class CameraService {
       options.frameRate === false
         ? undefined
         : (options.frameRate ?? CAMERA_FRAME_RATE_CONSTRAINT);
-    const constraints: MediaStreamConstraints = {
-      audio: false,
-      video: {
-        deviceId: options.deviceId ? { exact: options.deviceId } : undefined,
-        width: { ideal: options.width ?? 1280 },
-        height: { ideal: options.height ?? 720 },
-        ...(frameRate
-          ? { frameRate: { ideal: frameRate.ideal, min: frameRate.min } }
-          : {}),
-        facingMode: options.deviceId ? undefined : "user",
-      },
-    };
+    const deviceId = options.deviceId
+      ? ({ exact: options.deviceId } as const)
+      : undefined;
+    const facingMode = options.deviceId ? undefined : ("user" as const);
+    const widthIdeal = options.width ?? 1280;
+    const heightIdeal = options.height ?? 720;
 
-    let stream: MediaStream;
-    try {
-      stream = await navigator.mediaDevices.getUserMedia(constraints);
-    } catch (err) {
+    /** Preferred → relaxed (no min fps) → bare video. Fake devices often reject min fps. */
+    const constraintAttempts: MediaStreamConstraints[] = [
+      {
+        audio: false,
+        video: {
+          deviceId,
+          width: { ideal: widthIdeal },
+          height: { ideal: heightIdeal },
+          ...(frameRate
+            ? { frameRate: { ideal: frameRate.ideal, min: frameRate.min } }
+            : {}),
+          facingMode,
+        },
+      },
+      {
+        audio: false,
+        video: {
+          deviceId,
+          width: { ideal: widthIdeal },
+          height: { ideal: heightIdeal },
+          ...(frameRate ? { frameRate: { ideal: frameRate.ideal } } : {}),
+          facingMode,
+        },
+      },
+      {
+        audio: false,
+        video: deviceId ? { deviceId } : true,
+      },
+    ];
+
+    let stream: MediaStream | null = null;
+    let lastErr: unknown = null;
+    for (const constraints of constraintAttempts) {
       if (!stillCurrent()) {
         throw Object.assign(new Error("Camera start cancelled"), {
           name: "cancelled",
         });
       }
-      const name =
-        err instanceof DOMException || err instanceof Error ? err.name : "";
-      if (name === "NotAllowedError" || name === "PermissionDeniedError") {
-        throw Object.assign(new Error("Camera permission denied"), {
-          name: "permission_denied",
+      try {
+        stream = await navigator.mediaDevices.getUserMedia(constraints);
+        break;
+      } catch (err) {
+        lastErr = err;
+        const name =
+          err instanceof DOMException || err instanceof Error ? err.name : "";
+        if (name === "NotAllowedError" || name === "PermissionDeniedError") {
+          throw Object.assign(new Error("Camera permission denied"), {
+            name: "permission_denied",
+          });
+        }
+        // Overconstrained / NotFound on a specific device → try next attempt.
+        continue;
+      }
+    }
+
+    if (!stream) {
+      if (!stillCurrent()) {
+        throw Object.assign(new Error("Camera start cancelled"), {
+          name: "cancelled",
         });
       }
+      const err = lastErr;
+      const name =
+        err instanceof DOMException || err instanceof Error ? err.name : "";
       if (name === "NotFoundError" || name === "DevicesNotFoundError") {
         throw Object.assign(new Error("No camera device found"), {
           name: "device_error",
@@ -140,10 +182,13 @@ export class CameraService {
           name: "device_error",
         });
       }
-      throw Object.assign(
-        new Error(err instanceof Error ? err.message : String(err)),
-        { name: "device_error" },
-      );
+      const detail =
+        err instanceof Error
+          ? err.message || err.name || "unknown"
+          : String(err);
+      throw Object.assign(new Error(`Camera failed to start (${detail})`), {
+        name: "device_error",
+      });
     }
 
     for (const track of stream.getAudioTracks()) {

@@ -97,6 +97,7 @@ export function App() {
   const [zipSize, setZipSize] = useState<number | null>(null);
   const [zipReady, setZipReady] = useState(false);
   const [sessionStats, setSessionStats] = useState<SessionJson | null>(null);
+  const [captureError, setCaptureError] = useState<string | null>(null);
   const [redoWord, setRedoWord] = useState(false);
   const [restLeft, setRestLeft] = useState(20);
   const [guidedSpeedIdx, setGuidedSpeedIdx] = useState(0);
@@ -177,32 +178,58 @@ export function App() {
   }, [phase, restLeft]);
 
   const startCapture = async () => {
-    if (!videoRef.current) return;
-    const store = new SessionStore(code || "anon", sessionIndex);
-    const cap = new CaptureController(store);
-    cap.setListeners({
-      onMeters: (m) => {
-        setMeters(m);
-        (
-          window as unknown as { __LOOKSY_METERS?: MeterSnapshot }
-        ).__LOOKSY_METERS = m;
-        if (m.paused && m.allGreen) {
-          if (cap.tryResumeFromMeters()) {
-            setRedoWord(true);
-            setToast("Resumed — redo current word");
-            window.setTimeout(() => setToast(null), 1500);
-          }
+    if (!videoRef.current) {
+      setCaptureError("Camera video element not ready — tap Retry");
+      return;
+    }
+    setCaptureError(null);
+    try {
+      // Tear down any prior failed attempt.
+      if (captureRef.current) {
+        try {
+          await captureRef.current.stop();
+        } catch {
+          /* ignore */
         }
-      },
-      onPause: (reason) => {
-        setToast(`Paused: ${reason}`);
-      },
-    });
-    await cap.start(videoRef.current);
-    captureRef.current = cap;
-    setCapture(cap);
-    sessionStartedAt.current = performance.now();
-    lastRestAt.current = performance.now();
+        captureRef.current = null;
+        setCapture(null);
+      }
+      const store = new SessionStore(code || "anon", sessionIndex);
+      const cap = new CaptureController(store);
+      cap.setListeners({
+        onMeters: (m) => {
+          setMeters(m);
+          (
+            window as unknown as { __LOOKSY_METERS?: MeterSnapshot }
+          ).__LOOKSY_METERS = m;
+          if (m.paused && m.allGreen) {
+            if (cap.tryResumeFromMeters()) {
+              setRedoWord(true);
+              setToast("Resumed — redo current word");
+              window.setTimeout(() => setToast(null), 1500);
+            }
+          }
+        },
+        onPause: (reason) => {
+          setToast(`Paused: ${reason}`);
+        },
+      });
+      await cap.start(videoRef.current);
+      captureRef.current = cap;
+      setCapture(cap);
+      sessionStartedAt.current = performance.now();
+      lastRestAt.current = performance.now();
+      (
+        window as unknown as { __LOOKSY_CAPTURE_STARTED?: boolean }
+      ).__LOOKSY_CAPTURE_STARTED = true;
+    } catch (err) {
+      const msg = formatCaptureError(err);
+      setCaptureError(msg);
+      (
+        window as unknown as { __LOOKSY_CAPTURE_STARTED?: boolean }
+      ).__LOOKSY_CAPTURE_STARTED = false;
+      console.error("[capture start]", err);
+    }
   };
 
   const finishSession = async () => {
@@ -549,7 +576,9 @@ export function App() {
           videoRef={videoRef}
           meters={meters}
           verifyShort={verifyShort}
+          captureError={captureError}
           onStartCapture={() => void startCapture()}
+          onRetry={() => void startCapture()}
           onContinue={() => {
             captureRef.current?.lockDistanceBaseline();
             captureRef.current?.setTag({ phase: "dots" });
@@ -814,11 +843,37 @@ function PositionOverlay(props: {
   );
 }
 
+function formatCaptureError(err: unknown): string {
+  if (!(err instanceof Error)) {
+    const s = String(err);
+    return s && s !== "undefined" ? s : "Capture failed to start";
+  }
+  const msg = (err.message || "").trim();
+  const name = err.name || "";
+  if (
+    name === "permission_denied" ||
+    /permission denied/i.test(msg) ||
+    /NotAllowedError/i.test(msg)
+  ) {
+    return "Camera permission denied";
+  }
+  if (name === "model_error" || /model failed/i.test(msg)) {
+    return msg.includes("model failed")
+      ? msg
+      : `Model failed to load: ${msg || name}`;
+  }
+  if (msg) return msg;
+  if (name && name !== "Error") return name;
+  return "Capture failed to start";
+}
+
 function PositionScreen(props: {
   videoRef: RefObject<HTMLVideoElement | null>;
   meters: MeterSnapshot | null;
   onStartCapture: () => void;
+  onRetry: () => void;
   onContinue: () => void;
+  captureError: string | null;
   verifyShort?: boolean;
 }) {
   const [okFor, setOkFor] = useState(0);
@@ -832,10 +887,11 @@ function PositionScreen(props: {
   }, [props]);
 
   const positionReady =
-    props.meters?.allGreen ||
-    (Boolean(props.verifyShort) &&
-      props.meters?.faceCentreNormX != null &&
-      (props.meters.liveHz ?? 0) >= 20);
+    !props.captureError &&
+    (props.meters?.allGreen ||
+      (Boolean(props.verifyShort) &&
+        props.meters?.faceCentreNormX != null &&
+        (props.meters.liveHz ?? 0) >= 20));
 
   useEffect(() => {
     if (!positionReady) {
@@ -850,22 +906,44 @@ function PositionScreen(props: {
 
   return (
     <div className="screen" data-testid="position-screen">
-      <PositionOverlay meters={props.meters} videoRef={props.videoRef} />
-      <div data-testid="meter-values" style={{ fontFamily: "var(--mono)", fontSize: 12, color: "var(--fg-dim)" }}>
-        face {props.meters?.faceOk ? "ok" : "—"} · dist{" "}
-        {props.meters?.distanceMm?.toFixed(0) ?? "—"}mm · bright{" "}
-        {props.meters?.eyeBrightness?.toFixed(0) ?? "—"} · contrast{" "}
-        {props.meters?.eyeContrast?.toFixed(0) ?? "—"}
-      </div>
-      <button
-        className="btn"
-        data-primary
-        type="button"
-        disabled={!ready}
-        onClick={props.onContinue}
-      >
-        Continue
-      </button>
+      {props.captureError ? (
+        <div className="capture-error" role="alert" data-testid="capture-error">
+          <h1 className="brand">Looksy</h1>
+          <p className="capture-error-title">Couldn’t start capture</p>
+          <p className="capture-error-reason">{props.captureError}</p>
+          <button
+            className="btn"
+            data-primary
+            type="button"
+            data-testid="capture-retry"
+            onClick={props.onRetry}
+          >
+            Retry
+          </button>
+        </div>
+      ) : (
+        <>
+          <PositionOverlay meters={props.meters} videoRef={props.videoRef} />
+          <div
+            data-testid="meter-values"
+            style={{ fontFamily: "var(--mono)", fontSize: 12, color: "var(--fg-dim)" }}
+          >
+            face {props.meters?.faceOk ? "ok" : "—"} · dist{" "}
+            {props.meters?.distanceMm?.toFixed(0) ?? "—"}mm · bright{" "}
+            {props.meters?.eyeBrightness?.toFixed(0) ?? "—"} · contrast{" "}
+            {props.meters?.eyeContrast?.toFixed(0) ?? "—"}
+          </div>
+          <button
+            className="btn"
+            data-primary
+            type="button"
+            disabled={!ready}
+            onClick={props.onContinue}
+          >
+            Continue
+          </button>
+        </>
+      )}
     </div>
   );
 }
