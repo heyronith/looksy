@@ -92,9 +92,10 @@ export function App() {
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const captureRef = useRef<CaptureController | null>(null);
+  const [capture, setCapture] = useState<CaptureController | null>(null);
   const zipBytesRef = useRef<Uint8Array | null>(null);
-  const sessionStartedAt = useRef<number>(performance.now());
-  const lastRestAt = useRef<number>(performance.now());
+  const sessionStartedAt = useRef<number>(0);
+  const lastRestAt = useRef<number>(0);
   const pendingAfterRest = useRef<Phase | null>(null);
 
   const geo = useMemo((): CollectorKeyboardGeometry | null => {
@@ -187,6 +188,7 @@ export function App() {
     });
     await cap.start(videoRef.current);
     captureRef.current = cap;
+    setCapture(cap);
     sessionStartedAt.current = performance.now();
     lastRestAt.current = performance.now();
   };
@@ -511,7 +513,7 @@ export function App() {
           geo={geo}
           words={COLLECTOR_SESSION_LISTS[sessionIndex - 1]?.guided ?? []}
           speedIdx={guidedSpeedIdx}
-          capture={captureRef.current}
+          capture={capture}
           redoWord={redoWord}
           clearRedo={() => setRedoWord(false)}
           shortVerify={verifyShort}
@@ -538,7 +540,7 @@ export function App() {
         <FreeScreen
           geo={geo}
           words={COLLECTOR_SESSION_LISTS[sessionIndex - 1]?.free ?? []}
-          capture={captureRef.current}
+          capture={capture}
           redoWord={redoWord}
           clearRedo={() => setRedoWord(false)}
           shortVerify={verifyShort}
@@ -747,11 +749,12 @@ function PositionScreen(props: {
       props.meters.faceCentreNormX != null);
 
   useEffect(() => {
-    if (positionReady) {
-      const id = window.setInterval(() => setOkFor((n) => n + 100), 100);
-      return () => clearInterval(id);
+    if (!positionReady) {
+      const t = window.setTimeout(() => setOkFor(0), 0);
+      return () => clearTimeout(t);
     }
-    setOkFor(0);
+    const id = window.setInterval(() => setOkFor((n) => n + 100), 100);
+    return () => clearInterval(id);
   }, [positionReady]);
 
   const ready = okFor >= (props.verifyShort ? 600 : 2000);
@@ -962,11 +965,13 @@ function GuidedScreen(props: {
   const speed = props.shortVerify ? 300 : (SPEEDS[props.speedIdx] ?? 450);
 
   useEffect(() => {
-    if (props.redoWord) {
+    if (!props.redoWord) return;
+    const t = window.setTimeout(() => {
       setLetterIdx(0);
       props.clearRedo();
-    }
-  }, [props]);
+    }, 0);
+    return () => clearTimeout(t);
+  }, [props.redoWord, props]);
 
   useEffect(() => {
     if (!word) {
@@ -1089,11 +1094,13 @@ function FreeScreen(props: {
   const item = items[idx];
 
   useEffect(() => {
-    if (props.redoWord) {
+    if (!props.redoWord) return;
+    const t = window.setTimeout(() => {
       setRecording(false);
       props.clearRedo();
-    }
-  }, [props]);
+    }, 0);
+    return () => clearTimeout(t);
+  }, [props.redoWord, props]);
 
   useEffect(() => {
     if (!item) return;
@@ -1103,7 +1110,7 @@ function FreeScreen(props: {
       practice: props.shortVerify ? true : !ready,
       highlightKey: null,
     });
-  }, [item, ready, props]);
+  }, [item, ready, props.capture, props.shortVerify]);
 
   // Short verify: auto start/stop Space cadence so a headless pass can finish.
   useEffect(() => {
@@ -1122,7 +1129,7 @@ function FreeScreen(props: {
     return () => {
       cancelled = true;
     };
-  }, [item?.id, props.shortVerify]);
+  }, [item, props.shortVerify, props.capture]);
 
   useEffect(() => {
     if (props.shortVerify) return;

@@ -148,7 +148,7 @@ export async function processCollectorFrame(
     eyeRight: new Uint8Array(0),
     face: new Uint8Array(0),
   };
-  let transforms = crops?.transforms ?? {
+  const transforms = crops?.transforms ?? {
     eyeLeft: {
       sourceWidth: sourceW,
       sourceHeight: sourceH,
