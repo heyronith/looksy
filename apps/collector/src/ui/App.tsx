@@ -51,9 +51,9 @@ import {
   FinishingOverlay,
   FullscreenOverlay,
   MeterHud,
+  PauseOverlay,
   RestOverlay,
 } from "./screens/Overlays";
-import { PositionOverlay } from "./screens/PositionOverlay";
 import { PositionScreen } from "./screens/PositionScreen";
 import type { MeterSnapshot } from "../capture/captureController";
 
@@ -241,11 +241,16 @@ export function App() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.code !== "Enter" && e.code !== "Space") return;
-      const overlay = restActive || fullscreenBlocked || finishing;
+      const overlay = paused || restActive || fullscreenBlocked || finishing;
       if (phase === "free" && !overlay) return;
-      const btn = document.querySelector<HTMLButtonElement>(
-        "[data-primary]:not(:disabled)",
-      );
+      // When an overlay is showing, never click stale buttons behind it.
+      const btn = overlay
+        ? document.querySelector<HTMLButtonElement>(
+            ".overlay [data-primary]:not(:disabled)",
+          )
+        : document.querySelector<HTMLButtonElement>(
+            "[data-primary]:not(:disabled)",
+          );
       if (btn) {
         e.preventDefault();
         btn.click();
@@ -253,7 +258,7 @@ export function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [phase, restActive, fullscreenBlocked, finishing]);
+  }, [phase, paused, restActive, fullscreenBlocked, finishing]);
 
   // ---- capture tag follows phase ------------------------------------------
   useEffect(() => {
@@ -293,7 +298,6 @@ export function App() {
           metersRef.current = m;
           lw().__LOOKSY_METERS = m;
           if (m.paused !== pausedRef.current) applyPausedRef.current(m.paused);
-          if (m.paused && m.allGreen) cap.tryResumeFromMeters();
         },
         onPause: (reason) => {
           applyPausedRef.current(true);
@@ -484,8 +488,12 @@ export function App() {
       if (cap) cap.setForcePause(on);
       else applyPausedRef.current(on);
     };
+    w.__LOOKSY_SET_SYNTHETIC = (patch) => {
+      captureRef.current?.setSyntheticState(patch);
+    };
     w.__LOOKSY_GET_STATE = () => {
       const tag = captureRef.current?.getTag();
+      const m = metersRef.current;
       return {
         ...stateRef.current,
         captureStarted: captureStartedRef.current,
@@ -495,11 +503,22 @@ export function App() {
         tagPractice: tag?.practice ?? null,
         dotIndex: tag?.dotIndex ?? null,
         dotPhase: tag?.dotPhase ?? null,
+        faceOk: m?.faceOk ?? null,
+        lighting: m?.lighting ?? null,
+        distanceMm: m?.distanceMm ?? null,
+        distanceBaselineMm:
+          captureRef.current?.getDistanceBaselineMm() ??
+          m?.distanceBaselineMm ??
+          null,
+        pauseReason: m?.pauseReason ?? null,
+        pauseResumeProgress: m?.pauseResumeProgress ?? 0,
+        canRebaseline: m?.canRebaseline ?? false,
       };
     };
     return () => {
       delete w.__LOOKSY_FORCE_REST;
       delete w.__LOOKSY_FORCE_PAUSE;
+      delete w.__LOOKSY_SET_SYNTHETIC;
       delete w.__LOOKSY_GET_STATE;
     };
   });
@@ -705,99 +724,105 @@ export function App() {
         />
       ) : null}
 
-      {phase === "dots" || phase === "dots2" ? (
-        <DotsScreen
-          phaseKey={phase}
-          fast={verifyShort}
-          timeScale={flags.timeScale}
-          flags={flags}
-          frozen={frozen}
-          capture={capture}
-          pxPerMm={pxPerMm}
-          onDone={() => {
-            if (phaseRef.current === "dots") {
-              setGuidedProg(INITIAL_GUIDED);
-              setPhase(verifyShort || longVerify ? "guided" : "guided_demo");
-            } else {
-              void finishSession();
-            }
-          }}
-        />
-      ) : null}
+      <div
+        hidden={paused}
+        aria-hidden={paused || undefined}
+        style={paused ? { display: "none" } : { display: "contents" }}
+      >
+        {phase === "dots" || phase === "dots2" ? (
+          <DotsScreen
+            phaseKey={phase}
+            fast={verifyShort}
+            timeScale={flags.timeScale}
+            flags={flags}
+            frozen={frozen}
+            capture={capture}
+            pxPerMm={pxPerMm}
+            onDone={() => {
+              if (phaseRef.current === "dots") {
+                setGuidedProg(INITIAL_GUIDED);
+                setPhase(verifyShort || longVerify ? "guided" : "guided_demo");
+              } else {
+                void finishSession();
+              }
+            }}
+          />
+        ) : null}
 
-      {phase === "guided_demo" ? (
-        <GuidedDemoScreen
-          speedMs={SPEEDS[guidedProg.speedIdx] ?? SPEEDS[0]}
-          flags={flags}
-          frozen={frozen}
-          onDone={() => setPhase("guided")}
-        />
-      ) : null}
+        {phase === "guided_demo" ? (
+          <GuidedDemoScreen
+            speedMs={SPEEDS[guidedProg.speedIdx] ?? SPEEDS[0]}
+            flags={flags}
+            frozen={frozen}
+            onDone={() => setPhase("guided")}
+          />
+        ) : null}
 
-      {phase === "guided" && geo ? (
-        <GuidedScreen
-          geo={geo}
-          session={session}
-          prog={guidedProg}
-          setProg={setGuidedProg}
-          capture={capture}
-          flags={flags}
-          frozen={frozen}
-          redoWord={redoWord}
-          shortVerify={verifyShort}
-          longVerify={longVerify}
-          onSpeedComplete={() => {
-            if (verifyShort || longVerify) {
+        {phase === "guided" && geo ? (
+          <GuidedScreen
+            geo={geo}
+            session={session}
+            prog={guidedProg}
+            setProg={setGuidedProg}
+            capture={capture}
+            flags={flags}
+            frozen={frozen}
+            redoWord={redoWord}
+            shortVerify={verifyShort}
+            longVerify={longVerify}
+            onSpeedComplete={() => {
+              if (verifyShort || longVerify) {
+                setFreeProg(INITIAL_FREE);
+                setPhase("free");
+                return;
+              }
+              if (guidedProg.speedIdx < SPEEDS.length - 1) {
+                setGuidedProg((p) => ({
+                  speedIdx: p.speedIdx + 1,
+                  wordIdx: 0,
+                  letterIdx: 0,
+                  practiceDone: true,
+                }));
+                setPhase("guided_demo");
+              } else {
+                setPhase("free_demo");
+              }
+            }}
+          />
+        ) : null}
+
+        {phase === "free_demo" && geo ? (
+          <FreeDemoScreen
+            geo={geo}
+            flags={flags}
+            frozen={frozen}
+            onDone={() => {
               setFreeProg(INITIAL_FREE);
               setPhase("free");
-              return;
-            }
-            if (guidedProg.speedIdx < SPEEDS.length - 1) {
-              setGuidedProg((p) => ({
-                speedIdx: p.speedIdx + 1,
-                wordIdx: 0,
-                letterIdx: 0,
-                practiceDone: true,
-              }));
-              setPhase("guided_demo");
-            } else {
-              setPhase("free_demo");
-            }
-          }}
-        />
-      ) : null}
+            }}
+          />
+        ) : null}
 
-      {phase === "free_demo" && geo ? (
-        <FreeDemoScreen
-          geo={geo}
-          flags={flags}
-          frozen={frozen}
-          onDone={() => {
-            setFreeProg(INITIAL_FREE);
-            setPhase("free");
-          }}
-        />
-      ) : null}
-
-      {phase === "free" && geo ? (
-        <FreeScreen
-          geo={geo}
-          session={session}
-          prog={freeProg}
-          setProg={setFreeProg}
-          capture={capture}
-          flags={flags}
-          frozen={frozen}
-          redoWord={redoWord}
-          shortVerify={verifyShort}
-          longVerify={longVerify}
-          onToast={(m) => showToast(m, 1200)}
-          onDone={() => {
-            captureRef.current?.setTag({ phase: "dots2" });
-            setPhase("dots2");
-          }}
-        />
-      ) : null}
+        {phase === "free" && geo ? (
+          <FreeScreen
+            geo={geo}
+            session={session}
+            prog={freeProg}
+            setProg={setFreeProg}
+            capture={capture}
+            flags={flags}
+            frozen={frozen}
+            redoWord={redoWord}
+            shortVerify={verifyShort}
+            longVerify={longVerify}
+            onToast={(m) => showToast(m, 1200)}
+            onDone={() => {
+              captureRef.current?.setTag({ phase: "dots2" });
+              setPhase("dots2");
+            }}
+          />
+        ) : null}
+      </div>
 
       {phase === "done" ? (
         <DoneScreen
@@ -841,10 +866,11 @@ export function App() {
       ) : null}
 
       {paused ? (
-        <div className="overlay overlay-pause" data-testid="pause-overlay">
-          <PositionOverlay metersRef={metersRef} videoRef={videoRef} />
-          <p>Reposition — resume when meters are green</p>
-        </div>
+        <PauseOverlay
+          metersRef={metersRef}
+          videoRef={videoRef}
+          onContinueFromHere={() => captureRef.current?.rebaselineAndResume()}
+        />
       ) : null}
 
       {restActive ? (

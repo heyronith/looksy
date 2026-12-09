@@ -3,13 +3,14 @@
  * `readTestFlags().acceptance` — never in production Pages builds.
  */
 import { useRef } from "react";
-import type { MeterSnapshot } from "../capture/captureController";
+import type { MeterSnapshot, SyntheticState } from "../capture/captureController";
 import { readTestFlags } from "../lib/testFlags";
 import { useMountEffect } from "./hooks";
 
 export type LooksyWindow = Window & {
   __LOOKSY_FORCE_REST?: () => void;
   __LOOKSY_FORCE_PAUSE?: (on: boolean) => void;
+  __LOOKSY_SET_SYNTHETIC?: (patch: Partial<SyntheticState>) => void;
   __LOOKSY_GET_STATE?: () => Record<string, unknown>;
   __LOOKSY_METERS?: MeterSnapshot;
   __LOOKSY_CAPTURE_STARTED?: boolean;

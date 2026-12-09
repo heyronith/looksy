@@ -48,12 +48,20 @@ export function PositionOverlay(props: {
     return () => window.clearInterval(id);
   }, [videoRef]);
 
-  const outlineStyle: CSSProperties = {
-    left: `${((m?.faceCentreNormX ?? 0.5) - (m?.faceSizeNorm ?? 0.3) / 2) * 100}%`,
-    top: `${((m?.faceCentreNormY ?? 0.42) - (m?.faceSizeNorm ?? 0.3) / 1.4) * 100}%`,
-    width: `${(m?.faceSizeNorm ?? 0.3) * 100}%`,
-    height: `${(m?.faceSizeNorm ?? 0.3) * 120}%`,
-  };
+  const box = m?.faceBoxNorm;
+  const outlineStyle: CSSProperties = box
+    ? {
+        left: `${box.minX * 100}%`,
+        top: `${box.minY * 100}%`,
+        width: `${(box.maxX - box.minX) * 100}%`,
+        height: `${(box.maxY - box.minY) * 100}%`,
+      }
+    : {
+        left: `${((m?.faceCentreNormX ?? 0.5) - 0.1) * 100}%`,
+        top: `${((m?.faceCentreNormY ?? 0.42) - 0.14) * 100}%`,
+        width: "20%",
+        height: "28%",
+      };
   return (
     <>
       <div className="preview-wrap">

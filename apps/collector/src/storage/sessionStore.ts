@@ -70,6 +70,7 @@ export type SessionEvent = {
   type:
     | "pause"
     | "resume"
+    | "rebaseline"
     | "phase"
     | "rest"
     | "face_lost"

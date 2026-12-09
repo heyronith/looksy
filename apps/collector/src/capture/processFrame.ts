@@ -10,6 +10,7 @@ import {
   eyeLightingStats,
   faceCentreNorm,
 } from "../keyboard/sessionQuality";
+import { evaluateFaceInFrame } from "./facePausePolicy";
 import { irisDiameterPx } from "../keyboard/glanceLabDistance";
 import type { FaceFeaturesV1 } from "../tracking/types";
 import type { FaceLandmarkerResult } from "@mediapipe/tasks-vision";
@@ -115,24 +116,6 @@ function facialMatrix4x4(
   return Array.from(m.data.slice(0, 16));
 }
 
-function faceSizeNorm(
-  landmarks: Array<{ x: number; y: number }> | null | undefined,
-): number | null {
-  if (!landmarks?.length) return null;
-  let minX = Infinity;
-  let maxX = -Infinity;
-  let minY = Infinity;
-  let maxY = -Infinity;
-  for (const p of landmarks) {
-    if (p.x < minX) minX = p.x;
-    if (p.x > maxX) maxX = p.x;
-    if (p.y < minY) minY = p.y;
-    if (p.y > maxY) maxY = p.y;
-  }
-  if (!(maxX > minX && maxY > minY)) return null;
-  return Math.max(maxX - minX, maxY - minY);
-}
-
 /**
  * Run MediaPipe on downscaled canvas, crop from full-res, encode, appendFrame.
  */
@@ -142,10 +125,16 @@ export async function processCollectorFrame(
   const detected = input.detect(input.detectCanvas, input.tPerfMs);
   const features = detected.features;
   const landmarks = features?.face_landmarks ?? [];
-  const facePresent = landmarks.length >= 100;
 
-  const centre = faceCentreNorm(landmarks);
-  const size = faceSizeNorm(landmarks);
+  const sourceW =
+    input.fullCanvas?.width ?? input.fullFrame?.width ?? input.frameWidthPx;
+  const sourceH =
+    input.fullCanvas?.height ?? input.fullFrame?.height ?? 0;
+
+  const faceEval = evaluateFaceInFrame(landmarks, sourceW, sourceH);
+  const facePresent = faceEval.facePresent;
+  const centre = faceEval.centre ?? faceCentreNorm(landmarks);
+  const size = faceEval.sizeRatio;
   const irisPx = irisDiameterPx(features, input.frameWidthPx);
   const matrix = facialMatrix4x4(detected.result);
   const pose = features?.head_pose ?? null;
@@ -153,11 +142,6 @@ export async function processCollectorFrame(
   let eyeBrightness: number | null = null;
   let eyeContrast: number | null = null;
   let crops = null as ReturnType<typeof buildFrameCrops> | null;
-
-  const sourceW =
-    input.fullCanvas?.width ?? input.fullFrame?.width ?? input.frameWidthPx;
-  const sourceH =
-    input.fullCanvas?.height ?? input.fullFrame?.height ?? 0;
 
   if (facePresent && landmarks.length) {
     crops = input.fullCanvas

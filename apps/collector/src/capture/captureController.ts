@@ -14,6 +14,20 @@ import {
 } from "./stageTimings";
 import { emptyFrameTag, type FrameTag } from "./processFrame";
 import { syntheticFaceFeatures } from "./syntheticFace";
+import {
+  BASELINE_WINDOW_MS,
+  classifyLighting,
+  DISTANCE_DRIFT_PAUSE_FRAC,
+  DISTANCE_MAX_MM,
+  DISTANCE_MIN_MM,
+  evaluateFaceInFrame,
+  evaluatePauseResume,
+  FACE_LOST_PAUSE_MS,
+  medianDistanceMm,
+  pushTimedDistance,
+  type FaceBoxNorm,
+  type TimedDistanceSample,
+} from "./facePausePolicy";
 import { readTestFlags } from "../lib/testFlags";
 import {
   SessionStore,
@@ -26,24 +40,29 @@ import {
   irisDiameterPx,
   median,
 } from "../keyboard/glanceLabDistance";
-import {
-  faceCentreNorm,
-  SESSION_QUALITY,
-} from "../keyboard/sessionQuality";
 import type { FaceFeaturesV1 } from "../tracking/types";
 
 const DETECT_W = 640;
 const DETECT_H = 360;
-const FACE_LOST_MS = 300;
-const DISTANCE_DRIFT = 0.1;
 const TARGET_HZ = 27;
+
+export type SyntheticState = {
+  facePresent: boolean;
+  cx: number;
+  cy: number;
+  distanceMm: number;
+  lighting: "ok" | "warn" | "bad";
+};
 
 export type MeterSnapshot = {
   faceOk: boolean;
   faceCentreNormX: number | null;
   faceCentreNormY: number | null;
   faceSizeNorm: number | null;
+  faceSizePx: number | null;
+  faceBoxNorm: FaceBoxNorm | null;
   distanceMm: number | null;
+  distanceBaselineMm: number | null;
   distanceOk: boolean;
   distanceFrac: number;
   lighting: "bad" | "warn" | "ok";
@@ -54,6 +73,9 @@ export type MeterSnapshot = {
   belowTargetHz: boolean;
   paused: boolean;
   pauseReason: string | null;
+  pausedElapsedMs: number;
+  pauseResumeProgress: number;
+  canRebaseline: boolean;
   stageTimings: StageTimingReport | null;
   queueDepth: number;
   maxQueueDepth: number;
@@ -69,9 +91,12 @@ export type CaptureListeners = {
 
 export type CriticalFrameResult = {
   facePresent: boolean;
+  faceOk: boolean;
   faceCentreNormX: number | null;
   faceCentreNormY: number | null;
   faceSizeNorm: number | null;
+  faceSizePx: number | null;
+  faceBoxNorm: FaceBoxNorm | null;
   irisDiameterPx: number | null;
   distanceMm: number | null;
   eyeBrightness: number | null;
@@ -94,9 +119,16 @@ export class CaptureController {
   private tag: FrameTag = emptyFrameTag("position");
   private distance = new IrisDistanceTracker(550);
   private distanceBaselineMm: number | null = null;
+  private greenDistanceSamples: TimedDistanceSample[] = [];
+  private recentDistanceSamples: TimedDistanceSample[] = [];
   private faceLostSince: number | null = null;
   private paused = false;
   private pauseReason: string | null = null;
+  private pausedAtMs: number | null = null;
+  private resumeHoldSinceMs: number | null = null;
+  private pausedElapsedMs = 0;
+  private pauseResumeProgress = 0;
+  private canRebaseline = false;
   private listeners: CaptureListeners = {};
   private completedTimes: number[] = [];
   private lastCompletedAt: number | null = null;
@@ -114,8 +146,15 @@ export class CaptureController {
   private queueDepth = 0;
   private maxQueueDepth = 0;
   private backpressureEvents = 0;
-  /** Acceptance builds: skip MediaPipe, emit synthetic face + green meters. */
+  /** Acceptance builds: skip MediaPipe, emit synthetic face + meters. */
   private synthetic = false;
+  private syntheticState: SyntheticState = {
+    facePresent: true,
+    cx: 0.5,
+    cy: 0.42,
+    distanceMm: 550,
+    lighting: "ok",
+  };
   private forcePause = false;
 
   constructor(store: SessionStore) {
@@ -127,6 +166,15 @@ export class CaptureController {
     this.forcePause = on;
     if (on) this.enterPause(reason as SessionEvent["type"], { forced: true });
     else if (this.paused) this.forceResume();
+  }
+
+  /** Test harness (acceptance only): drive synthetic face/distance/lighting. */
+  setSyntheticState(patch: Partial<SyntheticState>): void {
+    this.syntheticState = { ...this.syntheticState, ...patch };
+  }
+
+  getDistanceBaselineMm(): number | null {
+    return this.distanceBaselineMm;
   }
 
   isSynthetic(): boolean {
@@ -312,7 +360,7 @@ export class CaptureController {
   ): Promise<void> {
     if (!this.running) return;
     this.scheduleRvfc();
-    if (this.criticalBusy || this.paused) return;
+    if (this.criticalBusy) return;
     const video = this.video;
     const pipeline = this.pipeline;
     if (!video || !pipeline || video.readyState < 2) return;
@@ -331,170 +379,183 @@ export class CaptureController {
       const drawMs = performance.now() - tDraw0;
 
       const tDet0 = performance.now();
-      let features;
+      let features: FaceFeaturesV1 | null;
       let landmarks: Array<{ x: number; y: number; z?: number }>;
-      let facePresent: boolean;
-      let centre: { x: number; y: number } | null;
-      let size: number | null;
       let irisPx: number | null;
       let matrix: number[] | null;
       let pose: { yaw: number; pitch: number; roll: number } | null;
-      if (this.synthetic && !this.forcePause) {
-        features = syntheticFaceFeatures();
-        landmarks = features.face_landmarks;
-        facePresent = true;
-        centre = { x: 0.5, y: 0.42 };
-        size = 0.28;
-        irisPx = 28;
-        matrix = null;
-        pose = features.head_pose;
-      } else if (this.synthetic && this.forcePause) {
-        features = null;
-        landmarks = [];
-        facePresent = false;
-        centre = null;
-        size = null;
-        irisPx = null;
-        matrix = null;
-        pose = null;
+      if (this.synthetic) {
+        const present = this.syntheticState.facePresent && !this.forcePause;
+        if (present) {
+          features = syntheticFaceFeatures(
+            tPerfMs,
+            this.syntheticState.cx,
+            this.syntheticState.cy,
+          );
+          landmarks = features.face_landmarks;
+          irisPx = 28;
+          matrix = null;
+          pose = features.head_pose;
+        } else {
+          features = null;
+          landmarks = [];
+          irisPx = null;
+          matrix = null;
+          pose = null;
+        }
       } else {
         const detected = this.landmarker.detect(this.detectCanvas, tPerfMs);
         features = detected.features;
         landmarks = features?.face_landmarks ?? [];
-        facePresent = landmarks.length >= 100;
-        centre = faceCentreNorm(landmarks);
-        size = faceSizeNorm(landmarks);
         irisPx = irisDiameterPx(features, w);
         matrix = facialMatrix4x4(detected.result);
         pose = features?.head_pose ?? null;
       }
       const detectMs = performance.now() - tDet0;
 
-      let eyeRegion: ImageBitmap | null = null;
-      let face: ImageBitmap | null = null;
-      let offsetX = 0;
-      let offsetY = 0;
-      let transforms: FrameJsonlRow["transforms"] = emptyTransforms(w, h);
-      let cropMs = 0;
+      const faceEval = evaluateFaceInFrame(landmarks, w, h);
+      const facePresent = faceEval.facePresent;
+      const centre = faceEval.centre;
+      const size = faceEval.sizeRatio;
 
-      const tCrop0 = performance.now();
-      if (facePresent && !queueFull) {
-        const boxes = computeLiveCropBoxes(landmarks, w, h);
-        if (boxes) {
-          transforms = boxes.transforms as FrameJsonlRow["transforms"];
-          offsetX = boxes.eyeRegion.sx;
-          offsetY = boxes.eyeRegion.sy;
-          const [er, fc] = await Promise.all([
-            createImageBitmap(
-              video,
-              boxes.eyeRegion.sx,
-              boxes.eyeRegion.sy,
-              boxes.eyeRegion.sw,
-              boxes.eyeRegion.sh,
-            ),
-            createImageBitmap(
-              video,
-              boxes.face.sx,
-              boxes.face.sy,
-              boxes.face.sw,
-              boxes.face.sh,
-              { resizeWidth: 224, resizeHeight: 224 },
-            ),
-          ]);
-          eyeRegion = er;
-          face = fc;
+      // While paused, keep running detection + distance + meters + resume check,
+      // but do not record paused frames to the session store.
+      if (!this.paused) {
+        let eyeRegion: ImageBitmap | null = null;
+        let face: ImageBitmap | null = null;
+        let offsetX = 0;
+        let offsetY = 0;
+        let transforms: FrameJsonlRow["transforms"] = emptyTransforms(w, h);
+        let cropMs = 0;
+
+        const tCrop0 = performance.now();
+        if (facePresent && !queueFull) {
+          const boxes = computeLiveCropBoxes(landmarks, w, h);
+          if (boxes) {
+            transforms = boxes.transforms as FrameJsonlRow["transforms"];
+            offsetX = boxes.eyeRegion.sx;
+            offsetY = boxes.eyeRegion.sy;
+            const [er, fc] = await Promise.all([
+              createImageBitmap(
+                video,
+                boxes.eyeRegion.sx,
+                boxes.eyeRegion.sy,
+                boxes.eyeRegion.sw,
+                boxes.eyeRegion.sh,
+              ),
+              createImageBitmap(
+                video,
+                boxes.face.sx,
+                boxes.face.sy,
+                boxes.face.sw,
+                boxes.face.sh,
+                { resizeWidth: 224, resizeHeight: 224 },
+              ),
+            ]);
+            eyeRegion = er;
+            face = fc;
+          }
         }
+        cropMs = performance.now() - tCrop0;
+
+        const frameIndex = this.nextFrameIndex;
+        this.nextFrameIndex += 1;
+        const pad = String(frameIndex).padStart(6, "0");
+
+        const dropped =
+          this.lastIntervalMs != null &&
+          median(this.intervalMs) != null &&
+          this.lastIntervalMs > 1.5 * (median(this.intervalMs) as number);
+
+        const row: FrameJsonlRow = {
+          frameIndex,
+          tPerfMs,
+          mediaTime: meta.mediaTime ?? null,
+          captureTime:
+            "captureTime" in meta
+              ? ((meta as { captureTime?: number }).captureTime ?? null)
+              : null,
+          expectedDisplayTime: meta.expectedDisplayTime ?? null,
+          dropped: Boolean(dropped),
+          cropsMissing: queueFull || !facePresent || eyeRegion == null,
+          landmarkIndex: frameIndex,
+          eyeLeftPath: `pack:eye_left:${pad}`,
+          eyeRightPath: `pack:eye_right:${pad}`,
+          facePath: `pack:face:${pad}`,
+          transforms,
+          facialMatrix4x4: matrix,
+          yawDeg: pose?.yaw ?? null,
+          pitchDeg: pose?.pitch ?? null,
+          rollDeg: pose?.roll ?? null,
+          faceCentreNormX: centre?.x ?? null,
+          faceCentreNormY: centre?.y ?? null,
+          faceSizeNorm: size,
+          irisDiameterPx: irisPx,
+          distanceMm: this.synthetic
+            ? this.syntheticState.distanceMm
+            : this.distance.getSnapshot().lastDistanceMm,
+          eyeBrightness: this.latestBrightness,
+          eyeContrast: this.latestContrast,
+          phase: this.tag.phase,
+          wordId: this.tag.wordId,
+          highlightKey: this.tag.highlightKey,
+          highlightPaintPerfMs: this.tag.highlightPaintPerfMs,
+          spaceEvent: this.tag.spaceEvent,
+          rEvent: this.tag.rEvent,
+          practice: this.tag.practice,
+          dotIndex: this.tag.dotIndex,
+          dotTargetNormX: this.tag.dotTargetNormX,
+          dotTargetNormY: this.tag.dotTargetNormY,
+          dotTargetPxX: this.tag.dotTargetPxX,
+          dotTargetPxY: this.tag.dotTargetPxY,
+          dotTargetMmX: this.tag.dotTargetMmX,
+          dotTargetMmY: this.tag.dotTargetMmY,
+          dotPhase: this.tag.dotPhase,
+          dotPaintPerfMs: this.tag.dotPaintPerfMs,
+        };
+
+        if (this.tag.spaceEvent || this.tag.rEvent) {
+          this.tag = { ...this.tag, spaceEvent: false, rEvent: false };
+        }
+
+        pipeline.enqueue({
+          frameIndex,
+          row,
+          landmarks: landmarks.length ? landmarks : blankLandmarks(),
+          eyeRegion,
+          face,
+          offsetX,
+          offsetY,
+          sourceW: w,
+          sourceH: h,
+          cropsMissing: row.cropsMissing,
+          drawMs,
+          detectMs,
+          cropMs,
+        });
       }
-      cropMs = performance.now() - tCrop0;
-
-      const frameIndex = this.nextFrameIndex;
-      this.nextFrameIndex += 1;
-      const pad = String(frameIndex).padStart(6, "0");
-
-      const dropped =
-        this.lastIntervalMs != null &&
-        median(this.intervalMs) != null &&
-        this.lastIntervalMs > 1.5 * (median(this.intervalMs) as number);
-
-      const row: FrameJsonlRow = {
-        frameIndex,
-        tPerfMs,
-        mediaTime: meta.mediaTime ?? null,
-        captureTime:
-          "captureTime" in meta
-            ? ((meta as { captureTime?: number }).captureTime ?? null)
-            : null,
-        expectedDisplayTime: meta.expectedDisplayTime ?? null,
-        dropped: Boolean(dropped),
-        cropsMissing: queueFull || !facePresent || eyeRegion == null,
-        landmarkIndex: frameIndex,
-        eyeLeftPath: `pack:eye_left:${pad}`,
-        eyeRightPath: `pack:eye_right:${pad}`,
-        facePath: `pack:face:${pad}`,
-        transforms,
-        facialMatrix4x4: matrix,
-        yawDeg: pose?.yaw ?? null,
-        pitchDeg: pose?.pitch ?? null,
-        rollDeg: pose?.roll ?? null,
-        faceCentreNormX: centre?.x ?? null,
-        faceCentreNormY: centre?.y ?? null,
-        faceSizeNorm: size,
-        irisDiameterPx: irisPx,
-        distanceMm: this.distance.getSnapshot().lastDistanceMm,
-        eyeBrightness: this.latestBrightness,
-        eyeContrast: this.latestContrast,
-        phase: this.tag.phase,
-        wordId: this.tag.wordId,
-        highlightKey: this.tag.highlightKey,
-        highlightPaintPerfMs: this.tag.highlightPaintPerfMs,
-        spaceEvent: this.tag.spaceEvent,
-        rEvent: this.tag.rEvent,
-        practice: this.tag.practice,
-        dotIndex: this.tag.dotIndex,
-        dotTargetNormX: this.tag.dotTargetNormX,
-        dotTargetNormY: this.tag.dotTargetNormY,
-        dotTargetPxX: this.tag.dotTargetPxX,
-        dotTargetPxY: this.tag.dotTargetPxY,
-        dotTargetMmX: this.tag.dotTargetMmX,
-        dotTargetMmY: this.tag.dotTargetMmY,
-        dotPhase: this.tag.dotPhase,
-        dotPaintPerfMs: this.tag.dotPaintPerfMs,
-      };
-
-      if (this.tag.spaceEvent || this.tag.rEvent) {
-        this.tag = { ...this.tag, spaceEvent: false, rEvent: false };
-      }
-
-      pipeline.enqueue({
-        frameIndex,
-        row,
-        landmarks: landmarks.length ? landmarks : blankLandmarks(),
-        eyeRegion,
-        face,
-        offsetX,
-        offsetY,
-        sourceW: w,
-        sourceH: h,
-        cropsMissing: row.cropsMissing,
-        drawMs,
-        detectMs,
-        cropMs,
-      });
 
       const out: CriticalFrameResult = {
         facePresent,
+        faceOk: faceEval.faceOk,
         faceCentreNormX: centre?.x ?? null,
         faceCentreNormY: centre?.y ?? null,
         faceSizeNorm: size,
+        faceSizePx: faceEval.sizePx,
+        faceBoxNorm: faceEval.boxNorm,
         irisDiameterPx: irisPx,
-        distanceMm: this.distance.getSnapshot().lastDistanceMm,
+        distanceMm: this.synthetic
+          ? this.syntheticState.distanceMm
+          : this.distance.getSnapshot().lastDistanceMm,
         eyeBrightness: this.latestBrightness,
         eyeContrast: this.latestContrast,
       };
-      this.updateDistance(out, features);
+      if (!this.synthetic) {
+        this.updateDistance(out, features);
+      }
       this.noteCompleted(tPerfMs);
-      this.updateMeters(out, tPerfMs);
       this.checkAutoPause(out, tPerfMs);
+      this.updateMeters(out, tPerfMs);
     } catch (err) {
       console.warn("[capture]", err);
     } finally {
@@ -523,77 +584,97 @@ export class CaptureController {
     }
   }
 
+  /**
+   * Lock baseline from the median distance over the last 2 s while all meters
+   * were green (not a single-frame sample).
+   */
   lockDistanceBaseline(): void {
-    const d = this.distance.getSnapshot().lastDistanceMm ?? 550;
-    this.distanceBaselineMm = d;
+    const med = medianDistanceMm(this.greenDistanceSamples);
+    const fallback = this.synthetic
+      ? this.syntheticState.distanceMm
+      : (this.distance.getSnapshot().lastDistanceMm ?? 550);
+    this.distanceBaselineMm = med ?? fallback;
+  }
+
+  /**
+   * "Continue from here" after ≥5 s paused: re-base distance baseline to the
+   * current median, log a `rebaseline` event, and resume (block redoes word).
+   */
+  rebaselineAndResume(): void {
+    const newBaselineMm =
+      medianDistanceMm(this.recentDistanceSamples) ??
+      (this.synthetic
+        ? this.syntheticState.distanceMm
+        : this.distance.getSnapshot().lastDistanceMm) ??
+      this.distanceBaselineMm ??
+      550;
+    const oldBaselineMm = this.distanceBaselineMm;
+    this.distanceBaselineMm = newBaselineMm;
+    this.store.pushEvent({
+      tPerfMs: performance.now(),
+      type: "rebaseline",
+      detail: { oldBaselineMm, newBaselineMm },
+    });
+    this.completeResume("rebaseline");
+  }
+
+  private resolveLiveDistance(out: CriticalFrameResult): number | null {
+    if (this.synthetic) return this.syntheticState.distanceMm;
+    return this.distance.getSnapshot().lastDistanceMm ?? out.distanceMm;
   }
 
   private updateMeters(out: CriticalFrameResult, tPerfMs: number): void {
     const liveHz = this.liveHz(tPerfMs);
     const pipe = this.pipeline?.getStats();
 
-    if (this.synthetic && !this.forcePause) {
-      this.meters = {
-        faceOk: true,
-        faceCentreNormX: 0.5,
-        faceCentreNormY: 0.42,
-        faceSizeNorm: 0.28,
-        distanceMm: 550,
-        distanceOk: true,
-        distanceFrac: 0.5,
-        lighting: "ok",
-        eyeBrightness: 140,
-        eyeContrast: 40,
-        allGreen: true,
-        liveHz,
-        belowTargetHz: liveHz != null ? liveHz < TARGET_HZ : false,
-        paused: this.paused,
-        pauseReason: this.pauseReason,
-        mediapipeDelegate: this.mediapipeDelegate,
-        stageTimings: this.timings.report(),
-        queueDepth: pipe?.queueDepth ?? this.queueDepth,
-        maxQueueDepth: pipe?.maxQueueDepth ?? this.maxQueueDepth,
-        backpressureEvents:
-          pipe?.backpressureEvents ?? this.backpressureEvents,
-      };
-      this.listeners.onMeters?.(this.meters);
-      return;
-    }
-
     const cx = out.faceCentreNormX;
     const cy = out.faceCentreNormY;
     const size = out.faceSizeNorm;
-    const faceOk =
-      out.facePresent &&
-      cx != null &&
-      cy != null &&
-      size != null &&
-      Math.abs(cx - 0.5) < 0.18 &&
-      Math.abs(cy - 0.45) < 0.2 &&
-      size > 0.18 &&
-      size < 0.65;
+    const faceOk = out.faceOk;
 
-    const dist =
-      this.distance.getSnapshot().lastDistanceMm ?? out.distanceMm;
-    const distanceOk = dist != null && dist >= 450 && dist <= 650;
+    const dist = this.resolveLiveDistance(out);
+    const distanceOk =
+      dist != null && dist >= DISTANCE_MIN_MM && dist <= DISTANCE_MAX_MM;
     const distanceFrac =
       dist != null ? Math.min(1, Math.max(0, (dist - 350) / 400)) : 0.5;
 
-    const bright = this.latestBrightness ?? out.eyeBrightness;
-    const contrast = this.latestContrast ?? out.eyeContrast;
-    let lighting: "bad" | "warn" | "ok" = "bad";
-    if (
-      bright != null &&
-      contrast != null &&
-      bright >= SESSION_QUALITY.eyeBrightnessMin &&
-      contrast >= SESSION_QUALITY.eyeContrastMin
-    ) {
-      lighting = "ok";
-    } else if (
-      bright != null &&
-      bright >= SESSION_QUALITY.eyeBrightnessMin * 0.7
-    ) {
-      lighting = "warn";
+    let bright = this.latestBrightness ?? out.eyeBrightness;
+    let contrast = this.latestContrast ?? out.eyeContrast;
+    if (this.synthetic) {
+      if (this.syntheticState.lighting === "ok") {
+        bright = 140;
+        contrast = 40;
+      } else if (this.syntheticState.lighting === "warn") {
+        bright = 36;
+        contrast = 20;
+      } else {
+        bright = 15;
+        contrast = 5;
+      }
+    }
+    const lighting = classifyLighting(bright, contrast);
+    const allGreen = faceOk && distanceOk && lighting === "ok";
+
+    // Maintain 2 s rolling distance windows:
+    // - greenDistanceSamples: only while allGreen (for baseline lock at Continue)
+    // - recentDistanceSamples: whenever face is present (for rebaseline)
+    if (allGreen && dist != null) {
+      pushTimedDistance(
+        this.greenDistanceSamples,
+        tPerfMs,
+        dist,
+        BASELINE_WINDOW_MS,
+      );
+    } else {
+      this.greenDistanceSamples = [];
+    }
+    if (out.facePresent && dist != null) {
+      pushTimedDistance(
+        this.recentDistanceSamples,
+        tPerfMs,
+        dist,
+        BASELINE_WINDOW_MS,
+      );
     }
 
     this.meters = {
@@ -601,17 +682,23 @@ export class CaptureController {
       faceCentreNormX: cx,
       faceCentreNormY: cy,
       faceSizeNorm: size,
+      faceSizePx: out.faceSizePx,
+      faceBoxNorm: out.faceBoxNorm,
       distanceMm: dist,
+      distanceBaselineMm: this.distanceBaselineMm,
       distanceOk,
       distanceFrac,
       lighting,
       eyeBrightness: bright,
       eyeContrast: contrast,
-      allGreen: faceOk && distanceOk && lighting === "ok",
+      allGreen,
       liveHz,
       belowTargetHz: liveHz != null ? liveHz < TARGET_HZ : false,
       paused: this.paused,
       pauseReason: this.pauseReason,
+      pausedElapsedMs: this.pausedElapsedMs,
+      pauseResumeProgress: this.pauseResumeProgress,
+      canRebaseline: this.canRebaseline,
       stageTimings: this.timings.size > 0 ? this.timings.report() : null,
       queueDepth: pipe?.queueDepth ?? this.queueDepth,
       maxQueueDepth: pipe?.maxQueueDepth ?? this.maxQueueDepth,
@@ -647,23 +734,44 @@ export class CaptureController {
   }
 
   private checkAutoPause(out: CriticalFrameResult, tPerfMs: number): void {
+    const dist = this.resolveLiveDistance(out);
+
+    if (this.paused) {
+      const res = evaluatePauseResume({
+        pauseReason: this.pauseReason,
+        pausedAtMs: this.pausedAtMs,
+        resumeHoldSinceMs: this.resumeHoldSinceMs,
+        facePresent: out.facePresent,
+        distanceMm: dist,
+        distanceBaselineMm: this.distanceBaselineMm,
+        tPerfMs,
+      });
+      this.resumeHoldSinceMs = res.resumeHoldSinceMs;
+      this.pauseResumeProgress = res.progress;
+      this.pausedElapsedMs = res.pausedElapsedMs;
+      this.canRebaseline = res.canRebaseline;
+      if (!this.forcePause && res.shouldResume) {
+        this.completeResume("auto");
+      }
+      return;
+    }
+
     if (this.tag.phase === "position" || this.tag.phase === "consent") return;
 
     if (!out.facePresent) {
       if (this.faceLostSince == null) this.faceLostSince = tPerfMs;
-      if (tPerfMs - this.faceLostSince >= FACE_LOST_MS) {
+      if (tPerfMs - this.faceLostSince >= FACE_LOST_PAUSE_MS) {
         this.enterPause("face_lost", { lostMs: tPerfMs - this.faceLostSince });
       }
       return;
     }
     this.faceLostSince = null;
 
-    const dist = this.distance.getSnapshot().lastDistanceMm;
     if (
       this.distanceBaselineMm != null &&
       dist != null &&
       Math.abs(dist - this.distanceBaselineMm) / this.distanceBaselineMm >
-        DISTANCE_DRIFT
+        DISTANCE_DRIFT_PAUSE_FRAC
     ) {
       this.enterPause("distance_drift", {
         baselineMm: this.distanceBaselineMm,
@@ -677,34 +785,59 @@ export class CaptureController {
     detail?: Record<string, unknown>,
   ): void {
     if (this.paused) return;
+    const now = performance.now();
     this.paused = true;
     this.pauseReason = type;
-    this.store.pushEvent({ tPerfMs: performance.now(), type, detail });
+    this.pausedAtMs = now;
+    this.resumeHoldSinceMs = null;
+    this.pausedElapsedMs = 0;
+    this.pauseResumeProgress = 0;
+    this.canRebaseline = false;
+    this.store.pushEvent({ tPerfMs: now, type, detail });
     this.store.pushEvent({
-      tPerfMs: performance.now(),
+      tPerfMs: now,
       type: "pause",
       detail: { reason: type },
     });
     this.listeners.onPause?.(type);
   }
 
-  tryResumeFromMeters(): boolean {
-    if (!this.paused) return false;
-    if (!this.meters.allGreen) return false;
+  private completeResume(via: "auto" | "rebaseline" | "force"): void {
+    if (!this.paused) return;
     this.paused = false;
     this.pauseReason = null;
+    this.pausedAtMs = null;
+    this.resumeHoldSinceMs = null;
+    this.pausedElapsedMs = 0;
+    this.pauseResumeProgress = 0;
+    this.canRebaseline = false;
     this.faceLostSince = null;
-    this.store.pushEvent({ tPerfMs: performance.now(), type: "resume" });
+    this.store.pushEvent({
+      tPerfMs: performance.now(),
+      type: "resume",
+      detail: { via },
+    });
     this.listeners.onResume?.();
+  }
+
+  tryResumeFromMeters(): boolean {
+    if (!this.paused || this.forcePause) return false;
+    const res = evaluatePauseResume({
+      pauseReason: this.pauseReason,
+      pausedAtMs: this.pausedAtMs,
+      resumeHoldSinceMs: this.resumeHoldSinceMs,
+      facePresent: this.meters.faceCentreNormX != null,
+      distanceMm: this.meters.distanceMm,
+      distanceBaselineMm: this.distanceBaselineMm,
+      tPerfMs: performance.now(),
+    });
+    if (!res.shouldResume) return false;
+    this.completeResume("auto");
     return true;
   }
 
   forceResume(): void {
-    this.paused = false;
-    this.pauseReason = null;
-    this.faceLostSince = null;
-    this.store.pushEvent({ tPerfMs: performance.now(), type: "resume" });
-    this.listeners.onResume?.();
+    this.completeResume("force");
   }
 
   private sampleControls(): void {
@@ -853,24 +986,6 @@ function criticalRateStats(intervalMs: number[]): {
   };
 }
 
-function faceSizeNorm(
-  landmarks: Array<{ x: number; y: number }> | null | undefined,
-): number | null {
-  if (!landmarks?.length) return null;
-  let minX = Infinity;
-  let maxX = -Infinity;
-  let minY = Infinity;
-  let maxY = -Infinity;
-  for (const p of landmarks) {
-    if (p.x < minX) minX = p.x;
-    if (p.x > maxX) maxX = p.x;
-    if (p.y < minY) minY = p.y;
-    if (p.y > maxY) maxY = p.y;
-  }
-  if (!(maxX > minX && maxY > minY)) return null;
-  return Math.max(maxX - minX, maxY - minY);
-}
-
 function facialMatrix4x4(
   result: { facialTransformationMatrixes?: Array<{ data?: Float32Array | number[] }> } | null,
 ): number[] | null {
@@ -907,7 +1022,10 @@ function emptyMeters(): MeterSnapshot {
     faceCentreNormX: null,
     faceCentreNormY: null,
     faceSizeNorm: null,
+    faceSizePx: null,
+    faceBoxNorm: null,
     distanceMm: null,
+    distanceBaselineMm: null,
     distanceOk: false,
     distanceFrac: 0.5,
     lighting: "bad",
@@ -918,6 +1036,9 @@ function emptyMeters(): MeterSnapshot {
     belowTargetHz: false,
     paused: false,
     pauseReason: null,
+    pausedElapsedMs: 0,
+    pauseResumeProgress: 0,
+    canRebaseline: false,
     stageTimings: null,
     queueDepth: 0,
     maxQueueDepth: 0,

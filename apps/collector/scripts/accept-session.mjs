@@ -163,18 +163,53 @@ async function main() {
       60_000,
       "capture start",
     );
-    // Wait for green meters then continue.
-    await page
-      .getByRole("button", { name: "Continue" })
-      .waitFor({ state: "visible", timeout: 30_000 });
-    // Enable continue: synthetic meters should make ready quickly.
-    await page.waitForFunction(() => {
-      const b = document.querySelector("[data-primary]:not(:disabled)");
-      return b && b.textContent?.includes("Continue");
-    }, { timeout: 30_000 });
+
+    // 06.0g (1): face low in frame (cy 0.68) at 58 cm → faceOk true, setup passes.
+    await page.evaluate(() =>
+      window.__LOOKSY_SET_SYNTHETIC?.({
+        facePresent: true,
+        cx: 0.5,
+        cy: 0.68,
+        distanceMm: 580,
+        lighting: "ok",
+      }),
+    );
+    await waitState(
+      page,
+      (s) => s.faceOk === true && s.distanceMm === 580,
+      10_000,
+      "low face cy=0.68 at 58cm",
+    );
+    await page.waitForFunction(
+      () => {
+        const b = document.querySelector("[data-primary]:not(:disabled)");
+        return b && b.textContent?.includes("Continue");
+      },
+      { timeout: 15_000 },
+    );
+    note(true, "06.0g: face low in frame (cy 0.68) at 58 cm → faceOk true and setup passes");
+
+    // Lock baseline at 50 cm (hold green for >2 s so 2 s median window is 500 mm).
+    await page.evaluate(() =>
+      window.__LOOKSY_SET_SYNTHETIC?.({
+        facePresent: true,
+        cx: 0.5,
+        cy: 0.68,
+        distanceMm: 500,
+        lighting: "ok",
+      }),
+    );
+    await page.waitForTimeout(2200);
     await page.getByRole("button", { name: "Continue" }).click();
 
     await waitState(page, (s) => s.phase === "dots", 30_000, "dots");
+    const lockedBaseline = await page.evaluate(
+      () => window.__LOOKSY_GET_STATE?.()?.distanceBaselineMm ?? null,
+    );
+    note(
+      lockedBaseline === 500,
+      `06.0g: 2 s green median baseline locked at 50 cm (${lockedBaseline} mm)`,
+    );
 
     // Simulate 30 Hz meter presence.
     const meterSamples = await page.evaluate(async () => {
@@ -243,13 +278,81 @@ async function main() {
       `rest preserved guided wordIdx (${guidedWordBefore}→${guidedWordAfter})`,
     );
 
-    // Force face-loss pause during guided.
-    await page.evaluate(() => window.__LOOKSY_FORCE_PAUSE?.(true));
-    await waitState(page, (s) => s.paused === true || s.frozen === true, 10_000, "pause");
-    note(true, "forced pause during guided");
-    await page.waitForTimeout(200);
-    await page.evaluate(() => window.__LOOKSY_FORCE_PAUSE?.(false));
-    await waitState(page, (s) => s.paused === false, 15_000, "resume pause");
+    // 06.0g (2): baseline locked at 50 cm, user moves to 58 cm (16% > 15%) → pause →
+    // "Continue from here" after 5 s → resume and re-base to 58 cm.
+    await page.evaluate(() =>
+      window.__LOOKSY_SET_SYNTHETIC?.({ distanceMm: 580 }),
+    );
+    await waitState(
+      page,
+      (s) => s.paused === true && s.pauseReason === "distance_drift",
+      10_000,
+      "distance drift pause (50→58 cm)",
+    );
+    const driftReasonText = await page
+      .getByTestId("pause-reason")
+      .innerText();
+    note(
+      /you moved: was 50 cm, now 58 cm/i.test(driftReasonText),
+      `06.0g: pause overlay shows distance reason ("${driftReasonText}")`,
+    );
+    // Stale block buttons behind pause overlay must be hidden.
+    const guidedHidden = await page
+      .getByTestId("guided-screen")
+      .isVisible()
+      .catch(() => false);
+    note(!guidedHidden, "06.0g: stale block screen hidden behind pause overlay");
+
+    await page
+      .getByTestId("continue-from-here")
+      .waitFor({ state: "visible", timeout: 10_000 });
+    await page.getByTestId("continue-from-here").click();
+    await waitState(
+      page,
+      (s) => s.paused === false,
+      10_000,
+      "resume via Continue from here",
+    );
+    const rebasedMm = await page.evaluate(
+      () => window.__LOOKSY_GET_STATE?.()?.distanceBaselineMm ?? null,
+    );
+    note(
+      rebasedMm === 580,
+      `06.0g: Continue from here resumed and re-based to 58 cm (${rebasedMm} mm)`,
+    );
+
+    // 06.0g (3) + (5): drift again (58→68 cm, 17%), lighting turns "warn",
+    // return within 8% (60 cm) → automatic resume after 1 s despite lighting "warn".
+    await page.evaluate(() =>
+      window.__LOOKSY_SET_SYNTHETIC?.({ distanceMm: 680, lighting: "warn" }),
+    );
+    await waitState(
+      page,
+      (s) => s.paused === true && s.pauseReason === "distance_drift",
+      10_000,
+      "second distance drift pause",
+    );
+    const tDistReturn = Date.now();
+    await page.evaluate(() =>
+      window.__LOOKSY_SET_SYNTHETIC?.({ distanceMm: 600, lighting: "warn" }),
+    );
+    await waitState(
+      page,
+      (s) => s.paused === false,
+      10_000,
+      "auto-resume within 8% with lighting=warn",
+    );
+    const distResumeMs = Date.now() - tDistReturn;
+    const lightingAtResume = await page.evaluate(
+      () => window.__LOOKSY_GET_STATE?.()?.lighting ?? null,
+    );
+    note(
+      distResumeMs >= 850 && lightingAtResume === "warn",
+      `06.0g: return within 8% auto-resumed in ${distResumeMs} ms with lighting=${lightingAtResume}`,
+    );
+    await page.evaluate(() =>
+      window.__LOOKSY_SET_SYNTHETIC?.({ distanceMm: 580, lighting: "ok" }),
+    );
 
     // Wait through all guided speeds → free.
     await waitState(
@@ -260,7 +363,7 @@ async function main() {
     );
     await waitState(page, (s) => s.phase === "free", 120_000, "free phase");
 
-    // Rest + pause during free.
+    // Rest during free.
     await page.evaluate(() => window.__LOOKSY_FORCE_REST?.());
     await waitState(page, (s) => s.restActive === true, 10_000, "free rest");
     try {
@@ -268,10 +371,43 @@ async function main() {
     } catch {
       await waitState(page, (s) => !s.restActive, 30_000, "free rest end");
     }
-    await page.evaluate(() => window.__LOOKSY_FORCE_PAUSE?.(true));
-    await waitState(page, (s) => s.paused || s.frozen, 10_000, "free pause");
-    await page.evaluate(() => window.__LOOKSY_FORCE_PAUSE?.(false));
-    await waitState(page, (s) => !s.paused, 15_000, "free resume");
+
+    // 06.0g (4) + (5): face lost 1 s then back (with lighting="warn") → resume after 500 ms.
+    await page.evaluate(() =>
+      window.__LOOKSY_SET_SYNTHETIC?.({ facePresent: false, lighting: "warn" }),
+    );
+    await waitState(
+      page,
+      (s) => s.paused === true && s.pauseReason === "face_lost",
+      10_000,
+      "face_lost pause during free",
+    );
+    const faceReasonText = await page
+      .getByTestId("pause-reason")
+      .innerText();
+    note(
+      /face not visible/i.test(faceReasonText),
+      `06.0g: pause overlay shows face reason ("${faceReasonText}")`,
+    );
+    await page.waitForTimeout(1000);
+    const tFaceBack = Date.now();
+    await page.evaluate(() =>
+      window.__LOOKSY_SET_SYNTHETIC?.({ facePresent: true, lighting: "warn" }),
+    );
+    await waitState(
+      page,
+      (s) => s.paused === false,
+      10_000,
+      "face_lost auto-resume after 500 ms",
+    );
+    const faceResumeMs = Date.now() - tFaceBack;
+    note(
+      faceResumeMs >= 400 && faceResumeMs < 3000,
+      `06.0g: face lost 1 s then back resumed in ${faceResumeMs} ms (lighting=warn)`,
+    );
+    await page.evaluate(() =>
+      window.__LOOKSY_SET_SYNTHETIC?.({ lighting: "ok" }),
+    );
 
     // Done.
     await waitState(page, (s) => s.phase === "done", 400_000, "done");
@@ -351,6 +487,7 @@ async function main() {
       note(types.includes("rest"), `events include rest (${types.filter((t)=>t==="rest").length})`);
       note(types.includes("pause"), `events include pause`);
       note(types.includes("resume"), `events include resume`);
+      note(types.includes("rebaseline"), `06.0g: events include rebaseline`);
       note(
         types.includes("fullscreen_exit") || types.includes("fullscreen_enter"),
         `events include fullscreen`,

@@ -2,7 +2,15 @@
   "assertions": [
     {
       "ok": true,
-      "msg": "meter updates observed (≥10 in 500ms): 81"
+      "msg": "06.0g: face low in frame (cy 0.68) at 58 cm → faceOk true and setup passes"
+    },
+    {
+      "ok": true,
+      "msg": "06.0g: 2 s green median baseline locked at 50 cm (500 mm)"
+    },
+    {
+      "ok": true,
+      "msg": "meter updates observed (≥10 in 500ms): 79"
     },
     {
       "ok": true,
@@ -18,7 +26,27 @@
     },
     {
       "ok": true,
-      "msg": "forced pause during guided"
+      "msg": "06.0g: pause overlay shows distance reason (\"you moved: was 50 cm, now 58 cm\")"
+    },
+    {
+      "ok": true,
+      "msg": "06.0g: stale block screen hidden behind pause overlay"
+    },
+    {
+      "ok": true,
+      "msg": "06.0g: Continue from here resumed and re-based to 58 cm (580 mm)"
+    },
+    {
+      "ok": true,
+      "msg": "06.0g: return within 8% auto-resumed in 1135 ms with lighting=warn"
+    },
+    {
+      "ok": true,
+      "msg": "06.0g: pause overlay shows face reason (\"face not visible\")"
+    },
+    {
+      "ok": true,
+      "msg": "06.0g: face lost 1 s then back resumed in 622 ms (lighting=warn)"
     },
     {
       "ok": true,
@@ -30,7 +58,7 @@
     },
     {
       "ok": true,
-      "msg": "zipBuildMs recorded (55.5)"
+      "msg": "zipBuildMs recorded (72.89999997615814)"
     },
     {
       "ok": true,
@@ -78,6 +106,10 @@
     },
     {
       "ok": true,
+      "msg": "06.0g: events include rebaseline"
+    },
+    {
+      "ok": true,
       "msg": "events include fullscreen"
     },
     {
@@ -103,47 +135,47 @@
   ],
   "report": {
     "medianFrameHz": 20,
-    "p10FrameHz": 16.863406408941938,
-    "frameCount": 951,
-    "cropCount": 2853,
-    "framesWithCropsMissing": 0,
-    "landmarksBytes": 5454936,
-    "zipBytes": 14223542,
-    "packBytes": 7436938,
+    "p10FrameHz": 19.607843137254903,
+    "frameCount": 997,
+    "cropCount": 2991,
+    "framesWithCropsMissing": 8,
+    "landmarksBytes": 5718792,
+    "zipBytes": 14615885,
+    "packBytes": 7452989,
     "peakJsHeapBytes": 10000000,
     "stageTimings": {
       "draw": {
-        "medianMs": 2.5,
-        "p90Ms": 3.0999999940395355,
+        "medianMs": 2.699999988079071,
+        "p90Ms": 3.5,
         "n": 300
       },
       "detect": {
         "medianMs": 0,
-        "p90Ms": 0,
+        "p90Ms": 0.09999999403953552,
         "n": 300
       },
       "crop": {
-        "medianMs": 2.399999998509884,
-        "p90Ms": 2.800000011920929,
+        "medianMs": 2.300000011920929,
+        "p90Ms": 3.600000023841858,
         "n": 300
       },
       "encode": {
-        "medianMs": 5.899999991059303,
-        "p90Ms": 7.5999999940395355,
+        "medianMs": 5.300000011920929,
+        "p90Ms": 6.9000000059604645,
         "n": 300
       },
       "store": {
-        "medianMs": 0.9000000059604645,
-        "p90Ms": 1.2000000029802322,
+        "medianMs": 1,
+        "p90Ms": 1.4000000059604645,
         "n": 300
       }
     },
-    "storeMedianMs": 0.9000000059604645,
-    "storeP90Ms": 1.2000000029802322,
-    "maxQueueDepth": 1,
+    "storeMedianMs": 1,
+    "storeP90Ms": 1.4000000059604645,
+    "maxQueueDepth": 2,
     "backpressureEvents": 0,
     "mediapipeDelegate": "SYNTHETIC",
-    "zipBuildMs": 55.5,
+    "zipBuildMs": 72.89999997615814,
     "zipFromOpfs": true
   },
   "counts": {
