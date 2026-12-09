@@ -394,16 +394,19 @@ export class GazeEngine {
       this.busy = true;
     }
 
+    let point: GazeEnginePoint | null = null;
     try {
-      const point = await this.processVideoFrameBody(video, frameTimestampMs);
+      point = await this.processVideoFrameBody(video, frameTimestampMs);
       if (point) {
         this.timings.push(point.timings, point.emittedAtMs);
-        this.onPoint?.(point);
       }
       return point;
     } finally {
+      // Release before onPoint so listener work (lighting / UI) cannot hold the
+      // one-in-flight guard and starve the next camera frame (Task 05.6e).
       this.busy = false;
       this.wetWorkerInFlight = false;
+      if (point) this.onPoint?.(point);
     }
   }
 

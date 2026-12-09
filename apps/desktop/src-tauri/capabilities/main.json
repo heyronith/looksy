@@ -21,6 +21,7 @@
     "core:window:allow-is-decorated",
     "core:window:allow-set-always-on-top",
     "dialog:allow-save",
-    "allow-save-diagnostics-json"
+    "allow-save-diagnostics-json",
+    "allow-keyboard-calibration-store"
   ]
 }

@@ -40,6 +40,10 @@ import {
   fitLsAllAffine2d,
 } from "./webEyeTrackSpikeRefit";
 import { truncateErrorMessage, WET_SPIKE_INSTRUCTION_TEXT } from "./webEyeTrackSpikeUi";
+import {
+  estimateGeometricPlaneNorm,
+  fitGeometricRefitAffine,
+} from "../keyboard/geometricGaze";
 import type {
   EngineBenchmarkConfigId,
   GazeEngineConfig,
@@ -50,7 +54,8 @@ import type {
  * Legacy = 2 passes / 30s break.
  * Quick = 25-dot calib + ONE validation pass, no breaks (Task 04.3 accuracy check).
  */
-export type SpikeProtocolKind = "drift" | "legacy" | "quick";
+/** eyeswipe = 25 calib dots, no validation pass (Task 05.3i). */
+export type SpikeProtocolKind = "drift" | "legacy" | "quick" | "eyeswipe";
 
 export type MethodId =
   | "wet_raw"
@@ -211,6 +216,11 @@ export type WebEyeTrackSpikeBundle = {
   wetAffineMatrix: number[] | null;
   /** Post-calib OLS affine from medianPred.wetModel → target (6 numbers). */
   wetRefitMatrix: number[] | null;
+  /**
+   * Post-calib OLS affine from geometric-raw → target (Task 05.6f).
+   * Same 25 calibration dots as wet_refit; null when <3 usable samples.
+   */
+  geometricRefitMatrix: number[] | null;
   /** Always [] for `ls_all` (no trimming). */
   wetRefitDroppedIds: string[];
   /** Refit method used for wetRefitMatrix. */
@@ -422,6 +432,13 @@ export class WebEyeTrackSpikeSession {
   private calibrationEndedAtMs: number | null = null;
   private wetAffineMatrix: number[] | null = null;
   private wetRefitMatrix: number[] | null = null;
+  private geometricRefitMatrix: number[] | null = null;
+  /** Per-calib-dot geometric raw → target pairs (Task 05.6f). */
+  private geometricFitPairs: Array<{
+    id: string;
+    raw: { x: number; y: number };
+    target: { x: number; y: number };
+  }> = [];
   private wetRefitDroppedIds: string[] = [];
   private confirmedAtMs: number | null = null;
   private pendingMsToConfirm: number | null = null;
@@ -517,6 +534,8 @@ export class WebEyeTrackSpikeSession {
     this.calibrationEndedAtMs = null;
     this.wetAffineMatrix = null;
     this.wetRefitMatrix = null;
+    this.geometricRefitMatrix = null;
+    this.geometricFitPairs = [];
     this.wetRefitDroppedIds = [];
     this.memorySnaps = { afterCalib: null, afterPasses: [] };
     this.fitRows = [];
@@ -575,11 +594,13 @@ export class WebEyeTrackSpikeSession {
         ? 2
         : this.protocolKind === "quick"
           ? 1
-          : SPIKE_VALIDATION_PASS_COUNT;
+          : this.protocolKind === "eyeswipe"
+            ? 0
+            : SPIKE_VALIDATION_PASS_COUNT;
     this.breaksMs =
       this.protocolKind === "legacy"
         ? [SPIKE_BREAK_MS]
-        : this.protocolKind === "quick"
+        : this.protocolKind === "quick" || this.protocolKind === "eyeswipe"
           ? []
           : [...SPIKE_BREAKS_MS];
     this.message = "Loading WebEyeTrack model offline…";
@@ -936,6 +957,31 @@ export class WebEyeTrackSpikeSession {
         features: extracted,
       });
     }
+    // Geometric gaze raw median for this calib dot (Task 05.6f).
+    if (this.physicalDisplay && this.angularCtx && this.frozenPlane) {
+      const geos: Array<{ x: number; y: number }> = [];
+      for (const s of this.calibCache) {
+        const g = estimateGeometricPlaneNorm({
+          features: s.feature,
+          distanceMm: this.physicalDisplay.viewingDistanceMm,
+          physical: this.physicalDisplay,
+          plane: this.frozenPlane,
+          ctx: this.angularCtx,
+        });
+        if (g) geos.push(g);
+      }
+      if (geos.length) {
+        const mx = median(geos.map((p) => p.x));
+        const my = median(geos.map((p) => p.y));
+        if (mx != null && my != null) {
+          this.geometricFitPairs.push({
+            id: current.id,
+            raw: { x: mx, y: my },
+            target: { x: current.x, y: current.y },
+          });
+        }
+      }
+    }
     this.calibDots.push(
       this.summarizeDot(
         current,
@@ -1234,8 +1280,8 @@ export class WebEyeTrackSpikeSession {
     if (this.phase === "calibration") {
       const now = this.nowMs();
       this.calibrationEndedAtMs = now;
-      // Quick check (Task 04.3a): skip landmark UV baseline; wet_refit only.
-      if (this.protocolKind !== "quick") {
+      // Quick / eyeswipe (Task 04.3a / 05.3i): skip landmark UV baseline; wet_refit only.
+      if (this.protocolKind !== "quick" && this.protocolKind !== "eyeswipe") {
         if (!this.baselineFit && this.fitRows.length >= 6) {
           const fitOpts: FitOptions = {
             basisKind: "affine",
@@ -1252,6 +1298,11 @@ export class WebEyeTrackSpikeSession {
       this.backfillCalibWetRefit();
       this.wetAffineMatrix = this.wet?.getAffineMatrixFlat?.() ?? this.wetAffineMatrix;
       this.memorySnaps.afterCalib = await this.readTfMemory();
+      // eyeswipe: no 16-dot validation — G/Q/M keyboard check is the accuracy measure.
+      if (this.passCount === 0) {
+        await this.finish();
+        return;
+      }
       this.startNextValidationPass(now);
       return;
     }
@@ -1279,16 +1330,19 @@ export class WebEyeTrackSpikeSession {
     if (points.length < 3) {
       this.wetRefitMatrix = null;
       this.wetRefitDroppedIds = [];
-      return;
+    } else {
+      try {
+        const fit = fitLsAllAffine2d({ points });
+        this.wetRefitMatrix = fit.matrixFlat;
+        this.wetRefitDroppedIds = [];
+      } catch {
+        this.wetRefitMatrix = null;
+        this.wetRefitDroppedIds = [];
+      }
     }
-    try {
-      const fit = fitLsAllAffine2d({ points });
-      this.wetRefitMatrix = fit.matrixFlat;
-      this.wetRefitDroppedIds = [];
-    } catch {
-      this.wetRefitMatrix = null;
-      this.wetRefitDroppedIds = [];
-    }
+    this.geometricRefitMatrix = fitGeometricRefitAffine(
+      this.geometricFitPairs,
+    );
   }
 
   private backfillCalibWetRefit(): void {
@@ -1391,6 +1445,7 @@ export class WebEyeTrackSpikeSession {
       lastErrorMessage: this.lastErrorMessage,
       wetAffineMatrix: this.wetAffineMatrix,
       wetRefitMatrix: this.wetRefitMatrix,
+      geometricRefitMatrix: this.geometricRefitMatrix,
       wetRefitDroppedIds: [...this.wetRefitDroppedIds],
       refitMethod: "ls_all",
       memory: {

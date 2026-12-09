@@ -5,6 +5,7 @@
 //! Diagnostics file export is also Settings-only (capability + command label guard).
 
 mod diagnostics_export;
+mod keyboard_calibration;
 
 use looksy_core::{qwerty_us_v1, AppInfo, KeyboardLayoutV1};
 use tauri::{
@@ -136,6 +137,9 @@ pub fn run() {
             toggle_keyboard_window,
             keyboard_window_visible,
             diagnostics_export::save_diagnostics_json,
+            keyboard_calibration::save_keyboard_calibration_json,
+            keyboard_calibration::load_keyboard_calibration_json,
+            keyboard_calibration::delete_keyboard_calibration_json,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Looksy");
